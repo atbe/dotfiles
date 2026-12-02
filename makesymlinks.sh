@@ -47,6 +47,8 @@ links=(
     "global/vimrc                : .config/nvim/init.vim"
     "global/gitconfig            : .gitconfig"
     "global/zsh_plugins          : .zsh_plugins"
+    "global/zshenv               : .zshenv"
+    "global/llm.sh               : .llm.sh"
     "global/k9s/config.yaml      : .config/k9s/config.yaml"
     "global/k9s/views.yaml       : .config/k9s/views.yaml"
 )

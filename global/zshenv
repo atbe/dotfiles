@@ -1,0 +1,3 @@
+# Read by every zsh, interactive or not.
+[ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
+[ -f "$HOME/.llm.sh" ] && . "$HOME/.llm.sh"
