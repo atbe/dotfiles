@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Symlink this checkout's configuration into $HOME.
 #
-# Each mapping is "repo_path -> home_path". Existing real files are moved to a
-# timestamped backup dir before linking; correct links are left untouched, so
-# the script is safe to re-run.
+# Each mapping is "repo_path -> home_path". Existing files are moved into a
+# timestamped backup dir (keeping their $HOME-relative path) before linking;
+# correct links are left untouched, so the script is safe to re-run.
 #
 # Usage:
 #   ./makesymlinks.sh            link everything for this OS
@@ -18,7 +18,7 @@ dry_run=false
 
 case "${1:-}" in
     -n|--dry-run) dry_run=true ;;
-    -h|--help) sed -n '2,11p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) awk 'NR == 1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "${BASH_SOURCE[0]}"; exit 0 ;;
     "") ;;
     *) printf 'Unknown argument: %s (try --help)\n' "$1" >&2; exit 2 ;;
 esac
@@ -77,16 +77,20 @@ link_file() {
         skipped=$((skipped+1)); return
     fi
 
+    if [[ -e "$destination" || -L "$destination" ]]; then
+        if $dry_run; then
+            printf '%s back %s (would move to %s)%s\n' "$c_warn" "$2" "$backup_dir" "$c_reset"
+        else
+            mkdir -p "$backup_dir/$(dirname "$2")"
+            mv "$destination" "$backup_dir/$2"
+            printf '%s back %s -> %s/%s%s\n' "$c_warn" "$2" "$backup_dir" "$2" "$c_reset"
+        fi
+        backed_up=$((backed_up+1))
+    fi
+
     if $dry_run; then
         printf '%s plan %s -> %s%s\n' "$c_ok" "$2" "$1" "$c_reset"
         linked=$((linked+1)); return
-    fi
-
-    if [[ -e "$destination" || -L "$destination" ]]; then
-        mkdir -p "$backup_dir"
-        mv "$destination" "$backup_dir/"
-        printf '%s back %s -> %s%s\n' "$c_warn" "$2" "$backup_dir" "$c_reset"
-        backed_up=$((backed_up+1))
     fi
 
     mkdir -p "$(dirname "$destination")"
@@ -103,7 +107,11 @@ for entry in "${links[@]}"; do
     link_file "${src// /}" "${dst// /}"
 done
 
-printf '\nDone: %d linked, %d already ok, %d backed up.\n' "$linked" "$skipped" "$backed_up"
+if $dry_run; then
+    printf '\nWould link %d, %d already ok, would back up %d.\n' "$linked" "$skipped" "$backed_up"
+else
+    printf '\nDone: %d linked, %d already ok, %d backed up.\n' "$linked" "$skipped" "$backed_up"
+fi
 
 # Best-effort: pin k9s to all namespaces for the current kube context. This is
 # per-cluster state (not a symlink), so it can only run once k9s has a config
