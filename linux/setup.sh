@@ -9,18 +9,27 @@ set -Eeuo pipefail
 
 dotfiles_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 antibody_version="${ANTIBODY_VERSION:-6.1.1}"
-antibody_url="https://github.com/getantibody/antibody/releases/download/v${antibody_version}/antibody_Linux_x86_64.tar.gz"
 scmpuff_version="0.7.0"
 
 case "$(uname -m)" in
-    x86_64) scmpuff_arch="amd64"; scmpuff_sha256="174c24e7aa672dbd6da97eb518f83482eefddceb7a483a40d297a11cb0cdb362" ;;
-    aarch64|arm64) scmpuff_arch="arm64"; scmpuff_sha256="0b7dc2252eccefaec70aef9fe44a13261bab69e2bbd162399bd95ca8983ff502" ;;
-    armv7l) scmpuff_arch="armv7"; scmpuff_sha256="7bec4ef29fc9f5c79a2200ab4f899ad336c5eb91c9eb8eaebb0209f7b43258f6" ;;
+    x86_64)
+        antibody_arch="x86_64"; deb_arch="amd64"; kubectl_arch="amd64"
+        scmpuff_arch="amd64"; scmpuff_sha256="174c24e7aa672dbd6da97eb518f83482eefddceb7a483a40d297a11cb0cdb362"
+        ;;
+    aarch64|arm64)
+        antibody_arch="arm64"; deb_arch="arm64"; kubectl_arch="arm64"
+        scmpuff_arch="arm64"; scmpuff_sha256="0b7dc2252eccefaec70aef9fe44a13261bab69e2bbd162399bd95ca8983ff502"
+        ;;
+    armv7l)
+        antibody_arch="armv7"; deb_arch="armhf"; kubectl_arch="arm"
+        scmpuff_arch="armv7"; scmpuff_sha256="7bec4ef29fc9f5c79a2200ab4f899ad336c5eb91c9eb8eaebb0209f7b43258f6"
+        ;;
     *)
         printf 'Unsupported architecture for scmpuff: %s\n' "$(uname -m)" >&2
         exit 1
         ;;
 esac
+antibody_url="https://github.com/getantibody/antibody/releases/download/v${antibody_version}/antibody_Linux_${antibody_arch}.tar.gz"
 scmpuff_url="https://github.com/mroth/scmpuff/releases/download/v${scmpuff_version}/scmpuff_${scmpuff_version}_linux_${scmpuff_arch}.tar.gz"
 
 require_command() {
@@ -128,15 +137,15 @@ require_command scmpuff
 printf '\n==> Installing task, k9s, kubectl\n'
 if ! command -v task >/dev/null 2>&1; then
     curl -fsLo /tmp/task.deb "$(curl -fsSL https://api.github.com/repos/go-task/task/releases/latest \
-        | grep -o 'https://[^"]*linux_amd64\.deb')"
+        | grep -o "https://[^\"]*linux_${deb_arch}\\.deb")"
     sudo dpkg -i /tmp/task.deb >/dev/null && rm /tmp/task.deb
 fi
 if ! command -v k9s >/dev/null 2>&1; then
-    curl -fsLo /tmp/k9s.deb https://github.com/derailed/k9s/releases/latest/download/k9s_linux_amd64.deb
+    curl -fsLo /tmp/k9s.deb "https://github.com/derailed/k9s/releases/latest/download/k9s_linux_${deb_arch}.deb"
     sudo dpkg -i /tmp/k9s.deb >/dev/null && rm /tmp/k9s.deb
 fi
 if ! command -v kubectl >/dev/null 2>&1; then
-    curl -fsLo /tmp/kubectl "https://dl.k8s.io/release/$(curl -fsSL https://dl.k8s.io/release/stable.txt)/bin/linux/amd64/kubectl"
+    curl -fsLo /tmp/kubectl "https://dl.k8s.io/release/$(curl -fsSL https://dl.k8s.io/release/stable.txt)/bin/linux/${kubectl_arch}/kubectl"
     sudo install -m 0755 /tmp/kubectl /usr/local/bin/kubectl && rm /tmp/kubectl
 fi
 
