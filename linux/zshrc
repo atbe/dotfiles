@@ -153,4 +153,11 @@ export COLORTERM=${COLORTERM:-truecolor}
 
 # opencode
 export PATH="$HOME/.opencode/bin:$PATH"
-export PATH="/home/abe/.local/bin:$PATH"
+export PATH="$HOME/.local/bin:$PATH"
+
+# Nebius CLI
+[ -f "$HOME/.nebius/path.zsh.inc" ] && source "$HOME/.nebius/path.zsh.inc"
+[ -f "$HOME/.nebius/completion.zsh.inc" ] && source "$HOME/.nebius/completion.zsh.inc"
+
+# Homebrew on Linux
+[ -x /home/linuxbrew/.linuxbrew/bin/brew ] && eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv zsh)"
