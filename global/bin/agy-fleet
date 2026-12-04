@@ -10,6 +10,7 @@
 #                                plugin sign-ins to the new account, restart
 #                                its agy sessions
 #   agy-fleet restart [HOST…]    restart agy sessions on their conversations
+#   agy-fleet sessions           each session's conversation; flags WRONG ones
 #
 # Each host gets its own Google sign-in (no shared tokens, no passwords).
 # Hosts: $AGY_FLEET_HOSTS (space-separated, "local" = this machine).
@@ -99,51 +100,101 @@ EOF
     host_restart
 }
 
-# "pane_id agy_pid root_is_agy" for every tmux pane running agy.
-agy_panes() {
-    tmux list-panes -a -F '#{pane_id} #{pane_pid} #{pane_current_command}' 2>/dev/null |
-    while read -r pane root cmd; do
-        [[ "$cmd" == agy || "$cmd" == antigravity ]] || continue
-        if [[ "$(cat /proc/"$root"/comm)" == "$cmd" ]]; then echo "$pane $root 1"
-        else echo "$pane $(pgrep -P "$root" -x "$cmd" | head -1) 0"; fi
-    done
+# PID of the agy process in a tmux pane (the pane root or its child), if any.
+pane_agy_pid() {
+    local root; root="$(tmux display -p -t "$1" '#{pane_pid}' 2>/dev/null)" || return 0
+    case "$(cat /proc/"$root"/comm 2>/dev/null)" in agy|antigravity) echo "$root"; return ;; esac
+    pgrep -P "$root" -x 'agy|antigravity' | head -1 || true
 }
 
-host_restart() {
-    local restarted=0
-    while read -r pane pid root_is_agy; do
-        [[ -n "$pid" ]] || continue
-        # A running session holds a lock on presence/<conversation-id>.lock.
-        local conv; conv="$(ls -l /proc/"$pid"/fd 2>/dev/null | grep -oE 'presence/[0-9a-f-]{36}\.lock' | head -1 | sed 's|presence/||; s|\.lock||' || true)"
-        if [[ -z "$conv" ]]; then echo "skip $pane: no conversation id"; continue; fi
-        local cwd; cwd="$(readlink /proc/"$pid"/cwd)"
+# Conversation IDs whose presence lock a process holds.
+held_convs() {
+    ls -l /proc/"$1"/fd 2>/dev/null | grep -oE 'presence/[0-9a-f-]{36}\.lock' | sed 's|presence/||; s|\.lock||' | sort -u || true
+}
 
-        # Keep the session's own flags; drop the ones that pick or seed a conversation.
-        local -a old_args=() args=()
-        mapfile -d '' -t old_args < <(tail -z -n +2 /proc/"$pid"/cmdline)
-        local i=0
-        while (( i < ${#old_args[@]} )); do
-            case "${old_args[i]}" in
-                --conversation=*|--resume=*|-r=*|-c|--continue|--prompt-interactive=*|-i=*) ;;
-                --conversation|--resume|-r|-i|--prompt-interactive) i=$((i+1)) ;;
-                *) args+=("${old_args[i]}") ;;
-            esac
-            i=$((i+1))
-        done
-        local cmd; cmd="cd $(printf %q "$cwd") && agy$(printf ' %q' "${args[@]}" "--conversation=$conv" -i "$resume_note")"
+# "pane_id pane_name" for every tmux pane running agy.
+agy_panes() {
+    tmux list-panes -a -F '#{pane_id} #{session_name}:#{window_index}.#{pane_index} #{pane_current_command}' 2>/dev/null |
+    awk '$3 == "agy" || $3 == "antigravity" { print $1, $2 }'
+}
 
-        if (( root_is_agy )); then
-            tmux respawn-pane -k -t "$pane" -c "$cwd" "$cmd"
-        else
-            kill -TERM "$pid" 2>/dev/null || true
-            for _ in $(seq 20); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
-            kill -KILL "$pid" 2>/dev/null || true
-            sleep 1
-            tmux send-keys -t "$pane" -l "$cmd"; tmux send-keys -t "$pane" Enter
-        fi
-        restarted=$((restarted+1))
+# The pane's conversation: its --conversation flag if that lock is held,
+# otherwise its only held lock. Empty when ambiguous.
+pane_conv() {
+    local pid="$1" flag held
+    flag="$(tr '\0' '\n' </proc/"$pid"/cmdline | sed -n 's/^--\(conversation\|resume\)=//p' | head -1)"
+    held="$(held_convs "$pid")"
+    if [[ -n "$flag" ]] && grep -qx "$flag" <<<"$held"; then echo "$flag"
+    elif [[ "$(grep -c . <<<"$held")" == 1 ]]; then echo "$held"; fi
+}
+
+host_sessions() {  # list sessions and whether each holds the conversation it was launched with
+    local pane name pid conv want
+    while read -r pane name; do
+        pid="$(pane_agy_pid "$pane")"; [[ -n "$pid" ]] || continue
+        conv="$(pane_conv "$pid")"
+        want="$(tr '\0' '\n' </proc/"$pid"/cmdline | sed -n 's/^--conversation=//p' | head -1)"
+        if [[ -z "$want" || "$want" == "$conv" ]]; then echo "ok    $name $conv $(readlink /proc/"$pid"/cwd)"
+        else echo "WRONG $name launched=$want holding=${conv:-?}"; fi
     done < <(agy_panes)
-    echo "restarted $restarted session(s)"
+}
+
+restart_pane() {  # restart_pane PANE NAME: relaunch agy in PANE on the same conversation
+    local pane="$1" name="$2" pid conv cwd root_is_agy=0
+    pid="$(pane_agy_pid "$pane")"; [[ -n "$pid" ]] || return 0
+    conv="$(pane_conv "$pid")"
+    if [[ -z "$conv" ]]; then echo "skip  $name: cannot tell its conversation (locks: $(held_convs "$pid" | tr '\n' ' '))"; return; fi
+    cwd="$(readlink /proc/"$pid"/cwd)"
+    [[ "$(tmux display -p -t "$pane" '#{pane_pid}')" == "$pid" ]] && root_is_agy=1
+
+    # Keep the session's own flags; drop the ones that pick or seed a conversation.
+    local -a old_args=() args=()
+    mapfile -d '' -t old_args < <(tail -z -n +2 /proc/"$pid"/cmdline)
+    local i=0
+    while (( i < ${#old_args[@]} )); do
+        case "${old_args[i]}" in
+            --conversation=*|--resume=*|-c|--continue|--prompt-interactive=*) ;;
+            --conversation|--resume|-r|-i|--prompt-interactive) i=$((i+1)) ;;
+            *) args+=("${old_args[i]}") ;;
+        esac
+        i=$((i+1))
+    done
+    # No -i here: a prompt queued during startup can land in a new conversation.
+    local cmd; cmd="cd $(printf %q "$cwd") && agy$(printf ' %q' "${args[@]}" "--conversation=$conv")"
+    echo "$name $conv $cwd $cmd" >>"$manifest"
+
+    if (( root_is_agy )); then
+        tmux respawn-pane -k -t "$pane" -c "$cwd" "$cmd"
+    else
+        kill -TERM "$pid" 2>/dev/null || true
+        for _ in $(seq 20); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
+        kill -KILL "$pid" 2>/dev/null || true
+        sleep 1
+        tmux send-keys -t "$pane" -l "$cmd"; tmux send-keys -t "$pane" Enter
+    fi
+
+    # Wait until the new process holds the conversation, let startup settle, then nudge.
+    local new=""
+    for _ in $(seq 60); do
+        sleep 1; new="$(pane_agy_pid "$pane")"
+        [[ -n "$new" && "$new" != "$pid" ]] && held_convs "$new" | grep -qx "$conv" && break
+    done
+    sleep 8
+    if ! held_convs "$(pane_agy_pid "$pane")" | grep -qx "$conv"; then
+        echo "WRONG $name: did not reopen $conv (manifest: $manifest)"; return
+    fi
+    tmux send-keys -t "$pane" -l "$resume_note"; tmux send-keys -t "$pane" Enter
+    sleep 10
+    if held_convs "$(pane_agy_pid "$pane")" | grep -qx "$conv"; then echo "ok    $name $conv"
+    else echo "WRONG $name: left $conv after the resume note (manifest: $manifest)"; fi
+}
+
+host_restart() {  # restart every agy pane in parallel; record each pane's conversation first
+    mkdir -p "$HOME/.cache/agy-fleet"
+    manifest="$HOME/.cache/agy-fleet/sessions-$(date +%Y%m%d-%H%M%S).txt"
+    local pane name
+    while read -r pane name; do restart_pane "$pane" "$name" & done < <(agy_panes)
+    wait
 }
 
 # ---- fleet orchestration ----------------------------------------------------
@@ -177,6 +228,7 @@ if [[ "${1:-}" == --here ]]; then
         login-start) host_login_start ;;
         login-finish) host_login_finish "$2" ;;
         restart) host_restart ;;
+        sessions) host_sessions ;;
     esac
     exit
 fi
@@ -192,5 +244,6 @@ case "${1:-}" in
         ;;
     finish) shift; finish "$@" ;;
     restart) shift; (( $# )) && hosts=("$@"); each restart ;;
+    sessions) each sessions ;;
     *) awk 'NR == 1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "$self"; exit 2 ;;
 esac
