@@ -1,0 +1,196 @@
+#!/usr/bin/env bash
+# Switch the Antigravity CLI (agy) account on every machine and resume every
+# running agy session on its own conversation.
+#
+# Usage:
+#   agy-fleet status             account, plugin sign-ins and sessions per host
+#   agy-fleet login              print a Google sign-in link per host, then read
+#                                the codes (or pass them later to `finish`)
+#   agy-fleet finish HOST=CODE…  sign each host in with its code, move its
+#                                plugin sign-ins to the new account, restart
+#                                its agy sessions
+#   agy-fleet restart [HOST…]    restart agy sessions on their conversations
+#
+# Each host gets its own Google sign-in (no shared tokens, no passwords).
+# Hosts: $AGY_FLEET_HOSTS (space-separated, "local" = this machine).
+
+set -Eeuo pipefail
+
+hosts=(${AGY_FLEET_HOSTS:-local kuzco-gpu-2 kuzco-gpu-0 inference-spark-0 inference-linux-worker-2})
+self="$(readlink -f "${BASH_SOURCE[0]:-$0}" 2>/dev/null || true)"
+login_session=agy-fleet-login
+resume_note='agy was restarted to switch accounts. Your conversation is intact; check the state of anything that was running when you stopped (commands, merges, CI), then continue exactly where you left off.'
+
+agy_dir="$HOME/.gemini/antigravity-cli"
+cfg_dir="$HOME/.config/antigravity"
+login_home="$HOME/.cache/agy-fleet/login-home"
+export PATH="/home/linuxbrew/.linuxbrew/bin:$HOME/.local/bin:$PATH"
+
+# ---- per-host steps (run on the target host) --------------------------------
+
+account() {  # email in a token file
+    python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["id_token_email"])' "$1" 2>/dev/null || echo none
+}
+
+host_status() {
+    local scope; scope="$(cat "$cfg_dir/credential-user-scope" 2>/dev/null || echo none)"
+    local signed_in; signed_in="$(python3 - "$cfg_dir/plugin-secrets.json" "$scope" <<'EOF'
+import json, sys
+try: secrets = json.load(open(sys.argv[1]))
+except FileNotFoundError: secrets = {}
+print(",".join(sorted(k.split(":")[1] for k in secrets if k.startswith(sys.argv[2] + "/"))) or "-")
+EOF
+)"
+    echo "account=$(account "$agy_dir/antigravity-oauth-token") plugins=$signed_in sessions=$(agy_panes | wc -l)"
+}
+
+host_login_start() {
+    tmux kill-session -t "$login_session" 2>/dev/null || true
+    rm -rf "$login_home"; mkdir -p "$login_home"; chmod 700 "$login_home"
+    tmux new-session -d -s "$login_session" -x 500 -y 60 -c "$login_home" "env HOME='$login_home' '$(command -v agy)'"
+    local url=""
+    for _ in $(seq 30); do
+        sleep 1
+        local screen; screen="$(tmux capture-pane -t "$login_session" -p -J 2>/dev/null | tr -d ' \n')"
+        if [[ "$screen" == *"Selectloginmethod"* ]]; then tmux send-keys -t "$login_session" Enter; continue; fi
+        url="$(grep -oE 'https://accounts\.google\.com/o/oauth2/auth[^ ]*state=[A-Za-z0-9_-]+' <<<"$screen" || true)"
+        [[ -n "$url" ]] && break
+    done
+    [[ -n "$url" ]] || { echo "ERROR no sign-in link (screen: $(tmux capture-pane -t "$login_session" -p | tr -s ' \n' ' ' | tail -c 300))"; return 1; }
+    echo "$url"
+}
+
+host_login_finish() {
+    local code="$1" token="$login_home/.gemini/antigravity-cli/antigravity-oauth-token"
+    tmux has-session -t "$login_session" 2>/dev/null || { echo "ERROR no pending sign-in; run agy-fleet login again"; return 1; }
+    tmux send-keys -t "$login_session" -l "$code"; tmux send-keys -t "$login_session" Enter
+    for _ in $(seq 60); do [[ -s "$token" && -s "$login_home/.config/antigravity/credential-user-scope" ]] && break; sleep 1; done
+    [[ -s "$token" ]] || { echo "ERROR sign-in failed (screen: $(tmux capture-pane -t "$login_session" -p | tr -s ' \n' ' ' | tail -c 300))"; return 1; }
+    [[ -s "$login_home/.config/antigravity/credential-user-scope" ]] \
+        || env HOME="$login_home" timeout 120 agy -p 'Reply OK' >/dev/null 2>&1 || true
+    tmux kill-session -t "$login_session" 2>/dev/null || true
+    local new_scope; new_scope="$(cat "$login_home/.config/antigravity/credential-user-scope" 2>/dev/null || true)"
+    [[ -n "$new_scope" ]] || { echo "ERROR signed in but agy wrote no account scope"; return 1; }
+
+    # Install the token; keep the old one beside it.
+    local stamp; stamp="$(date +%Y%m%d-%H%M%S)"
+    cp -p "$agy_dir/antigravity-oauth-token" "$agy_dir/antigravity-oauth-token.$stamp" 2>/dev/null || true
+    install -m 600 "$token" "$agy_dir/antigravity-oauth-token"
+    local old_scope; old_scope="$(cat "$cfg_dir/credential-user-scope" 2>/dev/null || true)"
+    printf '%s' "$new_scope" >"$cfg_dir/credential-user-scope"
+
+    # Plugin sign-ins are filed under the account scope; copy this host's own
+    # entries to the new scope so Linear/Notion stay signed in.
+    [[ -f "$cfg_dir/plugin-secrets.json" ]] && cp -p "$cfg_dir/plugin-secrets.json" "$cfg_dir/plugin-secrets.json.$stamp"
+    python3 - "$cfg_dir/plugin-secrets.json" "$old_scope" "$new_scope" <<'EOF'
+import json, os, sys
+path, old, new = sys.argv[1:]
+try: secrets = json.load(open(path))
+except FileNotFoundError: sys.exit()
+for key in list(secrets):
+    scope, rest = key.split("/", 1)
+    if scope == old: secrets.setdefault(f"{new}/{rest}", secrets[key])
+fd = os.open(path + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, "w") as f: json.dump(secrets, f, indent=2)
+os.replace(path + ".tmp", path)
+EOF
+    rm -rf "$login_home"
+    echo "signed in as $(account "$agy_dir/antigravity-oauth-token")"
+    host_restart
+}
+
+# "pane_id agy_pid root_is_agy" for every tmux pane running agy.
+agy_panes() {
+    tmux list-panes -a -F '#{pane_id} #{pane_pid} #{pane_current_command}' 2>/dev/null |
+    while read -r pane root cmd; do
+        [[ "$cmd" == agy || "$cmd" == antigravity ]] || continue
+        if [[ "$(cat /proc/"$root"/comm)" == "$cmd" ]]; then echo "$pane $root 1"
+        else echo "$pane $(pgrep -P "$root" -x "$cmd" | head -1) 0"; fi
+    done
+}
+
+host_restart() {
+    local restarted=0
+    while read -r pane pid root_is_agy; do
+        [[ -n "$pid" ]] || continue
+        # A running session holds a lock on presence/<conversation-id>.lock.
+        local conv; conv="$(ls -l /proc/"$pid"/fd 2>/dev/null | grep -oE 'presence/[0-9a-f-]{36}\.lock' | head -1 | sed 's|presence/||; s|\.lock||' || true)"
+        if [[ -z "$conv" ]]; then echo "skip $pane: no conversation id"; continue; fi
+        local cwd; cwd="$(readlink /proc/"$pid"/cwd)"
+
+        # Keep the session's own flags; drop the ones that pick or seed a conversation.
+        local -a old_args=() args=()
+        mapfile -d '' -t old_args < <(tail -z -n +2 /proc/"$pid"/cmdline)
+        local i=0
+        while (( i < ${#old_args[@]} )); do
+            case "${old_args[i]}" in
+                --conversation=*|--resume=*|-r=*|-c|--continue|--prompt-interactive=*|-i=*) ;;
+                --conversation|--resume|-r|-i|--prompt-interactive) i=$((i+1)) ;;
+                *) args+=("${old_args[i]}") ;;
+            esac
+            i=$((i+1))
+        done
+        local cmd; cmd="cd $(printf %q "$cwd") && agy$(printf ' %q' "${args[@]}" "--conversation=$conv" -i "$resume_note")"
+
+        if (( root_is_agy )); then
+            tmux respawn-pane -k -t "$pane" -c "$cwd" "$cmd"
+        else
+            kill -TERM "$pid" 2>/dev/null || true
+            for _ in $(seq 20); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
+            kill -KILL "$pid" 2>/dev/null || true
+            sleep 1
+            tmux send-keys -t "$pane" -l "$cmd"; tmux send-keys -t "$pane" Enter
+        fi
+        restarted=$((restarted+1))
+    done < <(agy_panes)
+    echo "restarted $restarted session(s)"
+}
+
+# ---- fleet orchestration ----------------------------------------------------
+
+on() {  # on HOST step [args…]: run a per-host step here or over ssh
+    local host="$1"; shift
+    if [[ "$host" == local ]]; then "$self" --here "$@"
+    else ssh -o ConnectTimeout=10 "$host" bash -s -- --here "$(printf '%q ' "$@")" <"$self"; fi
+}
+
+each() {  # each step [args…]: run on every host in parallel, prefix output
+    local host
+    for host in "${hosts[@]}"; do
+        ( on "$host" "$@" 2>&1 | sed "s/^/[$host] /" ) &
+    done
+    wait
+}
+
+finish() {
+    local pair
+    for pair in "$@"; do
+        ( on "${pair%%=*}" login-finish "${pair#*=}" 2>&1 | sed "s/^/[${pair%%=*}] /" ) &
+    done
+    wait
+}
+
+if [[ "${1:-}" == --here ]]; then
+    shift; eval "set -- $*"
+    case "$1" in
+        status) host_status ;;
+        login-start) host_login_start ;;
+        login-finish) host_login_finish "$2" ;;
+        restart) host_restart ;;
+    esac
+    exit
+fi
+
+case "${1:-}" in
+    status) each status ;;
+    login)
+        each login-start
+        [[ -t 0 ]] || { echo "Open each link, sign in, then: agy-fleet finish HOST=CODE …"; exit; }
+        pairs=()
+        for host in "${hosts[@]}"; do read -rp "code for $host: " code; [[ -n "$code" ]] && pairs+=("$host=$code"); done
+        finish "${pairs[@]}"
+        ;;
+    finish) shift; finish "$@" ;;
+    restart) shift; (( $# )) && hosts=("$@"); each restart ;;
+    *) awk 'NR == 1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "$self"; exit 2 ;;
+esac

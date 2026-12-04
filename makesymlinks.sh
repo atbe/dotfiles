@@ -49,6 +49,7 @@ links=(
     "global/zsh_plugins          : .zsh_plugins"
     "global/zshenv               : .zshenv"
     "global/llm.sh               : .llm.sh"
+    "global/bin/agy-fleet        : .local/bin/agy-fleet"
     "global/k9s/config.yaml      : .config/k9s/config.yaml"
     "global/k9s/views.yaml       : .config/k9s/views.yaml"
 )
