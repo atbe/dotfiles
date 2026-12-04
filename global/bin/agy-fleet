@@ -1,19 +1,24 @@
 #!/usr/bin/env bash
-# Switch the Antigravity CLI (agy) account on every machine and resume every
-# running agy session on its own conversation.
+# Manage the Antigravity CLI (agy) across machines: switch the Google account
+# everywhere, restart sessions on their own conversations, check MCP sign-ins.
 #
 # Usage:
-#   agy-fleet status             account, plugin sign-ins and sessions per host
-#   agy-fleet login              print a Google sign-in link per host, then read
-#                                the codes (or pass them later to `finish`)
-#   agy-fleet finish HOST=CODE…  sign each host in with its code, move its
-#                                plugin sign-ins to the new account, restart
-#                                its agy sessions
-#   agy-fleet restart [HOST…]    restart agy sessions on their conversations
-#   agy-fleet sessions           each session's conversation; flags WRONG ones
+#   agy-fleet login               switch account: prints one numbered Google
+#                                 sign-in link per machine, then reads the codes
+#                                 (paste them all at once as "1. CODE" lines).
+#                                 Each machine then moves its plugin sign-ins to
+#                                 the new account and restarts its sessions.
+#   agy-fleet finish N=CODE…      finish a login later (N = link number or host)
+#   agy-fleet status              account, plugin sign-ins and sessions per machine
+#   agy-fleet sessions            each session's conversation; flags WRONG ones
+#   agy-fleet check               ask a fresh agy on each machine for its
+#                                 Linear/Notion/Slack identity
+#   agy-fleet restart [-y] [HOST…]
+#                                 restart sessions on their own conversations
 #
-# Each host gets its own Google sign-in (no shared tokens, no passwords).
-# Hosts: $AGY_FLEET_HOSTS (space-separated, "local" = this machine).
+# Each machine gets its own Google sign-in (no shared tokens, no passwords).
+# Machines: $AGY_FLEET_HOSTS (space-separated, "local" = this machine).
+# Restart records every pane's conversation in ~/.cache/agy-fleet/ first.
 
 set -Eeuo pipefail
 
@@ -34,15 +39,20 @@ account() {  # email in a token file
 }
 
 host_status() {
-    local scope; scope="$(cat "$cfg_dir/credential-user-scope" 2>/dev/null || echo none)"
-    local signed_in; signed_in="$(python3 - "$cfg_dir/plugin-secrets.json" "$scope" <<'EOF'
+    local scope enabled signed_in servers
+    scope="$(cat "$cfg_dir/credential-user-scope" 2>/dev/null || echo none)"
+    enabled="$(agy plugin list 2>/dev/null | sed -n 's/^- \([^ ]*\) (enabled.*/\1/p' | paste -sd, -)"
+    signed_in="$(python3 - "$cfg_dir/plugin-secrets.json" "$scope" "$enabled" <<'EOF'
 import json, sys
 try: secrets = json.load(open(sys.argv[1]))
 except FileNotFoundError: secrets = {}
-print(",".join(sorted(k.split(":")[1] for k in secrets if k.startswith(sys.argv[2] + "/"))) or "-")
+enabled = sys.argv[3].split(",")
+names = {k.split(":")[1] for k in secrets if k.startswith(sys.argv[2] + "/")}
+print(",".join(sorted(n for n in names if n in enabled)) or "-")
 EOF
 )"
-    echo "account=$(account "$agy_dir/antigravity-oauth-token") plugins=$signed_in sessions=$(agy_panes | wc -l)"
+    servers="$(agy mcp list 2>/dev/null | awk 'NR > 1 && $3 == "enabled" { print $1 }' | paste -sd, -)"
+    echo "account=$(account "$agy_dir/antigravity-oauth-token") plugin-sign-ins=$signed_in mcp-servers=${servers:--} sessions=$(agy_panes | wc -l)"
 }
 
 host_login_start() {
@@ -66,7 +76,12 @@ host_login_finish() {
     tmux has-session -t "$login_session" 2>/dev/null || { echo "ERROR no pending sign-in; run agy-fleet login again"; return 1; }
     tmux send-keys -t "$login_session" -l "$code"; tmux send-keys -t "$login_session" Enter
     for _ in $(seq 60); do [[ -s "$token" && -s "$login_home/.config/antigravity/credential-user-scope" ]] && break; sleep 1; done
-    [[ -s "$token" ]] || { echo "ERROR sign-in failed (screen: $(tmux capture-pane -t "$login_session" -p | tr -s ' \n' ' ' | tail -c 300))"; return 1; }
+    if [[ ! -s "$token" ]]; then
+        local why; why="$(tmux capture-pane -t "$login_session" -p -J | tr -s ' \n' ' ' | grep -oE 'error: .*' | sed 's/ *Press any key.*//' | head -1 || true)"
+        tmux kill-session -t "$login_session" 2>/dev/null || true; rm -rf "$login_home"
+        echo "ERROR sign-in failed (${why:-no token after 60s}). Nothing changed; run agy-fleet login again for a new link."
+        return 1
+    fi
     [[ -s "$login_home/.config/antigravity/credential-user-scope" ]] \
         || env HOME="$login_home" timeout 120 agy -p 'Reply OK' >/dev/null 2>&1 || true
     tmux kill-session -t "$login_session" 2>/dev/null || true
@@ -197,6 +212,15 @@ host_restart() {  # restart every agy pane in parallel; record each pane's conve
     wait
 }
 
+host_check() {  # a fresh agy reports the identity each MCP server sees
+    local out
+    out="$(cd ~ && timeout 300 zsh -lic "agy -p 'Using only MCP tools, reply on one line exactly: LINEAR=<my linear email> NOTION=<my notion email> SLACK=<my slack user id>. Write NONE for any you cannot reach.'" 2>&1 || true)"
+    out="$(grep -oE 'LINEAR=.*' <<<"$out" | tail -1 || true)"
+    if [[ -z "$out" ]]; then echo "FAILED no answer from agy in 300s (an MCP server may be stuck connecting)"
+    elif [[ "$out" == *NONE* ]]; then echo "FAILED $out"
+    else echo "ok    $out"; fi
+}
+
 # ---- fleet orchestration ----------------------------------------------------
 
 on() {  # on HOST step [args…]: run a per-host step here or over ssh
@@ -205,20 +229,88 @@ on() {  # on HOST step [args…]: run a per-host step here or over ssh
     else ssh -o ConnectTimeout=10 "$host" bash -s -- --here "$(printf '%q ' "$@")" <"$self"; fi
 }
 
-each() {  # each step [args…]: run on every host in parallel, prefix output
-    local host
-    for host in "${hosts[@]}"; do
-        ( on "$host" "$@" 2>&1 | sed "s/^/[$host] /" ) &
-    done
-    wait
+# Colour ok/WRONG lines on a terminal.
+paint() {
+    if [[ -t 1 ]]; then sed -E $'s/(^\\[[^]]*\\] )(ok )/\\1\e[32m\\2\e[0m/; s/(^\\[[^]]*\\] )((WRONG|ERROR|FAILED|skip).*)/\\1\e[31m\\2\e[0m/'
+    else cat; fi
 }
 
-finish() {
-    local pair
-    for pair in "$@"; do
-        ( on "${pair%%=*}" login-finish "${pair#*=}" 2>&1 | sed "s/^/[${pair%%=*}] /" ) &
+# Run a step on every host in parallel, prefix output, end with a tally.
+each() {
+    local host log; log="$(mktemp)"
+    for host in "${hosts[@]}"; do
+        ( on "$host" "$@" 2>&1 || echo "ERROR could not reach $host" ) | sed -u "s/^/[$host] /" | tee -a "$log" | paint &
     done
     wait
+    local ok bad
+    ok="$(grep -c '^\[[^]]*\] ok ' "$log" || true)"; bad="$(grep -cE '^\[[^]]*\] (WRONG|ERROR|FAILED|skip)' "$log" || true)"
+    (( ok + bad )) && echo "== $ok ok, $bad need attention"
+    rm -f "$log"
+    (( bad == 0 ))
+}
+
+# finish N=CODE|HOST=CODE…: sign in each host with its code, in parallel.
+finish() {
+    local pair key host
+    local -a pairs=()
+    for pair in "$@"; do
+        key="${pair%%=*}"; host="$key"
+        [[ "$key" =~ ^[0-9]+$ ]] && host="${hosts[key-1]:-}"
+        [[ -n "$host" && "$pair" == *=* ]] || { echo "bad argument '$pair' (want N=CODE or HOST=CODE)"; return 2; }
+        pairs+=("$host=${pair#*=}")
+    done
+    hosts=(); for pair in "${pairs[@]}"; do hosts+=("${pair%%=*}"); done
+    local log; log="$(mktemp)"
+    for pair in "${pairs[@]}"; do
+        ( on "${pair%%=*}" login-finish "${pair#*=}" 2>&1 || true ) | sed -u "s/^/[${pair%%=*}] /" | tee -a "$log" | paint &
+    done
+    wait
+    echo "== $(grep -c '^\[[^]]*\] ok ' "$log" || true) sessions restarted ok, $(grep -cE '^\[[^]]*\] (WRONG|ERROR|skip)' "$log" || true) need attention"
+    rm -f "$log"
+}
+
+login() {
+    local dir; dir="$(mktemp -d)"
+    echo "Starting a sign-in on ${#hosts[@]} machines…"
+    local host i
+    for host in "${hosts[@]}"; do ( on "$host" login-start >"$dir/$host" 2>&1 || true ) & done
+    wait
+    local -a ready=()
+    for i in "${!hosts[@]}"; do
+        host="${hosts[i]}"
+        local url; url="$(grep -m1 '^https://' "$dir/$host" || true)"
+        if [[ -n "$url" ]]; then printf '\n%d. %s\n%s\n' $((i+1)) "$host" "$url"; ready+=("$i")
+        else printf '\n%d. %s  FAILED: %s\n' $((i+1)) "$host" "$(tail -c 300 "$dir/$host")"; fi
+    done
+    rm -rf "$dir"
+    (( ${#ready[@]} )) || return 1
+    echo
+    echo "Open each link in a browser signed in to the new Google account and copy the code it shows."
+    if [[ ! -t 0 ]]; then echo "Then run: agy-fleet finish 1=CODE 2=CODE …"; return; fi
+    echo "Paste the codes as '1. CODE' lines (all at once is fine), or one per prompt in order. Empty line when done."
+
+    local -A codes=()
+    local line n next numbered='^([0-9]+)[.):=](.+)$'
+    while (( ${#codes[@]} < ${#ready[@]} )); do
+        next=""; for i in "${ready[@]}"; do [[ -z "${codes[$i]:-}" ]] && { next="$i"; break; }; done
+        read -rp "code for $((next+1)). ${hosts[next]}: " line || break
+        line="$(tr -d '[:space:]' <<<"$line")"
+        [[ -n "$line" ]] || break
+        if [[ "$line" =~ $numbered ]]; then n=$((BASH_REMATCH[1]-1)); line="${BASH_REMATCH[2]}"; else n="$next"; fi
+        [[ " ${ready[*]} " == *" $n "* ]] || { echo "  no pending link $((n+1)); ignored"; continue; }
+        codes[$n]="$line"
+    done
+    local -a pairs=()
+    for n in "${!codes[@]}"; do pairs+=("$((n+1))=${codes[$n]}"); done
+    (( ${#pairs[@]} )) || { echo "No codes entered. Finish later with: agy-fleet finish N=CODE …"; return; }
+    echo "Signing in ${#pairs[@]} machine(s) and restarting their sessions…"
+    finish "${pairs[@]}"
+}
+
+confirm_restart() {
+    [[ -t 0 ]] || return 0
+    read -rp "Restart every agy session on: ${hosts[*]}? Each is interrupted, then resumed on its own conversation. [y/N] " a
+    [[ "$a" == [yY]* ]]
 }
 
 if [[ "${1:-}" == --here ]]; then
@@ -229,21 +321,21 @@ if [[ "${1:-}" == --here ]]; then
         login-finish) host_login_finish "$2" ;;
         restart) host_restart ;;
         sessions) host_sessions ;;
+        check) host_check ;;
     esac
     exit
 fi
 
 case "${1:-}" in
+    login) login ;;
+    finish) shift; (( $# )) || { echo "usage: agy-fleet finish N=CODE …"; exit 2; }; finish "$@" ;;
     status) each status ;;
-    login)
-        each login-start
-        [[ -t 0 ]] || { echo "Open each link, sign in, then: agy-fleet finish HOST=CODE …"; exit; }
-        pairs=()
-        for host in "${hosts[@]}"; do read -rp "code for $host: " code; [[ -n "$code" ]] && pairs+=("$host=$code"); done
-        finish "${pairs[@]}"
-        ;;
-    finish) shift; finish "$@" ;;
-    restart) shift; (( $# )) && hosts=("$@"); each restart ;;
     sessions) each sessions ;;
-    *) awk 'NR == 1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "$self"; exit 2 ;;
+    check) echo "Asking a fresh agy on each machine (up to 5 min)…"; each check ;;
+    restart)
+        shift; yes=0; [[ "${1:-}" == -y ]] && { yes=1; shift; }
+        (( $# )) && hosts=("$@")
+        (( yes )) || confirm_restart || { echo "Cancelled."; exit 1; }
+        each restart ;;
+    *) awk 'NR == 1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "$self"; [[ -z "${1:-}" || "$1" == -h || "$1" == --help ]]; exit $? ;;
 esac
