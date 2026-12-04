@@ -20,7 +20,7 @@ set -Eeuo pipefail
 hosts=(${AGY_FLEET_HOSTS:-local kuzco-gpu-2 kuzco-gpu-0 inference-spark-0 inference-linux-worker-2})
 self="$(readlink -f "${BASH_SOURCE[0]:-$0}" 2>/dev/null || true)"
 login_session=agy-fleet-login
-resume_note='agy was restarted to switch accounts. Your conversation is intact; check the state of anything that was running when you stopped (commands, merges, CI), then continue exactly where you left off.'
+resume_note='agy was restarted to pick up an account or MCP config change. Your conversation is intact; check the state of anything that was running when you stopped (commands, merges, CI), then continue exactly where you left off.'
 
 agy_dir="$HOME/.gemini/antigravity-cli"
 cfg_dir="$HOME/.config/antigravity"
