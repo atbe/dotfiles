@@ -52,7 +52,7 @@ type ModelSpec struct {
 // PreferredModels defines Abe's 3x3 cross-family roster (flagship, balanced, simple)
 // across Anthropic (claude), OpenAI (codex), and Google (agy).
 var PreferredModels = []ModelSpec{
-	// --- Anthropic (claude CLI: ladder low/medium/high/xhigh/max; cap & default at 2nd-highest = xhigh) ---
+	// --- Anthropic (claude CLI: capped and defaulted at high; never xhigh/max) ---
 	{
 		Canonical:      "claude-fable-5.2",
 		Family:         FamilyAnthropic,
@@ -60,8 +60,8 @@ var PreferredModels = []ModelSpec{
 		PrimaryBackend: BackendClaude,
 		NativeID:       "claude-fable-5-2",
 		SiblingModel:   "claude-opus-5.5",
-		AllowedEfforts: []string{"low", "medium", "high", "xhigh"},
-		DefaultEffort:  "xhigh",
+		AllowedEfforts: []string{"low", "medium", "high"},
+		DefaultEffort:  "high",
 		Aliases:        []string{"fable", "fable-5.2", "fable-5-2", "claude-fable-5-2", "anthropic-flagship"},
 		PricePer1M:     "$8 in / $40 out",
 		BestFor:        "Hardest architecture, deep math/finance/science, ambiguous long-horizon reasoning",
@@ -76,8 +76,8 @@ var PreferredModels = []ModelSpec{
 		FallbackBackend: BackendAgy,
 		FallbackNative:  "claude-opus-5-5",
 		SiblingModel:    "claude-fable-5.2",
-		AllowedEfforts:  []string{"low", "medium", "high", "xhigh"},
-		DefaultEffort:   "xhigh",
+		AllowedEfforts:  []string{"low", "medium", "high"},
+		DefaultEffort:   "high",
 		Aliases:         []string{"opus", "opus-5.5", "opus-5-5", "claude-opus-5-5", "anthropic", "claude"},
 		PricePer1M:      "$4 in / $20 out",
 		BestFor:         "Daily coding driver, large refactors, high-trust code reviews, agy fallback",
@@ -90,15 +90,15 @@ var PreferredModels = []ModelSpec{
 		PrimaryBackend: BackendClaude,
 		NativeID:       "claude-haiku-5-5",
 		SiblingModel:   "claude-opus-5.5",
-		AllowedEfforts: []string{"low", "medium", "high", "xhigh"},
-		DefaultEffort:  "xhigh",
+		AllowedEfforts: []string{"low", "medium", "high"},
+		DefaultEffort:  "high",
 		Aliases:        []string{"haiku", "haiku-5.5", "haiku-5-5", "claude-haiku-5-5", "anthropic-simple"},
 		PricePer1M:     "$0.10 in / $0.50 out (<=100k)",
 		BestFor:        "Ultra-cheap retrieval, extraction, log parsing, classification, tightly scoped edits",
 		AvoidWhen:      "Open-ended architecture, subtle concurrency bugs, or >100k prompt cliffs",
 	},
 
-	// --- OpenAI (codex CLI: thinking ladder low/medium/high/xhigh/max; cap & default at 2nd-highest = xhigh) ---
+	// --- OpenAI (codex CLI: capped and defaulted at high; never xhigh/max/ultra) ---
 	{
 		Canonical:      "gpt-6.2-astra",
 		Family:         FamilyOpenAI,
@@ -106,8 +106,8 @@ var PreferredModels = []ModelSpec{
 		PrimaryBackend: BackendCodex,
 		NativeID:       "gpt-6.2-astra",
 		SiblingModel:   "gpt-6.2-sol",
-		AllowedEfforts: []string{"low", "medium", "high", "xhigh"},
-		DefaultEffort:  "xhigh",
+		AllowedEfforts: []string{"low", "medium", "high"},
+		DefaultEffort:  "high",
 		Aliases:        []string{"astra", "gpt-astra", "openai-flagship"},
 		PricePer1M:     "~$8 in / $40 out",
 		BestFor:        "Hardest coding, security audits, complex multi-source debugging and system design",
@@ -120,8 +120,8 @@ var PreferredModels = []ModelSpec{
 		PrimaryBackend: BackendCodex,
 		NativeID:       "gpt-6.2-sol",
 		SiblingModel:   "gpt-6.2-astra",
-		AllowedEfforts: []string{"low", "medium", "high", "xhigh"},
-		DefaultEffort:  "xhigh",
+		AllowedEfforts: []string{"low", "medium", "high"},
+		DefaultEffort:  "high",
 		Aliases:        []string{"sol", "gpt-sol", "openai", "codex"},
 		PricePer1M:     "~$2 in / $10 out",
 		BestFor:        "Fast, cost-effective daily Codex coding, PR reviews, iterative test-fix loops",
@@ -134,8 +134,8 @@ var PreferredModels = []ModelSpec{
 		PrimaryBackend: BackendCodex,
 		NativeID:       "gpt-6-luna",
 		SiblingModel:   "gpt-6.2-sol",
-		AllowedEfforts: []string{"low", "medium", "high", "xhigh"},
-		DefaultEffort:  "xhigh",
+		AllowedEfforts: []string{"low", "medium", "high"},
+		DefaultEffort:  "high",
 		Aliases:        []string{"luna", "gpt-luna", "openai-simple"},
 		PricePer1M:     "~$0.10-$0.20 in / $0.50-$0.75 out",
 		BestFor:        "Ultra-cheap bulk extraction, structured retrieval, narrow well-specified tasks",

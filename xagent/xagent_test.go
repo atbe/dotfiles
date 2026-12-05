@@ -64,24 +64,15 @@ func TestResolveModelsAndEfforts(t *testing.T) {
 		}
 	}
 
-	// Verify second-to-highest thinking cap across every model in PreferredModels:
-	// Google Gemini -> high (never xhigh/max); Anthropic & OpenAI -> xhigh (never max/ultra).
+	// Verify universal high thinking cap across every model in PreferredModels:
+	// All families cap and default at high (never xhigh/max/ultra).
 	for _, m := range PreferredModels {
-		wantCap := "xhigh"
-		if m.Family == FamilyGoogle {
-			wantCap = "high"
+		if m.DefaultEffort != "high" {
+			t.Errorf("%s DefaultEffort = %q, want high", m.Canonical, m.DefaultEffort)
 		}
-		if m.DefaultEffort != wantCap {
-			t.Errorf("%s DefaultEffort = %q, want %q", m.Canonical, m.DefaultEffort, wantCap)
-		}
-		for _, over := range []string{"max", "ultra"} {
-			if got := m.ClampEffort(over); got != wantCap {
-				t.Errorf("%s ClampEffort(%q) = %q, want %q", m.Canonical, over, got, wantCap)
-			}
-		}
-		if m.Family == FamilyGoogle {
-			if got := m.ClampEffort("xhigh"); got != "high" {
-				t.Errorf("%s ClampEffort(xhigh) = %q, want high", m.Canonical, got)
+		for _, over := range []string{"xhigh", "max", "ultra"} {
+			if got := m.ClampEffort(over); got != "high" {
+				t.Errorf("%s ClampEffort(%q) = %q, want high", m.Canonical, over, got)
 			}
 		}
 	}

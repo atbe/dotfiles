@@ -62,7 +62,7 @@ func mcpTools() []mcpToolDef {
 					"model":         map[string]any{"type": "string", "description": "Model name/alias (flagship: claude-fable-5.2, gpt-6.2-astra, gemini-4-carbon; balanced: claude-opus-5.5, gpt-6.2-sol, gemini-4-neon; simple: claude-haiku-5.5, gpt-6-luna, gemini-4-hydrogen) or 'alt'."},
 					"caller_family": map[string]any{"type": "string", "description": "Your own model family to exclude when model='alt' (anthropic, openai, google)."},
 					"tier":          map[string]any{"type": "string", "description": "Tier when model='alt': simple (ultra-cheap workhorse), balanced (default daily driver), or flagship (hardest reasoning)."},
-					"effort":        map[string]any{"type": "string", "description": "Reasoning effort (capped at 2nd-highest: high for Gemini, xhigh for Claude/Codex; never max/ultra or Gemini xhigh)."},
+					"effort":        map[string]any{"type": "string", "description": "Reasoning effort: low, medium, or high (default and max cap: high; never xhigh/max/ultra)."},
 					"mode":          map[string]any{"type": "string", "description": "read (default, read-only) or write."},
 					"cwd":           map[string]any{"type": "string", "description": "Working directory for the delegated subagent."},
 					"worktree":      map[string]any{"type": "boolean", "description": "Isolate execution in a fresh git worktree (recommended for mode=write)."},
