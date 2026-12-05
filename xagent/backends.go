@@ -41,6 +41,8 @@ type BackendHealth struct {
 func ExtraBinDirs(home string) []string {
 	dirs := []string{
 		filepath.Join(home, ".local", "bin"),
+		filepath.Join(home, ".bun", "bin"),
+		filepath.Join(home, ".npm-global", "bin"),
 		"/opt/homebrew/bin",
 		"/home/linuxbrew/.linuxbrew/bin",
 		"/usr/local/bin",
