@@ -1,0 +1,437 @@
+package main
+
+import (
+	"bytes"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestEncryptDecryptRoundTrip(t *testing.T) {
+	plaintext := []byte("Avoid em dashes. Do not use excessive prose.\n")
+	pw := []byte("super-secret-passphrase")
+
+	enc, err := Encrypt(plaintext, pw)
+	if err != nil {
+		t.Fatalf("Encrypt: %v", err)
+	}
+	if !strings.Contains(string(enc), armorBegin) || !strings.Contains(string(enc), armorEnd) {
+		t.Fatalf("missing armor markers:\n%s", string(enc))
+	}
+	if bytes.Contains(enc, []byte("Avoid em dashes")) {
+		t.Fatalf("ciphertext leaked plaintext")
+	}
+
+	dec, err := Decrypt(enc, pw)
+	if err != nil {
+		t.Fatalf("Decrypt: %v", err)
+	}
+	if !bytes.Equal(dec, plaintext) {
+		t.Fatalf("roundtrip mismatch: got %q want %q", dec, plaintext)
+	}
+
+	if _, err := Decrypt(enc, []byte("wrong-password")); !errors.Is(err, ErrWrongPassword) {
+		t.Fatalf("expected ErrWrongPassword, got %v", err)
+	}
+	if _, err := Encrypt(plaintext, nil); !errors.Is(err, ErrEmptyPassword) {
+		t.Fatalf("expected ErrEmptyPassword, got %v", err)
+	}
+
+	tampered := bytes.Replace(enc, []byte("Version: 1"), []byte("Version: 9"), 1)
+	if _, err := Decrypt(tampered, pw); !errors.Is(err, ErrInvalidFormat) {
+		t.Fatalf("expected ErrInvalidFormat for bad version, got %v", err)
+	}
+
+	lines := strings.Split(string(enc), "\n")
+	for i, l := range lines {
+		if len(l) > 20 && !strings.HasPrefix(l, "-") && !strings.Contains(l, ":") {
+			c := 'A'
+			if l[0] == 'A' {
+				c = 'B'
+			}
+			lines[i] = string(c) + l[1:]
+			break
+		}
+	}
+	if _, err := Decrypt([]byte(strings.Join(lines, "\n")), pw); err == nil {
+		t.Fatalf("expected error on tampered ciphertext")
+	}
+}
+
+func makeSeededProfile(t *testing.T, repo, profile, starterRule string) string {
+	t.Helper()
+	dir := ProfileDir(repo, profile)
+	if err := os.MkdirAll(filepath.Join(dir, "ai-docs"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeFileAtomic(filepath.Join(dir, "AGENTS.md"), []byte(starterRule+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rep, err := GenerateProfileIndexes(dir)
+	if err != nil || !rep.OK() {
+		t.Fatalf("GenerateProfileIndexes(%s): err=%v errors=%v", profile, err, rep.Errors)
+	}
+	return dir
+}
+
+func TestDeterministicBundleAndPerProfileKeys(t *testing.T) {
+	repo := t.TempDir()
+	personalDir := makeSeededProfile(t, repo, ProfilePersonal, "Personal rule.")
+	workDir := makeSeededProfile(t, repo, ProfileWork, "Work rule.")
+
+	// Add a doc inside personal/ai-docs.
+	if _, rep, err := ScaffoldDoc(personalDir, "notes/habits", "Habits", "Daily habits.", "When planning personal routines."); err != nil || !rep.OK() {
+		t.Fatalf("ScaffoldDoc: err=%v rep=%+v", err, rep)
+	}
+
+	// Deterministic packing: two packs of the same tree produce identical bytes.
+	b1, err := PackDirDeterministic(personalDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b2, err := PackDirDeterministic(personalDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(b1, b2) {
+		t.Fatalf("PackDirDeterministic is not deterministic")
+	}
+
+	personalPw := []byte("personal-only-key")
+	workPw := []byte("work-only-key")
+
+	// Encrypt personal; second call is a no-op; force re-encrypts.
+	changed, err := EncryptProfile(repo, ProfilePersonal, personalPw, false, false)
+	if err != nil || !changed {
+		t.Fatalf("first EncryptProfile: changed=%v err=%v", changed, err)
+	}
+	changed, err = EncryptProfile(repo, ProfilePersonal, personalPw, false, false)
+	if err != nil || changed {
+		t.Fatalf("second EncryptProfile should be unchanged: changed=%v err=%v", changed, err)
+	}
+	changed, err = EncryptProfile(repo, ProfilePersonal, personalPw, true, false)
+	if err != nil || !changed {
+		t.Fatalf("forced EncryptProfile: changed=%v err=%v", changed, err)
+	}
+
+	// Encrypt work with a distinct key.
+	if changed, err := EncryptProfile(repo, ProfileWork, workPw, false, false); err != nil || !changed {
+		t.Fatalf("encrypt work: changed=%v err=%v", changed, err)
+	}
+
+	// Cross-key isolation.
+	if err := DecryptProfile(repo, ProfilePersonal, workPw); !errors.Is(err, ErrWrongPassword) {
+		t.Fatalf("work key should not decrypt personal: %v", err)
+	}
+	if err := DecryptProfile(repo, ProfileWork, personalPw); !errors.Is(err, ErrWrongPassword) {
+		t.Fatalf("personal key should not decrypt work: %v", err)
+	}
+
+	// Remove plaintext dir, decrypt back, verify perms (0700/0600) and tree proofs.
+	if err := removePlaintextProfile(repo, ProfilePersonal); err != nil {
+		t.Fatal(err)
+	}
+	if dirExists(personalDir) {
+		t.Fatalf("personalDir should have been removed")
+	}
+	if err := DecryptProfile(repo, ProfilePersonal, personalPw); err != nil {
+		t.Fatalf("DecryptProfile personal: %v", err)
+	}
+	info, err := os.Stat(ProfileAgentsFile(repo, ProfilePersonal))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("expected 0600 on AGENTS.md, got %04o", perm)
+	}
+	if rep := VerifyProfileTree(personalDir); !rep.OK() {
+		t.Fatalf("decrypted tree failed verification: %v", rep.Errors)
+	}
+
+	// Unpack atomically removes stale files that were not in the encrypted bundle.
+	staleFile := filepath.Join(workDir, "ai-docs", "stale.md")
+	if err := writeFileAtomic(staleFile, []byte("stale\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := DecryptProfile(repo, ProfileWork, workPw); err != nil {
+		t.Fatal(err)
+	}
+	if fileExists(staleFile) {
+		t.Fatalf("stale file should have been cleared on unpack")
+	}
+
+	// removePlaintextProfile refuses when .enc is missing.
+	if err := os.Remove(EncryptedPath(repo, ProfileWork)); err != nil {
+		t.Fatal(err)
+	}
+	if err := removePlaintextProfile(repo, ProfileWork); err == nil {
+		t.Fatalf("expected error removing plaintext without .enc")
+	}
+}
+
+func TestProgressiveDisclosureIndexingAndProofs(t *testing.T) {
+	repo := t.TempDir()
+	profDir := ProfileDir(repo, ProfileWork)
+	if err := os.MkdirAll(filepath.Join(profDir, "ai-docs"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeFileAtomic(filepath.Join(profDir, "AGENTS.md"), []byte("Avoid em dashes.\n\nSee `~/.ai-docs/engineering/go/testing.md#table-tests`.\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Add _meta.yaml for engineering topic.
+	engMeta := "title: Engineering\nsummary: Core engineering standards.\nwhen: When writing, reviewing, or debugging code.\n"
+	if err := writeFileAtomic(filepath.Join(profDir, "ai-docs", "engineering", "_meta.yaml"), []byte(engMeta), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Add nested docs with valid cross-references, anchors, and a fenced code block containing fake links (must be ignored).
+	testingDoc := `---
+title: Go Testing
+summary: Idiomatic Go test patterns.
+when: When writing or refactoring Go tests.
+tags: [go, testing]
+---
+
+# Go Testing
+
+## Table Tests
+
+Prefer table-driven tests. Also see [Style Guide](../style.md#naming) and ` + "`~/.ai-docs/writing.md`" + `.
+
+` + "```markdown\nSee `~/.ai-docs/does-not-exist-in-code-fence.md` and [fake](./nope.md).\n```" + `
+`
+	styleDoc := `---
+title: Code Style
+summary: Naming and layout rules.
+when: When naming packages, types, or functions.
+---
+
+# Code Style
+
+## Naming
+
+Keep identifiers short and clear.
+`
+	writingDoc := `---
+title: Writing Rules
+summary: Terse, accurate prose.
+when: When drafting docs, RFCs, or PR descriptions.
+---
+
+# Writing Rules
+
+No filler.
+`
+	if err := writeFileAtomic(filepath.Join(profDir, "ai-docs", "engineering", "go", "testing.md"), []byte(testingDoc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeFileAtomic(filepath.Join(profDir, "ai-docs", "engineering", "style.md"), []byte(styleDoc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeFileAtomic(filepath.Join(profDir, "ai-docs", "writing.md"), []byte(writingDoc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Generate indexes and prove everything passes.
+	rep1, err := GenerateProfileIndexes(profDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rep1.OK() {
+		t.Fatalf("expected clean verification, got errors: %v", rep1.Errors)
+	}
+	if rep1.DocCount != 3 || rep1.TopicCount != 2 || rep1.IndexCount != 3 {
+		t.Fatalf("unexpected counts: %+v", rep1)
+	}
+
+	// Determinism check: second run yields identical hash and index bytes.
+	rootIdx1, _ := os.ReadFile(filepath.Join(profDir, "ai-docs", "INDEX.md"))
+	rep2, err := GenerateProfileIndexes(profDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootIdx2, _ := os.ReadFile(filepath.Join(profDir, "ai-docs", "INDEX.md"))
+	if rep1.ManifestSHA256 != rep2.ManifestSHA256 || !bytes.Equal(rootIdx1, rootIdx2) {
+		t.Fatalf("indexing is not deterministic")
+	}
+
+	// Proof test A: Dangling link in a doc is caught and blocks EncryptProfile.
+	brokenLink := styleDoc + "\nSee `~/.ai-docs/missing-doc.md`.\n"
+	stylePath := filepath.Join(profDir, "ai-docs", "engineering", "style.md")
+	if err := writeFileAtomic(stylePath, []byte(brokenLink), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	repBroken, _ := GenerateProfileIndexes(profDir)
+	if repBroken.OK() || !containsSubstring(repBroken.Errors, "dangling reference") {
+		t.Fatalf("expected dangling reference error, got %v", repBroken.Errors)
+	}
+	if _, err := EncryptProfile(repo, ProfileWork, []byte("pw"), false, false); err == nil {
+		t.Fatalf("EncryptProfile must refuse to encrypt when verify fails")
+	}
+
+	// Proof test B: Broken #anchor is caught.
+	brokenAnchor := styleDoc + "\nSee `~/.ai-docs/writing.md#nonexistent-heading`.\n"
+	if err := writeFileAtomic(stylePath, []byte(brokenAnchor), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	repAnchor, _ := GenerateProfileIndexes(profDir)
+	if repAnchor.OK() || !containsSubstring(repAnchor.Errors, "broken anchor") {
+		t.Fatalf("expected broken anchor error, got %v", repAnchor.Errors)
+	}
+
+	// Restore valid styleDoc and reindex cleanly.
+	if err := writeFileAtomic(stylePath, []byte(styleDoc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if rep, _ := GenerateProfileIndexes(profDir); !rep.OK() {
+		t.Fatalf("expected clean restore, got %v", rep.Errors)
+	}
+
+	// Proof test C: Orphan file added without running index is caught (both orphan + stale manifest).
+	orphanPath := filepath.Join(profDir, "ai-docs", "unindexed.md")
+	orphanDoc := "---\ntitle: Unindexed\nsummary: Not indexed yet.\nwhen: Never.\n---\n\n# Unindexed\n"
+	if err := writeFileAtomic(orphanPath, []byte(orphanDoc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	repOrphan := VerifyProfileTree(profDir)
+	if repOrphan.OK() || !containsSubstring(repOrphan.Errors, "unreachable orphan") || !containsSubstring(repOrphan.Errors, "manifest-sha256 mismatch") {
+		t.Fatalf("expected orphan + manifest mismatch, got %v", repOrphan.Errors)
+	}
+	_ = os.Remove(orphanPath)
+
+	// Proof test D: Missing frontmatter & bad filename are caught.
+	badPath := filepath.Join(profDir, "ai-docs", "Bad Name.md")
+	if err := writeFileAtomic(badPath, []byte("# No Frontmatter\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	repBad := VerifyProfileTree(profDir)
+	if repBad.OK() || !containsSubstring(repBad.Errors, "kebab-case") || !containsSubstring(repBad.Errors, "missing YAML frontmatter") {
+		t.Fatalf("expected kebab-case + frontmatter errors, got %v", repBad.Errors)
+	}
+}
+
+func containsSubstring(list []string, sub string) bool {
+	for _, s := range list {
+		if strings.Contains(s, sub) {
+			return true
+		}
+	}
+	return false
+}
+
+func TestWhoamiSeedReadAndSet(t *testing.T) {
+	home := t.TempDir()
+
+	id, seeded, err := EnsureIdentity(home, false, ProfilePersonal, true)
+	if err != nil {
+		t.Fatalf("EnsureIdentity dryRun: %v", err)
+	}
+	if !seeded || id.Device != ProfilePersonal || id.Name != defaultOwnerName || id.Hostname == "" {
+		t.Fatalf("unexpected dryRun identity: seeded=%v id=%+v", seeded, id)
+	}
+	if fileExists(WhoamiPath(home)) {
+		t.Fatalf("dry-run should not write ~/whoami")
+	}
+
+	id, seeded, err = EnsureIdentity(home, false, "", false)
+	if err != nil {
+		t.Fatalf("EnsureIdentity real: %v", err)
+	}
+	if !seeded || id.Device != ProfileWork || id.Name != defaultOwnerName {
+		t.Fatalf("unexpected seeded identity: seeded=%v id=%+v", seeded, id)
+	}
+
+	id2, seeded2, err := EnsureIdentity(home, false, "", false)
+	if err != nil {
+		t.Fatalf("second EnsureIdentity: %v", err)
+	}
+	if seeded2 || id2.Device != ProfileWork {
+		t.Fatalf("expected existing work identity, got seeded=%v id=%+v", seeded2, id2)
+	}
+
+	home2 := t.TempDir()
+	if err := os.WriteFile(WhoamiPath(home2), []byte("device=personal\nemail=abe@example.com\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	id3, seeded3, err := EnsureIdentity(home2, false, "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if seeded3 || id3.Device != ProfilePersonal || id3.Extra["email"] != "abe@example.com" {
+		t.Fatalf("unexpected minimal identity: seeded=%v id=%+v", seeded3, id3)
+	}
+
+	id4, err := SetIdentityDevice(WhoamiPath(home2), ProfileWork)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if id4.Device != ProfileWork || id4.Extra["email"] != "abe@example.com" {
+		t.Fatalf("SetIdentityDevice lost fields: %+v", id4)
+	}
+}
+
+func TestLinkAgentRulesAndAiDocsBackup(t *testing.T) {
+	repo := t.TempDir()
+	home := t.TempDir()
+	backupDir := filepath.Join(home, "dotfiles_old", "test")
+
+	makeSeededProfile(t, repo, ProfilePersonal, "hello rules")
+
+	existingGemini := filepath.Join(home, ".gemini", "AGENTS.md")
+	if err := writeFileAtomic(existingGemini, []byte("old gemini rules\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Dry run should plan 4 links (claude, codex, agy, ~/.ai-docs) and 1 backup.
+	stats, err := linkAgentRules(repo, home, ProfilePersonal, backupDir, true, colors{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.Linked != 4 || stats.BackedUp != 1 {
+		t.Fatalf("dry-run stats = %+v, want Linked=4 BackedUp=1", stats)
+	}
+	if fileExists(filepath.Join(backupDir, ".gemini", "AGENTS.md")) {
+		t.Fatalf("dry-run should not move files")
+	}
+
+	// Real link.
+	stats, err = linkAgentRules(repo, home, ProfilePersonal, backupDir, false, colors{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.Linked != 4 || stats.BackedUp != 1 {
+		t.Fatalf("link stats = %+v, want Linked=4 BackedUp=1", stats)
+	}
+
+	backed, err := os.ReadFile(filepath.Join(backupDir, ".gemini", "AGENTS.md"))
+	if err != nil || string(backed) != "old gemini rules\n" {
+		t.Fatalf("backup mismatch: content=%q err=%v", string(backed), err)
+	}
+
+	for _, tgt := range AgentTargets {
+		dst := filepath.Join(home, tgt.RelHome)
+		got, err := os.Readlink(dst)
+		if err != nil {
+			t.Fatalf("readlink %s: %v", dst, err)
+		}
+		want := ProfileAgentsFile(repo, ProfilePersonal)
+		if tgt.IsDir {
+			want = ProfileAiDocsDir(repo, ProfilePersonal)
+		}
+		if got != want {
+			t.Fatalf("%s -> %s, want %s", dst, got, want)
+		}
+	}
+
+	// Re-running is idempotent.
+	stats, err = linkAgentRules(repo, home, ProfilePersonal, backupDir, false, colors{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.Linked != 0 || stats.Skipped != 4 || stats.BackedUp != 0 {
+		t.Fatalf("re-run stats = %+v, want Linked=0 Skipped=4 BackedUp=0", stats)
+	}
+}

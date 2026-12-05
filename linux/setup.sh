@@ -121,8 +121,18 @@ sudo apt-get install --yes \
     xclip \
     zsh
 
-printf '\n==> Linking dotfiles\n'
-"$dotfiles_dir/makesymlinks.sh"
+printf '\n==> Ensuring Go is installed\n'
+if ! command -v go >/dev/null 2>&1; then
+    go_version="${GO_VERSION:-1.24.2}"
+    curl -fsLo "/tmp/go.tar.gz" "https://go.dev/dl/go${go_version}.linux-${deb_arch}.tar.gz"
+    sudo rm -rf /usr/local/go
+    sudo tar -C /usr/local -xzf "/tmp/go.tar.gz"
+    rm -f "/tmp/go.tar.gz"
+    export PATH="/usr/local/go/bin:$PATH"
+fi
+
+printf '\n==> Linking dotfiles and setting up agent rules\n'
+"$dotfiles_dir/setup.sh"
 
 printf '\n==> Installing Antibody and zsh plugins\n'
 export PATH="$HOME/.local/bin:$PATH"

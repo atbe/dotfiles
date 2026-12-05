@@ -1,0 +1,347 @@
+# Task naming convention
+# ----------------------
+# Tasks are grouped by domain using a `domain:action` namespace, e.g.
+#   env:setup  check:env  agents:encrypt  agents:decrypt  cli:build  cli:test
+#   git:setup-hooks
+# Run `task --list` to browse all available tasks.
+
+version: "3"
+
+vars:
+  GO_VERSION: '{{.GO_VERSION | default "1.24.2"}}'
+
+tasks:
+  # region Environment setup
+
+  env:setup:
+    desc: Full machine setup (check/install dependencies, then run ./setup.sh)
+    interactive: true
+    cmds:
+      - task: check:env
+      - task: setup
+
+  check:env:
+    aliases: [check-env]
+    silent: true
+    interactive: true
+    desc: Check and install required machine dependencies (macOS & Linux, arm64 & amd64)
+    vars:
+      SKIP_CONFIRM:
+        sh: echo "{{.CLI_ARGS}}" | grep -q -- "-y" && echo "true" || echo "false"
+    cmds:
+      - |
+        OS="$(uname -s)"
+        RAW_ARCH="$(uname -m)"
+        case "$RAW_ARCH" in
+          x86_64|amd64)  ARCH="amd64" ;;
+          arm64|aarch64) ARCH="arm64" ;;
+          *)             ARCH="$RAW_ARCH" ;;
+        esac
+        echo "Platform: ${OS} (${ARCH})"
+        if [[ "$OS" != "Darwin" && "$OS" != "Linux" ]]; then
+          echo "❌ Unsupported platform: $OS"
+          exit 1
+        fi
+
+      - |
+        OS="$(uname -s)"
+        if [[ "$OS" == "Darwin" ]]; then
+          echo -e "\nChecking if Homebrew is installed"
+          if ! command -v brew >/dev/null 2>&1; then
+            echo -e "🚨 Homebrew is not installed\n"
+            if [[ "{{.SKIP_CONFIRM}}" != "true" ]]; then
+              echo "Press enter to install Homebrew"
+              read -r
+            else
+              echo "Installing Homebrew"
+            fi
+            /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
+            for d in /opt/homebrew/bin /usr/local/bin; do
+              if [[ -x "$d/brew" ]]; then
+                eval "$("$d/brew" shellenv)"
+              fi
+            done
+          fi
+          echo "Homebrew is installed ✅"
+        fi
+
+      - |
+        echo -e "\nChecking if Go is installed"
+        for d in /opt/homebrew/bin /usr/local/go/bin /home/linuxbrew/.linuxbrew/bin; do
+          if [[ -d "$d" ]] && [[ ":$PATH:" != *":$d:"* ]]; then
+            export PATH="$d:$PATH"
+          fi
+        done
+        if ! command -v go >/dev/null 2>&1; then
+          echo -e "🚨 Go is not installed\n"
+          if [[ "{{.SKIP_CONFIRM}}" != "true" ]]; then
+            echo "Press enter to install Go"
+            read -r
+          else
+            echo "Installing Go"
+          fi
+
+          OS="$(uname -s)"
+          case "$(uname -m)" in
+            x86_64|amd64)  GO_ARCH="amd64" ;;
+            arm64|aarch64) GO_ARCH="arm64" ;;
+            *) echo "❌ Unsupported architecture for Go: $(uname -m)"; exit 1 ;;
+          esac
+
+          if [[ "$OS" == "Darwin" ]]; then
+            brew install go
+          elif [[ "$OS" == "Linux" ]]; then
+            if command -v brew >/dev/null 2>&1; then
+              brew install go
+            else
+              TARBALL="go{{.GO_VERSION}}.linux-${GO_ARCH}.tar.gz"
+              curl -fsSL "https://go.dev/dl/${TARBALL}" -o "/tmp/${TARBALL}"
+              sudo rm -rf /usr/local/go
+              sudo tar -C /usr/local -xzf "/tmp/${TARBALL}"
+              rm -f "/tmp/${TARBALL}"
+              export PATH="/usr/local/go/bin:$PATH"
+            fi
+          fi
+
+          if ! command -v go >/dev/null 2>&1; then
+            echo "❌ Failed to install Go. Install manually from https://go.dev/dl/"
+            exit 1
+          fi
+        fi
+        echo "Go ($(go version | awk '{print $3}')) is installed ✅"
+
+      - |
+        echo -e "\nChecking if Task (go-task) is installed"
+        if ! command -v task >/dev/null 2>&1; then
+          echo -e "🚨 task is not installed\n"
+          if [[ "{{.SKIP_CONFIRM}}" != "true" ]]; then
+            echo "Press enter to install task"
+            read -r
+          else
+            echo "Installing task"
+          fi
+          if [[ "$(uname -s)" == "Darwin" ]]; then
+            brew install go-task/tap/go-task
+          elif [[ "$(uname -s)" == "Linux" ]]; then
+            case "$(uname -m)" in
+              x86_64|amd64)  T_ARCH="amd64" ;;
+              arm64|aarch64) T_ARCH="arm64" ;;
+              *) echo "❌ Unsupported arch for task: $(uname -m)"; exit 1 ;;
+            esac
+            mkdir -p "$HOME/.local/bin"
+            curl -fsSL "https://github.com/go-task/task/releases/latest/download/task_linux_${T_ARCH}.tar.gz" \
+              | tar -xz -C "$HOME/.local/bin" task
+          fi
+        fi
+        echo "Task ($(task --version 2>/dev/null || echo ok)) is installed ✅"
+
+      - |
+        echo -e "\nChecking core CLI tools (git, tmux, zsh, fzf, nvim, gh, jq)"
+        MISSING=()
+        for tool in git tmux zsh fzf nvim gh jq; do
+          command -v "$tool" >/dev/null 2>&1 || MISSING+=("$tool")
+        done
+
+        if [[ "${#MISSING[@]}" -gt 0 ]]; then
+          echo -e "🚨 Missing tools: ${MISSING[*]}\n"
+          if [[ "{{.SKIP_CONFIRM}}" != "true" ]]; then
+            echo "Press enter to install missing tools"
+            read -r
+          else
+            echo "Installing missing tools"
+          fi
+
+          if [[ "$(uname -s)" == "Darwin" ]]; then
+            BREW_PKGS=()
+            for t in "${MISSING[@]}"; do
+              if [[ "$t" == "nvim" ]]; then BREW_PKGS+=("neovim"); else BREW_PKGS+=("$t"); fi
+            done
+            brew install "${BREW_PKGS[@]}"
+          elif [[ "$(uname -s)" == "Linux" ]] && command -v apt-get >/dev/null 2>&1; then
+            APT_PKGS=()
+            for t in "${MISSING[@]}"; do
+              if [[ "$t" == "nvim" ]]; then APT_PKGS+=("neovim"); else APT_PKGS+=("$t"); fi
+            done
+            sudo apt-get update && sudo apt-get install -y "${APT_PKGS[@]}"
+          else
+            echo "⚠️  Install manually with your package manager: ${MISSING[*]}"
+          fi
+        fi
+        echo "Core CLI tools are installed ✅"
+
+      - task: git:setup-hooks
+
+      - |
+        echo -e "\nChecking ~/whoami and agent CLIs (claude, codex, agy)"
+        if [[ -f "$HOME/whoami" ]]; then
+          DEVICE="$(grep -E '^device=' "$HOME/whoami" 2>/dev/null | head -n1 | cut -d= -f2- || echo "unset")"
+          echo "  ~/whoami: present (device=${DEVICE}) ✅"
+        else
+          echo "  ⚠️  ~/whoami: not found (run './setup.sh' or 'dotfiles whoami init' to seed it)"
+        fi
+
+        for cli in claude codex agy; do
+          if command -v "$cli" >/dev/null 2>&1; then
+            echo "  ${cli}: installed ✅"
+          else
+            echo "  ${cli}: not installed (skipped)"
+          fi
+        done
+
+        for rule_path in ".claude/CLAUDE.md" ".codex/AGENTS.md" ".gemini/AGENTS.md" ".ai-docs"; do
+          if [[ -L "$HOME/$rule_path" && -e "$HOME/$rule_path" ]]; then
+            echo "  ~/${rule_path}: linked -> $(readlink "$HOME/$rule_path") ✅"
+          elif [[ -e "$HOME/$rule_path" ]]; then
+            echo "  ⚠️  ~/${rule_path}: regular file/dir (run './setup.sh' to link decrypted rules)"
+          else
+            echo "  ⚠️  ~/${rule_path}: missing (run './setup.sh' to decrypt and link rules)"
+          fi
+        done
+
+      - |
+        echo -e "\nEnvironment check complete ✅"
+        echo "Next: run 'task setup' (or './setup.sh') to link dotfiles and decrypt agent rules."
+
+  # endregion
+
+  # region Setup & symlinks
+
+  setup:
+    desc: Link dotfiles, seed ~/whoami if missing, decrypt & link agent rules, build CLIs
+    interactive: true
+    cmds:
+      - ./setup.sh {{.CLI_ARGS}}
+
+  setup:dry-run:
+    desc: Preview what ./setup.sh would do without modifying files
+    cmds:
+      - ./setup.sh --dry-run {{.CLI_ARGS}}
+
+  # endregion
+
+  # region Agent rules & progressive disclosure (~/.ai-docs)
+
+  agents:index:
+    aliases: [index]
+    desc: Deterministically regenerate ai-docs/**/INDEX.md & AGENTS.md index block
+    deps: [cli:build]
+    cmds:
+      - '"$HOME/.local/bin/dotfiles" index {{.CLI_ARGS}}'
+
+  agents:verify:
+    aliases: [verify]
+    desc: Prove ~/.ai-docs schema, links, anchors, reachability, and manifest hashes
+    deps: [cli:build]
+    cmds:
+      - '"$HOME/.local/bin/dotfiles" verify {{.CLI_ARGS}}'
+
+  agents:new:
+    aliases: [new]
+    desc: Scaffold a new doc under ai-docs/ with frontmatter and reindex
+    deps: [cli:build]
+    cmds:
+      - '"$HOME/.local/bin/dotfiles" new {{.CLI_ARGS}}'
+
+  agents:encrypt:
+    aliases: [encrypt]
+    desc: Verify, pack, and encrypt agents/<profile>/ into agents/<profile>.enc
+    deps: [cli:build]
+    interactive: true
+    cmds:
+      - '"$HOME/.local/bin/dotfiles" encrypt {{.CLI_ARGS}}'
+
+  agents:decrypt:
+    aliases: [decrypt]
+    desc: Decrypt agents/<profile>.enc to agents/<profile>/ (0700/0600) and link
+    deps: [cli:build]
+    interactive: true
+    cmds:
+      - '"$HOME/.local/bin/dotfiles" decrypt {{.CLI_ARGS}}'
+
+  agents:edit:
+    aliases: [edit]
+    desc: Decrypt (if needed), edit AGENTS.md or a doc, reindex, and re-encrypt
+    deps: [cli:build]
+    interactive: true
+    cmds:
+      - '"$HOME/.local/bin/dotfiles" edit {{.CLI_ARGS}}'
+
+  agents:lock:
+    aliases: [lock]
+    desc: Remove decrypted plaintext agents/<profile>/ dirs (keeps .enc intact)
+    deps: [cli:build]
+    cmds:
+      - '"$HOME/.local/bin/dotfiles" lock {{.CLI_ARGS}}'
+
+  agents:status:
+    aliases: [status]
+    desc: Show ~/whoami, bundles, verification proof, CLI/~/.ai-docs symlinks, hooks
+    deps: [cli:build]
+    cmds:
+      - '"$HOME/.local/bin/dotfiles" status'
+
+  whoami:
+    desc: Show, initialize, or update ~/whoami (e.g. task whoami -- set personal)
+    deps: [cli:build]
+    interactive: true
+    cmds:
+      - '"$HOME/.local/bin/dotfiles" whoami {{.CLI_ARGS}}'
+
+  # endregion
+
+  # region Go CLIs & git hooks
+
+  cli:build:
+    aliases: [build]
+    desc: Build dotfiles, xagent, and agy-fleet Go CLIs into ~/.local/bin
+    cmds:
+      - |
+        mkdir -p "$HOME/.local/bin"
+        (cd cli && CGO_ENABLED=0 go build -o "$HOME/.local/bin/dotfiles" .)
+        (cd xagent && CGO_ENABLED=0 go build -o "$HOME/.local/bin/xagent" .)
+        rm -f "$HOME/.local/bin/agy-fleet"
+        (cd agy-fleet &&
+          CGO_ENABLED=0 go build -o "$HOME/.local/bin/agy-fleet" . &&
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o "$HOME/.local/bin/agy-fleet-linux-amd64" . &&
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o "$HOME/.local/bin/agy-fleet-linux-arm64" .)
+        echo "Built dotfiles, xagent, and agy-fleet into ~/.local/bin ✅"
+
+  cli:test:
+    aliases: [test]
+    desc: Run Go unit tests for cli/, xagent/, and agy-fleet/
+    cmds:
+      - (cd cli && go test -v ./...)
+      - (cd xagent && go test -v ./...)
+      - (cd agy-fleet && go test ./...)
+
+  xagent:doctor:
+    desc: Check claude, codex, and agy CLIs, live auth, and MCP registration
+    deps: [cli:build]
+    cmds:
+      - '"$HOME/.local/bin/xagent" doctor --deep {{.CLI_ARGS}}'
+
+  xagent:install-mcp:
+    desc: Register xagent stdio MCP server globally in claude, codex, and agy
+    deps: [cli:build]
+    cmds:
+      - '"$HOME/.local/bin/xagent" install-mcp {{.CLI_ARGS}}'
+
+  git:setup-hooks:
+    aliases: [setup-git-hooks]
+    desc: Install git pre-commit hook preventing plaintext agents/*.md commits
+    deps: [cli:build]
+    cmds:
+      - '"$HOME/.local/bin/dotfiles" hook-install'
+
+  env:bootstrap:mac:
+    desc: Install Homebrew bundle packages on macOS (brew/Brewfile)
+    cmds:
+      - brew bundle --file=brew/Brewfile
+
+  env:bootstrap:linux:
+    desc: Run full Linux package and plugin bootstrap (linux/setup.sh)
+    interactive: true
+    cmds:
+      - ./linux/setup.sh
+
+  # endregion

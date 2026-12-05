@@ -1,0 +1,1244 @@
+// dotfiles manages machine setup, ~/whoami identity, dotfile symlinks,
+// progressive-disclosure ~/.ai-docs indexing/verification, and per-profile
+// password-encrypted agent rule bundles (CLAUDE.md / AGENTS.md / ~/.ai-docs).
+package main
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+
+	"golang.org/x/term"
+)
+
+type colors struct {
+	ok, skip, warn, err, bold, reset string
+}
+
+func getColors() colors {
+	if os.Getenv("NO_COLOR") == "" && term.IsTerminal(int(os.Stdout.Fd())) {
+		return colors{
+			ok:    "\033[32m",
+			skip:  "\033[2m",
+			warn:  "\033[33m",
+			err:   "\033[31m",
+			bold:  "\033[1m",
+			reset: "\033[0m",
+		}
+	}
+	return colors{}
+}
+
+type command struct {
+	name, args, short, long string
+	run                     func(args []string) int
+}
+
+var commands []command
+
+func init() {
+	commands = []command{
+		{
+			name:  "setup",
+			args:  "[--dry-run] [--skip-agents] [--profile personal|work]",
+			short: "link dotfiles, seed ~/whoami, decrypt & link agent rules + ~/.ai-docs",
+			long: `Replaces makesymlinks.sh. Safe to re-run (idempotent, backs up conflicts
+to ~/dotfiles_old/<timestamp>/).
+
+Steps:
+  1. Reads ~/whoami (seeds it with name, hostname, os, arch, device if missing).
+  2. Symlinks OS and global dotfiles into $HOME.
+  3. Decrypts agents/<profile>.enc -> agents/<profile>/, verifies index integrity,
+     and links:
+       ~/.claude/CLAUDE.md   -> agents/<profile>/AGENTS.md   (claude)
+       ~/.codex/AGENTS.md    -> agents/<profile>/AGENTS.md   (codex)
+       ~/.gemini/AGENTS.md   -> agents/<profile>/AGENTS.md   (agy)
+       ~/.ai-docs            -> agents/<profile>/ai-docs     (progressive docs)
+  4. Runs best-effort post-steps: k9s namespace lock, agy-fleet build,
+     macOS LaunchAgents reload, and git pre-commit hook install.
+
+Flags:
+  -n, --dry-run                show planned changes without modifying files
+      --skip-agents            skip decrypting and linking agent rules
+      --profile personal|work  override device profile from ~/whoami
+      --repo PATH              dotfiles repository path`,
+			run: cmdSetup,
+		},
+		{
+			name:  "index",
+			args:  "[personal|work|all]",
+			short: "deterministically regenerate ai-docs/**/INDEX.md & AGENTS.md index",
+			long: `Scans agents/<profile>/ai-docs/, generates deterministic INDEX.md files
+for every directory (with manifest SHA-256 hashes), updates the progressive
+disclosure block in AGENTS.md, and runs all verification proofs.`,
+			run: cmdIndex,
+		},
+		{
+			name:  "verify",
+			args:  "[personal|work|all]",
+			short: "prove ~/.ai-docs schema, links, anchors, reachability, & index hashes",
+			long: `Runs deterministic correctness proofs on decrypted profile tree(s):
+  1. AGENTS.md progressive-disclosure block present and byte-for-byte fresh
+  2. Filename & directory kebab-case hygiene (no stray files or empty dirs)
+  3. Required YAML frontmatter (title, summary, when) on every leaf doc
+  4. Zero dangling references (~/.ai-docs/... and relative links) + #anchors
+  5. 100% reachability from AGENTS.md (zero orphan markdown files)
+  6. Every INDEX.md matches deterministic generator output byte-for-byte
+  7. Embedded manifest-sha256 matches canonical tree content hash`,
+			run: cmdVerify,
+		},
+		{
+			name:  "new",
+			args:  "<relpath> [--profile personal|work] [--title T] [--summary S] [--when W]",
+			short: "scaffold a new doc under ai-docs/ with frontmatter and reindex",
+			long: `Creates agents/<profile>/ai-docs/<relpath>.md with valid frontmatter and
+immediately regenerates & verifies all indexes.
+
+Example:
+  dotfiles new engineering/code-review --profile work \
+    --title "Code Review" \
+    --summary "Checklist for reviewing PRs." \
+    --when "When reviewing a pull request or diff."`,
+			run: cmdNew,
+		},
+		{
+			name:  "encrypt",
+			args:  "[personal|work|all] [--force] [--no-verify]",
+			short: "verify, pack, and encrypt agents/<profile>/ into agents/<profile>.enc",
+			long: `Verifies tree integrity, creates a deterministic tar.gz bundle of
+agents/<profile>/, and encrypts it with Argon2id + AES-256-GCM.
+Each profile (personal, work) has its own independent encryption password.
+
+Unchanged bundles (where existing .enc decrypts to identical canonical archive
+bytes with the given password) are left untouched to keep git diffs clean.
+
+Flags:
+  -f, --force       re-encrypt even if bundle matches existing .enc
+      --no-verify   skip deterministic index/reference verification before encrypting
+      --repo PATH   dotfiles repository path
+
+Environment:
+  DOTFILES_PASSWORD_PERSONAL  password for personal profile (optional)
+  DOTFILES_PASSWORD_WORK      password for work profile (optional)
+  DOTFILES_PASSWORD           fallback password (optional)`,
+			run: cmdEncrypt,
+		},
+		{
+			name:  "decrypt",
+			args:  "[personal|work|all] [--no-link]",
+			short: "decrypt agents/<profile>.enc -> agents/<profile>/ (0600) and link",
+			long: `Decrypts agents/<profile>.enc into agents/<profile>/ (0700 dirs, 0600 files),
+runs verification proofs, and links ~/.claude/CLAUDE.md, ~/.codex/AGENTS.md,
+~/.gemini/AGENTS.md, and ~/.ai-docs for the active profile.
+
+Flags:
+      --no-link     do not create/update CLI & ~/.ai-docs symlinks
+      --link        force linking the decrypted profile
+      --repo PATH   dotfiles repository path
+
+Environment:
+  DOTFILES_PASSWORD_PERSONAL  password for personal profile (optional)
+  DOTFILES_PASSWORD_WORK      password for work profile (optional)
+  DOTFILES_PASSWORD           fallback password (optional)`,
+			run: cmdDecrypt,
+		},
+		{
+			name:  "edit",
+			args:  "[personal|work] [ai-docs-relpath]",
+			short: "decrypt (if needed), edit AGENTS.md or a doc, reindex, re-encrypt",
+			long: `Opens agents/<profile>/AGENTS.md (or agents/<profile>/ai-docs/<relpath>)
+in $VISUAL / $EDITOR / nvim / vim, then runs index + verify and re-encrypts
+agents/<profile>.enc.`,
+			run: cmdEdit,
+		},
+		{
+			name:  "whoami",
+			args:  "[init|set personal|work]",
+			short: "show, initialize, or update ~/whoami machine identity",
+			long: `Subcommands:
+  dotfiles whoami                 print ~/whoami and resolved profile
+  dotfiles whoami init [--force]  seed ~/whoami if missing (--force overwrites)
+  dotfiles whoami set personal    set device=personal in ~/whoami
+  dotfiles whoami set work        set device=work in ~/whoami`,
+			run: cmdWhoami,
+		},
+		{
+			name:  "status",
+			args:  "",
+			short: "show identity, encrypted bundles, verification proof, symlinks, hooks",
+			run:   cmdStatus,
+		},
+		{
+			name:  "lock",
+			args:  "[personal|work|all|--inactive]",
+			short: "remove decrypted plaintext agents/<profile>/ dirs (keeps .enc safe)",
+			long: `Deletes decrypted plaintext agents/<profile>/ directories after confirming
+the corresponding .enc bundle exists.
+
+  dotfiles lock              remove all decrypted profile directories
+  dotfiles lock --inactive   keep only the active ~/whoami profile directory
+  dotfiles lock personal     remove agents/personal/`,
+			run: cmdLock,
+		},
+		{
+			name:  "hook-check",
+			args:  "",
+			short: "verify no unencrypted files under agents/ are staged for commit",
+			run:   cmdHookCheck,
+		},
+		{
+			name:  "hook-install",
+			args:  "",
+			short: "install git pre-commit hook blocking plaintext files under agents/",
+			run:   cmdHookInstall,
+		},
+	}
+}
+
+func usage() string {
+	var b strings.Builder
+	b.WriteString("dotfiles manages machine setup, ~/whoami, ~/.ai-docs, and encrypted agent rules.\n\n")
+	b.WriteString("Usage: dotfiles COMMAND [ARGS]\n\nCommands:\n")
+	for _, c := range commands {
+		fmt.Fprintf(&b, "  %-36s %s\n", strings.TrimSpace(c.name+" "+c.args), c.short)
+	}
+	b.WriteString("\nRun \"dotfiles COMMAND --help\" for details.\n")
+	return b.String()
+}
+
+func helpFor(c command) string {
+	s := fmt.Sprintf("Usage: dotfiles %s\n\n%s.\n", strings.TrimSpace(c.name+" "+c.args), capitalize(c.short))
+	if c.long != "" {
+		s += "\n" + c.long + "\n"
+	}
+	return s
+}
+
+func capitalize(s string) string {
+	if s == "" {
+		return ""
+	}
+	return strings.ToUpper(s[:1]) + s[1:]
+}
+
+func wantsHelp(args []string) bool {
+	for _, a := range args {
+		if a == "-h" || a == "--help" {
+			return true
+		}
+	}
+	return false
+}
+
+func homeDir() string {
+	h, err := os.UserHomeDir()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: determine home directory: %v\n", err)
+		os.Exit(1)
+	}
+	return h
+}
+
+func isDotfilesRepo(dir string) bool {
+	return fileExists(filepath.Join(dir, "global", "gitconfig"))
+}
+
+func findRepoDir(explicit string) (string, error) {
+	if explicit != "" {
+		abs, err := filepath.Abs(explicit)
+		if err != nil {
+			return "", err
+		}
+		if !isDotfilesRepo(abs) {
+			return "", fmt.Errorf("%s does not look like the dotfiles repo", abs)
+		}
+		return abs, nil
+	}
+	if env := os.Getenv("DOTFILES_DIR"); env != "" {
+		if isDotfilesRepo(env) {
+			return env, nil
+		}
+	}
+	if cwd, err := os.Getwd(); err == nil {
+		dir := cwd
+		for {
+			if isDotfilesRepo(dir) {
+				return dir, nil
+			}
+			parent := filepath.Dir(dir)
+			if parent == dir {
+				break
+			}
+			dir = parent
+		}
+	}
+	fallback := filepath.Join(homeDir(), "dotfiles")
+	if isDotfilesRepo(fallback) {
+		return fallback, nil
+	}
+	return "", errors.New("could not locate dotfiles repo (run from inside repo or pass --repo / set DOTFILES_DIR)")
+}
+
+func isInteractive() bool {
+	if tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0); err == nil {
+		_ = tty.Close()
+		return true
+	}
+	return term.IsTerminal(int(os.Stdin.Fd()))
+}
+
+func parseRepoFlag(args []string) (repoFlag string, rest []string, err error) {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--repo" {
+			if i+1 >= len(args) {
+				return "", nil, errors.New("--repo requires a path")
+			}
+			repoFlag = args[i+1]
+			i++
+			continue
+		}
+		if strings.HasPrefix(a, "--repo=") {
+			repoFlag = strings.TrimPrefix(a, "--repo=")
+			continue
+		}
+		rest = append(rest, a)
+	}
+	return repoFlag, rest, nil
+}
+
+func activeProfileFromWhoami(home string) string {
+	id, _, err := ReadIdentity(WhoamiPath(home))
+	if err == nil && id != nil && id.Device != "" {
+		return id.Device
+	}
+	return ProfileWork
+}
+
+func resolvePlaintextTargets(repo, target string) ([]string, error) {
+	switch strings.ToLower(target) {
+	case "":
+		var out []string
+		for _, p := range ValidProfiles {
+			if dirExists(ProfileDir(repo, p)) {
+				out = append(out, p)
+			}
+		}
+		if len(out) == 0 {
+			return nil, fmt.Errorf("no decrypted profile directories found in %s (expected personal/ and/or work/)", AgentsDir(repo))
+		}
+		return out, nil
+	case "all":
+		return ValidProfiles, nil
+	default:
+		p, err := NormalizeProfile(target)
+		if err != nil {
+			return nil, err
+		}
+		return []string{p}, nil
+	}
+}
+
+func printVerifyReport(profile string, rep *VerifyReport, col colors) {
+	shortHash := rep.ManifestSHA256
+	if len(shortHash) > 12 {
+		shortHash = shortHash[:12]
+	}
+	if rep.OK() {
+		fmt.Printf("%s  ok  %s verified (%d docs, %d topics, %d indexes, %d refs, sha256:%s)%s\n",
+			col.ok, profile, rep.DocCount, rep.TopicCount, rep.IndexCount, rep.ReferenceCount, shortHash, col.reset)
+		return
+	}
+	fmt.Fprintf(os.Stderr, "%s FAIL %s (%d violation(s)):%s\n", col.err, profile, len(rep.Errors), col.reset)
+	for _, e := range rep.Errors {
+		fmt.Fprintf(os.Stderr, "  - %s\n", e)
+	}
+}
+
+func cmdSetup(args []string) int {
+	repoFlag, args, err := parseRepoFlag(args)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 2
+	}
+
+	var dryRun, skipAgents bool
+	var profileOverride string
+	for i := 0; i < len(args); i++ {
+		switch a := args[i]; {
+		case a == "-n" || a == "--dry-run":
+			dryRun = true
+		case a == "--skip-agents":
+			skipAgents = true
+		case a == "--profile" || a == "--device":
+			if i+1 >= len(args) {
+				fmt.Fprintf(os.Stderr, "error: %s requires 'personal' or 'work'\n", a)
+				return 2
+			}
+			profileOverride = args[i+1]
+			i++
+		case strings.HasPrefix(a, "--profile="):
+			profileOverride = strings.TrimPrefix(a, "--profile=")
+		case strings.HasPrefix(a, "--device="):
+			profileOverride = strings.TrimPrefix(a, "--device=")
+		default:
+			fmt.Fprintf(os.Stderr, "unknown argument: %s (try 'dotfiles setup --help')\n", a)
+			return 2
+		}
+	}
+
+	col := getColors()
+	home := homeDir()
+	repo, err := findRepoDir(repoFlag)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+
+	platform := currentPlatform()
+	if platform != "linux" && platform != "mac" {
+		fmt.Fprintf(os.Stderr, "unsupported operating system: %s\n", runtime.GOOS)
+		return 1
+	}
+
+	backupDir := defaultBackupDir(home)
+
+	// 1. Machine identity (~/whoami)
+	id, seeded, err := EnsureIdentity(home, isInteractive(), profileOverride, dryRun)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+
+	fmt.Printf("Platform: %s/%s   Profile: %s%s%s   Dry run: %v\n", platform, runtime.GOARCH, col.bold, id.Device, col.reset, dryRun)
+	if seeded {
+		if dryRun {
+			fmt.Printf("%s plan ~/whoami -> would seed (name=%q, device=%s, hostname=%s)%s\n", col.ok, id.Name, id.Device, id.Hostname, col.reset)
+		} else {
+			fmt.Printf("%s seed ~/whoami (name=%q, device=%s, hostname=%s)%s\n", col.ok, id.Name, id.Device, id.Hostname, col.reset)
+		}
+	} else {
+		fmt.Printf("%s  ok  ~/whoami (device=%s)%s\n", col.skip, id.Device, col.reset)
+	}
+	fmt.Println()
+
+	// 2. Base dotfile symlinks
+	stats, err := linkDotfiles(repo, home, platform, backupDir, dryRun, col)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+
+	// 3. Agent rules & ~/.ai-docs decrypt + verify + link
+	if !skipAgents {
+		fmt.Printf("\n%s==> Agent rules & ~/.ai-docs (%s)%s\n", col.bold, id.Device, col.reset)
+		encPath := EncryptedPath(repo, id.Device)
+		profDir := ProfileDir(repo, id.Device)
+
+		hasEnc := fileExists(encPath)
+		hasPlain := dirExists(profDir)
+
+		if !hasEnc && !hasPlain {
+			fmt.Printf("%s skip no agents/%s.enc found yet (run 'dotfiles encrypt %s' once ready)%s\n", col.warn, id.Device, id.Device, col.reset)
+		} else {
+			if hasEnc {
+				if dryRun {
+					fmt.Printf("%s plan decrypt agents/%s.enc -> agents/%s/ (0700/0600)%s\n", col.ok, id.Device, id.Device, col.reset)
+				} else {
+					pw, err := ReadPassword(id.Device, fmt.Sprintf("Password to decrypt %s agent rules: ", id.Device))
+					if err != nil {
+						fmt.Fprintf(os.Stderr, "%serror: %v%s\n", col.err, err, col.reset)
+						return 1
+					}
+					err = DecryptProfile(repo, id.Device, pw)
+					zeroBytes(pw)
+					if err != nil {
+						fmt.Fprintf(os.Stderr, "%serror: %v%s\n", col.err, err, col.reset)
+						return 1
+					}
+					fmt.Printf("%s  dec agents/%s.enc -> agents/%s/ (0700/0600)%s\n", col.ok, id.Device, id.Device, col.reset)
+				}
+			}
+			if !dryRun && dirExists(profDir) {
+				rep := VerifyProfileTree(profDir)
+				printVerifyReport(id.Device, rep, col)
+				if !rep.OK() {
+					return 1
+				}
+			}
+			agentStats, err := linkAgentRules(repo, home, id.Device, backupDir, dryRun, col)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "error: %v\n", err)
+				return 1
+			}
+			stats.Linked += agentStats.Linked
+			stats.Skipped += agentStats.Skipped
+			stats.BackedUp += agentStats.BackedUp
+		}
+	}
+
+	if dryRun {
+		fmt.Printf("\nWould link %d, %d already ok, would back up %d.\n", stats.Linked, stats.Skipped, stats.BackedUp)
+	} else {
+		fmt.Printf("\nDone: %d linked, %d already ok, %d backed up.\n", stats.Linked, stats.Skipped, stats.BackedUp)
+	}
+
+	// 4. Best-effort post steps + git pre-commit hook
+	lockK9s(repo, dryRun, col)
+	buildAgyFleet(repo, home, dryRun, col)
+	buildXagent(repo, home, dryRun, col)
+	loadLaunchAgents(repo, home, dryRun, col)
+
+	if hookRes, err := InstallPreCommitHook(repo, dryRun); err != nil {
+		fmt.Printf("%s(pre-commit hook failed: %v)%s\n", col.warn, err, col.reset)
+	} else if hookRes == "ok" {
+		fmt.Printf("%s  ok  git pre-commit hook (blocks plaintext agents/)%s\n", col.skip, col.reset)
+	} else {
+		fmt.Printf("%s hook git pre-commit: %s%s\n", col.ok, hookRes, col.reset)
+	}
+
+	if dryRun {
+		fmt.Println("\nDry run - nothing changed.")
+	}
+	return 0
+}
+
+func cmdIndex(args []string) int {
+	repoFlag, args, err := parseRepoFlag(args)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 2
+	}
+	if len(args) > 1 {
+		fmt.Fprintf(os.Stderr, "usage: dotfiles index [personal|work|all]\n")
+		return 2
+	}
+	target := ""
+	if len(args) == 1 {
+		target = args[0]
+	}
+
+	col := getColors()
+	repo, err := findRepoDir(repoFlag)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+	profiles, err := resolvePlaintextTargets(repo, target)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+
+	exitCode := 0
+	for _, p := range profiles {
+		rep, err := GenerateProfileIndexes(ProfileDir(repo, p))
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "%serror indexing %s: %v%s\n", col.err, p, err, col.reset)
+			exitCode = 1
+			continue
+		}
+		printVerifyReport(p, rep, col)
+		if !rep.OK() {
+			exitCode = 1
+		}
+	}
+	return exitCode
+}
+
+func cmdVerify(args []string) int {
+	repoFlag, args, err := parseRepoFlag(args)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 2
+	}
+	if len(args) > 1 {
+		fmt.Fprintf(os.Stderr, "usage: dotfiles verify [personal|work|all]\n")
+		return 2
+	}
+	target := ""
+	if len(args) == 1 {
+		target = args[0]
+	}
+
+	col := getColors()
+	repo, err := findRepoDir(repoFlag)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+	profiles, err := resolvePlaintextTargets(repo, target)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+
+	exitCode := 0
+	for _, p := range profiles {
+		rep := VerifyProfileTree(ProfileDir(repo, p))
+		printVerifyReport(p, rep, col)
+		if !rep.OK() {
+			exitCode = 1
+		}
+	}
+	return exitCode
+}
+
+func cmdNew(args []string) int {
+	repoFlag, args, err := parseRepoFlag(args)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 2
+	}
+
+	var relPath, profile, title, summary, when string
+	for i := 0; i < len(args); i++ {
+		switch a := args[i]; {
+		case a == "--profile" || a == "-p":
+			if i+1 >= len(args) {
+				fmt.Fprintf(os.Stderr, "error: %s requires 'personal' or 'work'\n", a)
+				return 2
+			}
+			profile = args[i+1]
+			i++
+		case a == "--title":
+			if i+1 >= len(args) {
+				fmt.Fprintf(os.Stderr, "error: --title requires a value\n")
+				return 2
+			}
+			title = args[i+1]
+			i++
+		case a == "--summary":
+			if i+1 >= len(args) {
+				fmt.Fprintf(os.Stderr, "error: --summary requires a value\n")
+				return 2
+			}
+			summary = args[i+1]
+			i++
+		case a == "--when":
+			if i+1 >= len(args) {
+				fmt.Fprintf(os.Stderr, "error: --when requires a value\n")
+				return 2
+			}
+			when = args[i+1]
+			i++
+		case strings.HasPrefix(a, "-"):
+			fmt.Fprintf(os.Stderr, "unknown flag: %s\n", a)
+			return 2
+		default:
+			if relPath != "" {
+				fmt.Fprintf(os.Stderr, "unexpected argument: %s\n", a)
+				return 2
+			}
+			relPath = a
+		}
+	}
+
+	if relPath == "" {
+		fmt.Fprintf(os.Stderr, "usage: dotfiles new <relpath> [--profile personal|work] [--title T] [--summary S] [--when W]\n")
+		return 2
+	}
+
+	col := getColors()
+	home := homeDir()
+	repo, err := findRepoDir(repoFlag)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+
+	if profile == "" {
+		profile = activeProfileFromWhoami(home)
+	} else {
+		profile, err = NormalizeProfile(profile)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			return 2
+		}
+	}
+
+	abs, rep, err := ScaffoldDoc(ProfileDir(repo, profile), relPath, title, summary, when)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%serror: %v%s\n", col.err, err, col.reset)
+		return 1
+	}
+	fmt.Printf("%s  new %s%s\n", col.ok, abs, col.reset)
+	printVerifyReport(profile, rep, col)
+	if !rep.OK() {
+		return 1
+	}
+	return 0
+}
+
+func cmdEncrypt(args []string) int {
+	repoFlag, args, err := parseRepoFlag(args)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 2
+	}
+
+	var force, noVerify bool
+	var target string
+	for _, a := range args {
+		switch a {
+		case "-f", "--force":
+			force = true
+		case "--no-verify":
+			noVerify = true
+		default:
+			if strings.HasPrefix(a, "-") {
+				fmt.Fprintf(os.Stderr, "unknown flag: %s\n", a)
+				return 2
+			}
+			if target != "" {
+				fmt.Fprintf(os.Stderr, "unexpected argument: %s\n", a)
+				return 2
+			}
+			target = strings.ToLower(a)
+		}
+	}
+
+	col := getColors()
+	repo, err := findRepoDir(repoFlag)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+
+	profiles, err := resolvePlaintextTargets(repo, target)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+
+	for _, p := range profiles {
+		if !dirExists(ProfileDir(repo, p)) {
+			fmt.Fprintf(os.Stderr, "error: decrypted profile directory not found: %s\n", ProfileDir(repo, p))
+			return 1
+		}
+	}
+
+	for _, p := range profiles {
+		if !noVerify {
+			rep := VerifyProfileTree(ProfileDir(repo, p))
+			printVerifyReport(p, rep, col)
+			if !rep.OK() {
+				fmt.Fprintf(os.Stderr, "%serror: refusing to encrypt %s until verification passes (run 'dotfiles index %s')%s\n", col.err, p, p, col.reset)
+				return 1
+			}
+		}
+
+		pw, err := ReadConfirmedPassword(p, fmt.Sprintf("Encryption password for %s: ", p))
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "%serror: %v%s\n", col.err, err, col.reset)
+			return 1
+		}
+		changed, err := EncryptProfile(repo, p, pw, force, true) // already verified above
+		zeroBytes(pw)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "%serror encrypting %s: %v%s\n", col.err, p, err, col.reset)
+			return 1
+		}
+		if changed {
+			fmt.Printf("%s  enc agents/%s/ -> agents/%s.enc%s\n", col.ok, p, p, col.reset)
+		} else {
+			fmt.Printf("%s  ok  agents/%s.enc (unchanged)%s\n", col.skip, p, col.reset)
+		}
+	}
+	return 0
+}
+
+func cmdDecrypt(args []string) int {
+	repoFlag, args, err := parseRepoFlag(args)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 2
+	}
+
+	var noLink, forceLink bool
+	var target string
+	for _, a := range args {
+		switch a {
+		case "--no-link":
+			noLink = true
+		case "--link":
+			forceLink = true
+		default:
+			if strings.HasPrefix(a, "-") {
+				fmt.Fprintf(os.Stderr, "unknown flag: %s\n", a)
+				return 2
+			}
+			if target != "" {
+				fmt.Fprintf(os.Stderr, "unexpected argument: %s\n", a)
+				return 2
+			}
+			target = strings.ToLower(a)
+		}
+	}
+
+	col := getColors()
+	home := homeDir()
+	repo, err := findRepoDir(repoFlag)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+
+	activeProfile := activeProfileFromWhoami(home)
+
+	var profiles []string
+	var linkProfile string
+	switch target {
+	case "":
+		profiles = []string{activeProfile}
+		linkProfile = activeProfile
+	case "all":
+		profiles = ValidProfiles
+		linkProfile = activeProfile
+	default:
+		p, err := NormalizeProfile(target)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			return 2
+		}
+		profiles = []string{p}
+		if forceLink || p == activeProfile {
+			linkProfile = p
+		}
+	}
+
+	for _, p := range profiles {
+		if !fileExists(EncryptedPath(repo, p)) {
+			fmt.Fprintf(os.Stderr, "error: encrypted bundle not found: %s\n", EncryptedPath(repo, p))
+			return 1
+		}
+	}
+
+	for _, p := range profiles {
+		pw, err := ReadPassword(p, fmt.Sprintf("Password to decrypt %s agent rules: ", p))
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "%serror: %v%s\n", col.err, err, col.reset)
+			return 1
+		}
+		err = DecryptProfile(repo, p, pw)
+		zeroBytes(pw)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "%serror decrypting %s: %v%s\n", col.err, p, err, col.reset)
+			return 1
+		}
+		fmt.Printf("%s  dec agents/%s.enc -> agents/%s/ (0700/0600)%s\n", col.ok, p, p, col.reset)
+		rep := VerifyProfileTree(ProfileDir(repo, p))
+		printVerifyReport(p, rep, col)
+		if !rep.OK() {
+			return 1
+		}
+	}
+
+	if !noLink && linkProfile != "" && dirExists(ProfileDir(repo, linkProfile)) {
+		backupDir := defaultBackupDir(home)
+		if _, err := linkAgentRules(repo, home, linkProfile, backupDir, false, col); err != nil {
+			fmt.Fprintf(os.Stderr, "error linking agent rules: %v\n", err)
+			return 1
+		}
+	}
+	return 0
+}
+
+func cmdEdit(args []string) int {
+	repoFlag, args, err := parseRepoFlag(args)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 2
+	}
+
+	col := getColors()
+	home := homeDir()
+	repo, err := findRepoDir(repoFlag)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+
+	profile := activeProfileFromWhoami(home)
+	docRel := ""
+
+	if len(args) > 2 {
+		fmt.Fprintf(os.Stderr, "usage: dotfiles edit [personal|work] [ai-docs-relpath]\n")
+		return 2
+	}
+	if len(args) >= 1 {
+		if p, pErr := NormalizeProfile(args[0]); pErr == nil {
+			profile = p
+			if len(args) == 2 {
+				docRel = args[1]
+			}
+		} else if len(args) == 1 {
+			docRel = args[0]
+		} else {
+			fmt.Fprintf(os.Stderr, "error: %v\n", pErr)
+			return 2
+		}
+	}
+
+	profDir := ProfileDir(repo, profile)
+	encPath := EncryptedPath(repo, profile)
+
+	var pw []byte
+	defer func() { zeroBytes(pw) }()
+
+	if !dirExists(profDir) && fileExists(encPath) {
+		pw, err = ReadPassword(profile, fmt.Sprintf("Password to decrypt %s agent rules: ", profile))
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "%serror: %v%s\n", col.err, err, col.reset)
+			return 1
+		}
+		if err := DecryptProfile(repo, profile, pw); err != nil {
+			fmt.Fprintf(os.Stderr, "%serror: %v%s\n", col.err, err, col.reset)
+			return 1
+		}
+	}
+
+	targetPath := ProfileAgentsFile(repo, profile)
+	if docRel != "" {
+		clean := filepath.Clean(filepath.FromSlash(strings.TrimPrefix(docRel, "~/.ai-docs/")))
+		if !strings.HasSuffix(clean, ".md") {
+			clean += ".md"
+		}
+		targetPath = filepath.Join(ProfileAiDocsDir(repo, profile), clean)
+	}
+
+	editor := os.Getenv("VISUAL")
+	if editor == "" {
+		editor = os.Getenv("EDITOR")
+	}
+	if editor == "" {
+		for _, candidate := range []string{"nvim", "vim", "vi", "nano"} {
+			if p, err := exec.LookPath(candidate); err == nil {
+				editor = p
+				break
+			}
+		}
+	}
+	if editor == "" {
+		fmt.Fprintf(os.Stderr, "error: no editor found (set $EDITOR)\n")
+		return 1
+	}
+
+	parts := strings.Fields(editor)
+	cmd := exec.Command(parts[0], append(parts[1:], targetPath)...)
+	cmd.Stdin = os.Stdin
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if err := cmd.Run(); err != nil {
+		fmt.Fprintf(os.Stderr, "editor exited with error: %v\n", err)
+		return 1
+	}
+
+	rep, err := GenerateProfileIndexes(profDir)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%serror indexing %s: %v%s\n", col.err, profile, err, col.reset)
+		return 1
+	}
+	printVerifyReport(profile, rep, col)
+	if !rep.OK() {
+		fmt.Fprintf(os.Stderr, "%snot re-encrypting until verification passes%s\n", col.warn, col.reset)
+		return 1
+	}
+
+	if len(pw) == 0 {
+		pw, err = ReadConfirmedPassword(profile, fmt.Sprintf("Encryption password for %s: ", profile))
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "%serror: %v%s\n", col.err, err, col.reset)
+			return 1
+		}
+	}
+
+	changed, err := EncryptProfile(repo, profile, pw, false, true)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%serror encrypting %s: %v%s\n", col.err, profile, err, col.reset)
+		return 1
+	}
+	if changed {
+		fmt.Printf("%s  enc agents/%s/ -> agents/%s.enc%s\n", col.ok, profile, profile, col.reset)
+	} else {
+		fmt.Printf("%s  ok  agents/%s.enc (unchanged)%s\n", col.skip, profile, col.reset)
+	}
+	return 0
+}
+
+func cmdWhoami(args []string) int {
+	col := getColors()
+	home := homeDir()
+	path := WhoamiPath(home)
+
+	if len(args) == 0 {
+		_, exists, err := ReadIdentity(path)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			return 1
+		}
+		if !exists {
+			fmt.Printf("%s~/whoami not found%s (run 'dotfiles whoami init' or './setup.sh')\n", col.warn, col.reset)
+			return 1
+		}
+		raw, _ := os.ReadFile(path)
+		fmt.Printf("%s%s%s\n%s", col.bold, path, col.reset, string(raw))
+		return 0
+	}
+
+	switch args[0] {
+	case "init":
+		force := false
+		device := ""
+		for i := 1; i < len(args); i++ {
+			switch args[i] {
+			case "-f", "--force":
+				force = true
+			case "--device", "--profile":
+				if i+1 >= len(args) {
+					fmt.Fprintf(os.Stderr, "error: %s requires 'personal' or 'work'\n", args[i])
+					return 2
+				}
+				device = args[i+1]
+				i++
+			default:
+				if p, err := NormalizeProfile(args[i]); err == nil {
+					device = p
+				} else {
+					fmt.Fprintf(os.Stderr, "unknown argument: %s\n", args[i])
+					return 2
+				}
+			}
+		}
+		if fileExists(path) && !force {
+			fmt.Printf("%s~/whoami already exists%s (pass --force to overwrite, or 'dotfiles whoami set personal|work')\n", col.skip, col.reset)
+			return 0
+		}
+		if device == "" {
+			if isInteractive() {
+				device = promptDeviceProfile(ProfileWork)
+			} else {
+				device = ProfileWork
+			}
+		}
+		id, err := SeedIdentity(path, device)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			return 1
+		}
+		fmt.Printf("%s seeded %s%s\n%s", col.ok, path, col.reset, FormatIdentity(id))
+		return 0
+
+	case "set":
+		if len(args) != 2 {
+			fmt.Fprintf(os.Stderr, "usage: dotfiles whoami set <personal|work>\n")
+			return 2
+		}
+		id, err := SetIdentityDevice(path, args[1])
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			return 1
+		}
+		fmt.Printf("%s updated %s (device=%s)%s\n", col.ok, path, id.Device, col.reset)
+		return 0
+
+	default:
+		fmt.Fprintf(os.Stderr, "unknown subcommand: %s (expected 'init' or 'set')\n", args[0])
+		return 2
+	}
+}
+
+func cmdStatus(args []string) int {
+	repoFlag, _, err := parseRepoFlag(args)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 2
+	}
+
+	col := getColors()
+	home := homeDir()
+	repo, err := findRepoDir(repoFlag)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+
+	fmt.Printf("%sPlatform:%s %s/%s\n", col.bold, col.reset, currentPlatform(), runtime.GOARCH)
+	fmt.Printf("%sRepo:%s     %s\n", col.bold, col.reset, repo)
+
+	id, exists, err := ReadIdentity(WhoamiPath(home))
+	if err != nil {
+		fmt.Printf("%sIdentity:%s %serror: %v%s\n", col.bold, col.reset, col.err, err, col.reset)
+	} else if !exists {
+		fmt.Printf("%sIdentity:%s %s~/whoami missing%s (will seed on setup)\n", col.bold, col.reset, col.warn, col.reset)
+	} else {
+		fmt.Printf("%sIdentity:%s device=%s%s%s  name=%q  hostname=%s\n", col.bold, col.reset, col.ok, id.Device, col.reset, id.Name, id.Hostname)
+	}
+
+	fmt.Printf("\n%sAgent bundles & progressive-disclosure trees:%s\n", col.bold, col.reset)
+	for _, p := range ValidProfiles {
+		encStatus := col.warn + "missing" + col.reset
+		if fileExists(EncryptedPath(repo, p)) {
+			encStatus = col.ok + "present" + col.reset
+		}
+		dirStatus := col.skip + "locked" + col.reset
+		if dirExists(ProfileDir(repo, p)) {
+			rep := VerifyProfileTree(ProfileDir(repo, p))
+			shortHash := rep.ManifestSHA256
+			if len(shortHash) > 10 {
+				shortHash = shortHash[:10]
+			}
+			if rep.OK() {
+				dirStatus = fmt.Sprintf("%sdecrypted & verified (%d docs, %d topics, sha256:%s)%s",
+					col.ok, rep.DocCount, rep.TopicCount, shortHash, col.reset)
+			} else {
+				dirStatus = fmt.Sprintf("%sdecrypted, %d verify error(s) (run 'dotfiles verify %s')%s",
+					col.err, len(rep.Errors), p, col.reset)
+			}
+		}
+		fmt.Printf("  %-10s .enc: %-20s  tree: %s\n", p, encStatus, dirStatus)
+	}
+
+	fmt.Printf("\n%sCLI & ~/.ai-docs symlinks:%s\n", col.bold, col.reset)
+	for _, t := range AgentTargets {
+		dst := filepath.Join(home, t.RelHome)
+		if target, err := os.Readlink(dst); err == nil {
+			state := col.ok + "->" + col.reset
+			if !fileExists(dst) {
+				state = col.err + "-> (BROKEN)" + col.reset
+			}
+			fmt.Printf("  %-8s ~/%-20s %s %s\n", t.CLI, t.RelHome, state, target)
+		} else if fileExists(dst) {
+			fmt.Printf("  %-8s ~/%-20s %sregular file/dir (not linked)%s\n", t.CLI, t.RelHome, col.warn, col.reset)
+		} else {
+			fmt.Printf("  %-8s ~/%-20s %snot installed%s\n", t.CLI, t.RelHome, col.skip, col.reset)
+		}
+	}
+
+	hookPath := filepath.Join(repo, ".git", "hooks", "pre-commit")
+	if data, err := os.ReadFile(hookPath); err == nil && strings.Contains(string(data), preCommitMarker) {
+		fmt.Printf("\n%sGit hook:%s %sinstalled%s (%s)\n", col.bold, col.reset, col.ok, col.reset, hookPath)
+	} else {
+		fmt.Printf("\n%sGit hook:%s %snot installed%s (run 'task git:setup-hooks' or './setup.sh')\n", col.bold, col.reset, col.warn, col.reset)
+	}
+	return 0
+}
+
+func cmdLock(args []string) int {
+	repoFlag, args, err := parseRepoFlag(args)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 2
+	}
+	col := getColors()
+	home := homeDir()
+	repo, err := findRepoDir(repoFlag)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+
+	var targets []string
+	if len(args) == 0 || (len(args) == 1 && args[0] == "all") {
+		targets = ValidProfiles
+	} else if len(args) == 1 && args[0] == "--inactive" {
+		active := activeProfileFromWhoami(home)
+		for _, p := range ValidProfiles {
+			if p != active {
+				targets = append(targets, p)
+			}
+		}
+	} else if len(args) == 1 {
+		p, err := NormalizeProfile(args[0])
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			return 2
+		}
+		targets = []string{p}
+	} else {
+		fmt.Fprintf(os.Stderr, "usage: dotfiles lock [personal|work|all|--inactive]\n")
+		return 2
+	}
+
+	for _, p := range targets {
+		if !dirExists(ProfileDir(repo, p)) {
+			fmt.Printf("%s  ok  agents/%s/ already absent%s\n", col.skip, p, col.reset)
+			continue
+		}
+		if err := removePlaintextProfile(repo, p); err != nil {
+			fmt.Fprintf(os.Stderr, "%serror: %v%s\n", col.err, err, col.reset)
+			return 1
+		}
+		fmt.Printf("%s lock removed agents/%s/ (kept agents/%s.enc)%s\n", col.ok, p, p, col.reset)
+	}
+	return 0
+}
+
+func cmdHookCheck(args []string) int {
+	repoFlag, _, err := parseRepoFlag(args)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 2
+	}
+	repo, err := findRepoDir(repoFlag)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+	if err := CheckStagedFiles(repo); err != nil {
+		fmt.Fprintf(os.Stderr, "ERROR: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+func cmdHookInstall(args []string) int {
+	repoFlag, _, err := parseRepoFlag(args)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 2
+	}
+	col := getColors()
+	repo, err := findRepoDir(repoFlag)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+	res, err := InstallPreCommitHook(repo, false)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%serror: %v%s\n", col.err, err, col.reset)
+		return 1
+	}
+	fmt.Printf("%s hook git pre-commit: %s%s\n", col.ok, res, col.reset)
+	return 0
+}
+
+func main() {
+	args := os.Args[1:]
+	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
+		if len(args) == 2 && args[0] == "help" {
+			args = []string{args[1], "--help"}
+		} else {
+			fmt.Print(usage())
+			if len(args) == 0 {
+				os.Exit(2)
+			}
+			return
+		}
+	}
+	for _, c := range commands {
+		if c.name == args[0] {
+			if wantsHelp(args[1:]) {
+				fmt.Print(helpFor(c))
+				return
+			}
+			os.Exit(c.run(args[1:]))
+		}
+	}
+	fmt.Fprintf(os.Stderr, "unknown command: %s\n\n%s", args[0], usage())
+	os.Exit(2)
+}

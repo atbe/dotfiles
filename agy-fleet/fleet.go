@@ -141,7 +141,7 @@ func sshRun(host, script string, stdin io.Reader, w io.Writer) error {
 var archNames = map[string]string{"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64"}
 
 // binaryFor finds a build of agy-fleet for host's OS and CPU: this binary when
-// they match, else one built beside it by makesymlinks.sh (agy-fleet-linux-amd64, …).
+// they match, else one built beside it by setup.sh (agy-fleet-linux-amd64, …).
 func binaryFor(host string) (string, error) {
 	var out bytes.Buffer
 	if err := sshRun(host, "uname -sm", nil, &out); err != nil {
@@ -161,7 +161,7 @@ func binaryFor(host string) (string, error) {
 	}
 	p := filepath.Join(filepath.Dir(self), "agy-fleet-"+goos+"-"+goarch)
 	if _, err := os.Stat(p); err != nil {
-		return "", fmt.Errorf("%s is %s/%s but there is no %s (rerun makesymlinks.sh)", host, goos, goarch, p)
+		return "", fmt.Errorf("%s is %s/%s but there is no %s (rerun setup.sh)", host, goos, goarch, p)
 	}
 	return p, nil
 }

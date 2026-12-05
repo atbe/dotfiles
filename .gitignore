@@ -1,0 +1,15 @@
+# Decrypted agent rule trees must NEVER be committed.
+# Whitelist: only agents/README.md and encrypted agents/*.enc bundles belong in git.
+agents/*
+!agents/README.md
+!agents/*.enc
+
+# Local build outputs
+cli/dotfiles
+agy-fleet/agy-fleet
+agy-fleet/agy-fleet-*
+
+# OS / editor noise
+.DS_Store
+*.swp
+*.swo
