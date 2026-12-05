@@ -32,11 +32,12 @@ func TestResolveModelsAndEfforts(t *testing.T) {
 		{"gpt-6-luna", "gpt-6-luna", FamilyOpenAI, BackendCodex, "", "low", "gpt-6-luna"},
 		{"luna", "gpt-6-luna", FamilyOpenAI, BackendCodex, "", "", "gpt-6-luna"},
 		{"gemini 4 neon", "gemini-4-neon", FamilyGoogle, BackendAgy, "", "high", "gemini-4-neon-high"},
-		{"gemini-4-neon-xhigh", "gemini-4-neon", FamilyGoogle, BackendAgy, "xhigh", "", "gemini-4-neon-xhigh"},
+		// Gemini models must never use xhigh; clamp xhigh/max -> high
+		{"gemini-4-neon-xhigh", "gemini-4-neon", FamilyGoogle, BackendAgy, "xhigh", "", "gemini-4-neon-high"},
 		{"gemini 4 carbon", "gemini-4-carbon", FamilyGoogle, BackendAgy, "", "xhigh", "gemini-4-carbon-high"},
 		{"carbon", "gemini-4-carbon", FamilyGoogle, BackendAgy, "", "low", "gemini-4-carbon-low"},
 		{"gemini 4 hydrogen", "gemini-4-hydrogen", FamilyGoogle, BackendAgy, "", "low", "gemini-4-hydrogen-low"},
-		{"hydrogen", "gemini-4-hydrogen", FamilyGoogle, BackendAgy, "", "xhigh", "gemini-4-hydrogen-xhigh"},
+		{"hydrogen", "gemini-4-hydrogen", FamilyGoogle, BackendAgy, "", "xhigh", "gemini-4-hydrogen-high"},
 	}
 
 	for _, tc := range cases {
@@ -60,6 +61,28 @@ func TestResolveModelsAndEfforts(t *testing.T) {
 		gotNative := spec.EffectiveNativeModel(tc.wantBackend, eff)
 		if gotNative != tc.wantNative {
 			t.Errorf("EffectiveNativeModel(%q, %q) = %q, want %q", tc.in, eff, gotNative, tc.wantNative)
+		}
+	}
+
+	// Verify second-to-highest thinking cap across every model in PreferredModels:
+	// Google Gemini -> high (never xhigh/max); Anthropic & OpenAI -> xhigh (never max/ultra).
+	for _, m := range PreferredModels {
+		wantCap := "xhigh"
+		if m.Family == FamilyGoogle {
+			wantCap = "high"
+		}
+		if m.DefaultEffort != wantCap {
+			t.Errorf("%s DefaultEffort = %q, want %q", m.Canonical, m.DefaultEffort, wantCap)
+		}
+		for _, over := range []string{"max", "ultra"} {
+			if got := m.ClampEffort(over); got != wantCap {
+				t.Errorf("%s ClampEffort(%q) = %q, want %q", m.Canonical, over, got, wantCap)
+			}
+		}
+		if m.Family == FamilyGoogle {
+			if got := m.ClampEffort("xhigh"); got != "high" {
+				t.Errorf("%s ClampEffort(xhigh) = %q, want high", m.Canonical, got)
+			}
 		}
 	}
 

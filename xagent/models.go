@@ -52,7 +52,7 @@ type ModelSpec struct {
 // PreferredModels defines Abe's 3x3 cross-family roster (flagship, balanced, simple)
 // across Anthropic (claude), OpenAI (codex), and Google (agy).
 var PreferredModels = []ModelSpec{
-	// --- Anthropic (claude CLI) ---
+	// --- Anthropic (claude CLI: ladder low/medium/high/xhigh/max; cap & default at 2nd-highest = xhigh) ---
 	{
 		Canonical:      "claude-fable-5.2",
 		Family:         FamilyAnthropic,
@@ -60,8 +60,8 @@ var PreferredModels = []ModelSpec{
 		PrimaryBackend: BackendClaude,
 		NativeID:       "claude-fable-5-2",
 		SiblingModel:   "claude-opus-5.5",
-		AllowedEfforts: []string{"low", "medium", "high", "xhigh", "max"},
-		DefaultEffort:  "high",
+		AllowedEfforts: []string{"low", "medium", "high", "xhigh"},
+		DefaultEffort:  "xhigh",
 		Aliases:        []string{"fable", "fable-5.2", "fable-5-2", "claude-fable-5-2", "anthropic-flagship"},
 		PricePer1M:     "$8 in / $40 out",
 		BestFor:        "Hardest architecture, deep math/finance/science, ambiguous long-horizon reasoning",
@@ -76,8 +76,8 @@ var PreferredModels = []ModelSpec{
 		FallbackBackend: BackendAgy,
 		FallbackNative:  "claude-opus-5-5",
 		SiblingModel:    "claude-fable-5.2",
-		AllowedEfforts:  []string{"low", "medium", "high", "xhigh", "max"},
-		DefaultEffort:   "high",
+		AllowedEfforts:  []string{"low", "medium", "high", "xhigh"},
+		DefaultEffort:   "xhigh",
 		Aliases:         []string{"opus", "opus-5.5", "opus-5-5", "claude-opus-5-5", "anthropic", "claude"},
 		PricePer1M:      "$4 in / $20 out",
 		BestFor:         "Daily coding driver, large refactors, high-trust code reviews, agy fallback",
@@ -90,15 +90,15 @@ var PreferredModels = []ModelSpec{
 		PrimaryBackend: BackendClaude,
 		NativeID:       "claude-haiku-5-5",
 		SiblingModel:   "claude-opus-5.5",
-		AllowedEfforts: []string{"low", "medium", "high"},
-		DefaultEffort:  "low",
+		AllowedEfforts: []string{"low", "medium", "high", "xhigh"},
+		DefaultEffort:  "xhigh",
 		Aliases:        []string{"haiku", "haiku-5.5", "haiku-5-5", "claude-haiku-5-5", "anthropic-simple"},
 		PricePer1M:     "$0.10 in / $0.50 out (<=100k)",
 		BestFor:        "Ultra-cheap retrieval, extraction, log parsing, classification, tightly scoped edits",
 		AvoidWhen:      "Open-ended architecture, subtle concurrency bugs, or >100k prompt cliffs",
 	},
 
-	// --- OpenAI (codex CLI) ---
+	// --- OpenAI (codex CLI: thinking ladder low/medium/high/xhigh/max; cap & default at 2nd-highest = xhigh) ---
 	{
 		Canonical:      "gpt-6.2-astra",
 		Family:         FamilyOpenAI,
@@ -107,7 +107,7 @@ var PreferredModels = []ModelSpec{
 		NativeID:       "gpt-6.2-astra",
 		SiblingModel:   "gpt-6.2-sol",
 		AllowedEfforts: []string{"low", "medium", "high", "xhigh"},
-		DefaultEffort:  "high",
+		DefaultEffort:  "xhigh",
 		Aliases:        []string{"astra", "gpt-astra", "openai-flagship"},
 		PricePer1M:     "~$8 in / $40 out",
 		BestFor:        "Hardest coding, security audits, complex multi-source debugging and system design",
@@ -120,8 +120,8 @@ var PreferredModels = []ModelSpec{
 		PrimaryBackend: BackendCodex,
 		NativeID:       "gpt-6.2-sol",
 		SiblingModel:   "gpt-6.2-astra",
-		AllowedEfforts: []string{"low", "medium", "high"},
-		DefaultEffort:  "medium",
+		AllowedEfforts: []string{"low", "medium", "high", "xhigh"},
+		DefaultEffort:  "xhigh",
 		Aliases:        []string{"sol", "gpt-sol", "openai", "codex"},
 		PricePer1M:     "~$2 in / $10 out",
 		BestFor:        "Fast, cost-effective daily Codex coding, PR reviews, iterative test-fix loops",
@@ -134,15 +134,15 @@ var PreferredModels = []ModelSpec{
 		PrimaryBackend: BackendCodex,
 		NativeID:       "gpt-6-luna",
 		SiblingModel:   "gpt-6.2-sol",
-		AllowedEfforts: []string{"low", "medium", "high"},
-		DefaultEffort:  "low",
+		AllowedEfforts: []string{"low", "medium", "high", "xhigh"},
+		DefaultEffort:  "xhigh",
 		Aliases:        []string{"luna", "gpt-luna", "openai-simple"},
 		PricePer1M:     "~$0.10-$0.20 in / $0.50-$0.75 out",
 		BestFor:        "Ultra-cheap bulk extraction, structured retrieval, narrow well-specified tasks",
 		AvoidWhen:      "Multi-file architectural reasoning or ambiguous requirements",
 	},
 
-	// --- Google (agy CLI) ---
+	// --- Google (agy CLI: ladder low/medium/high/xhigh; never use xhigh, cap & default at high) ---
 	{
 		Canonical:      "gemini-4-carbon",
 		Family:         FamilyGoogle,
@@ -156,7 +156,7 @@ var PreferredModels = []ModelSpec{
 		Aliases:        []string{"carbon", "gemini 4 carbon", "gemini4-carbon", "gemini-4-carbon-high", "gemini-4-carbon-medium", "gemini-4-carbon-low", "google-flagship"},
 		PricePer1M:     "$4 in / $20 out",
 		BestFor:        "Long-horizon accuracy, lowest hallucination, deep scientific/architectural audits",
-		AvoidWhen:      "Quick iterative tasks (slowest in Gemini 4; Neon xhigh often matches for less)",
+		AvoidWhen:      "Quick iterative tasks (slowest in Gemini 4; Neon high is faster and cheaper)",
 	},
 	{
 		Canonical:      "gemini-4-neon",
@@ -166,11 +166,11 @@ var PreferredModels = []ModelSpec{
 		NativeID:       "gemini-4-neon",
 		SiblingModel:   "gemini-4-carbon",
 		EffortSuffix:   true,
-		AllowedEfforts: []string{"low", "medium", "high", "xhigh"},
+		AllowedEfforts: []string{"low", "medium", "high"},
 		DefaultEffort:  "high",
 		Aliases:        []string{"neon", "gemini 4 neon", "gemini4-neon", "gemini-4-neon-high", "gemini-4-neon-xhigh", "gemini-4-neon-medium", "gemini-4-neon-low", "google", "gemini", "agy"},
 		PricePer1M:     "$3 in / $15 out",
-		BestFor:        "Sweet-spot codebase exploration, security hunting, multi-file refactors (xhigh rivals Carbon)",
+		BestFor:        "Sweet-spot codebase exploration, security hunting, multi-file refactors (capped at high, never xhigh)",
 		AvoidWhen:      "Trivial extraction/retrieval where Hydrogen is faster and half the price",
 	},
 	{
@@ -181,8 +181,8 @@ var PreferredModels = []ModelSpec{
 		NativeID:       "gemini-4-hydrogen",
 		SiblingModel:   "gemini-4-neon",
 		EffortSuffix:   true,
-		AllowedEfforts: []string{"low", "medium", "high", "xhigh"},
-		DefaultEffort:  "low",
+		AllowedEfforts: []string{"low", "medium", "high"},
+		DefaultEffort:  "high",
 		Aliases:        []string{"hydrogen", "gemini 4 hydrogen", "gemini4-hydrogen", "gemini-4-hydrogen-low", "gemini-4-hydrogen-medium", "gemini-4-hydrogen-high", "gemini-4-hydrogen-xhigh", "google-simple"},
 		PricePer1M:     "$1.50 in / $7.50 out",
 		BestFor:        "Fastest Gemini 4 execution layer: retrieval, narrow subtasks, test runs, rapid iteration",
@@ -272,7 +272,7 @@ func (m ModelSpec) ClampEffort(requested string) string {
 			return eff
 		}
 	}
-	if eff == "max" || eff == "xhigh" {
+	if eff == "ultra" || eff == "max" || eff == "xhigh" {
 		for _, fallback := range []string{"xhigh", "high", "medium"} {
 			for _, allowed := range m.AllowedEfforts {
 				if allowed == fallback {

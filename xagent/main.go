@@ -212,7 +212,7 @@ func cmdRun(home string, args []string) int {
 	model := fs.String("model", "alt", "target model name/alias or 'alt'")
 	callerFamily := fs.String("caller-family", "", "override detected caller family (anthropic|openai|google)")
 	tier := fs.String("tier", "balanced", "tier when --model alt (simple|balanced|flagship)")
-	effort := fs.String("effort", "", "reasoning effort (low|medium|high|xhigh|max)")
+	effort := fs.String("effort", "", "reasoning effort (capped at 2nd-highest: high for Gemini, xhigh for Claude/Codex)")
 	modeStr := fs.String("mode", "read", "execution mode (read|write)")
 	cwd := fs.String("cwd", "", "working directory (default: current directory)")
 	worktree := fs.Bool("worktree", false, "run inside an isolated git worktree")
