@@ -1,0 +1,164 @@
+// agy-fleet manages the Antigravity CLI (agy) across machines: switch the
+// Google account everywhere, restart sessions on their own conversations,
+// check and repair MCP sign-ins.
+package main
+
+import (
+	"fmt"
+	"os"
+	"strings"
+)
+
+type command struct {
+	name, args, short, long string
+	run                     func(args []string) int
+}
+
+var commands []command
+
+func init() {
+	commands = []command{
+		{"login", "", "switch the Google account on every machine",
+			`Prints one numbered Google sign-in link per machine, then reads the codes.
+Paste them all at once as "1. CODE" lines, or one per prompt in order; an
+empty line stops. Each machine then installs its new token, moves its plugin
+sign-ins (Linear, Notion, …) to the new account and restarts its sessions.
+Without a terminal it prints the links and the finish command to run.
+
+Each machine gets its own Google sign-in: no shared tokens, no passwords.`, cmdLogin},
+		{"finish", "N=CODE…", "finish a login started earlier",
+			`N is the link number "login" printed, or a host name.
+
+Example:
+  agy-fleet finish 1=4/0Ab… gpu-box=4/0Cd…`, cmdFinish},
+		{"status", "", "account, plugin sign-ins and sessions per machine", "", each("status")},
+		{"sessions", "", "each session's conversation; flags WRONG ones",
+			`A session is WRONG when it holds a different conversation than the one
+it was launched with (--conversation=…).`, each("sessions")},
+		{"check", "", "ask a fresh agy on each machine for its Linear/Notion/Slack identity",
+			`Starts "agy -p" in a login shell on every machine (up to 5 min) and asks it
+to name the identity each MCP server sees. NONE means that server is not
+signed in or not reachable.`, cmdCheck},
+		{"restart", "[-y] [HOST…]", "restart sessions on their own conversations",
+			`Every agy session in tmux is stopped and relaunched on the conversation it
+held, with its other flags kept, then told it was restarted. Each pane's
+conversation is recorded in ~/.cache/agy-fleet/sessions-*.txt first.
+
+  -y   do not ask for confirmation`, cmdRestart},
+		{"slack", "[HOST]", "fix Slack MCP stuck \"initializing\" over ssh",
+			`agy's Slack sign-in helper (mcp-remote) waits on localhost:3118 and opens
+the sign-in page on the remote machine's own display, so over ssh it never
+finishes. This prints the link it is waiting on (rebuilt from its saved PKCE
+state), then reads back the localhost:3118/callback?code=… URL your browser
+fails to load and hands it to the helper on HOST (default: local).
+
+The callback URL holds a one-time code: paste it here, nowhere else.`, cmdSlack},
+		{"slack-finish", "HOST URL", "finish a Slack sign-in started with \"slack\"",
+			`For use without a terminal, or when "slack" was interrupted.
+
+Example:
+  agy-fleet slack-finish local 'http://localhost:3118/callback?code=…&state=…'`, cmdSlackFinish},
+		{"hosts", "", "list the machines and where the list comes from", "", cmdHosts},
+	}
+}
+
+func usage() string {
+	var b strings.Builder
+	b.WriteString(`agy-fleet manages the Antigravity CLI (agy) across machines.
+
+Usage: agy-fleet COMMAND [ARGS]
+
+Commands:
+`)
+	for _, c := range commands {
+		fmt.Fprintf(&b, "  %-28s %s\n", strings.TrimSpace(c.name+" "+c.args), c.short)
+	}
+	b.WriteString(`
+Machines: $AGY_FLEET_HOSTS, else ~/.config/agy-fleet/hosts (one per line,
+# comments), else this machine only. "local" means this machine.
+
+Run "agy-fleet COMMAND --help" for details.
+`)
+	return b.String()
+}
+
+func helpFor(c command) string {
+	s := fmt.Sprintf("Usage: agy-fleet %s\n\n%s.\n", strings.TrimSpace(c.name+" "+c.args), capitalize(c.short))
+	if c.long != "" {
+		s += "\n" + c.long + "\n"
+	}
+	return s
+}
+
+func capitalize(s string) string { return strings.ToUpper(s[:1]) + s[1:] }
+
+func wantsHelp(args []string) bool {
+	for _, a := range args {
+		if a == "-h" || a == "--help" || a == "help" {
+			return true
+		}
+	}
+	return false
+}
+
+func main() {
+	args := os.Args[1:]
+	if len(args) > 0 && args[0] == "--here" { // a per-host step, run on the target machine
+		os.Exit(runHere(args[1:]))
+	}
+	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
+		if len(args) == 2 { // agy-fleet help COMMAND
+			args = []string{args[1], "--help"}
+		} else {
+			fmt.Print(usage())
+			if len(args) == 0 {
+				os.Exit(2)
+			}
+			return
+		}
+	}
+	for _, c := range commands {
+		if c.name == args[0] {
+			if wantsHelp(args[1:]) {
+				fmt.Print(helpFor(c))
+				return
+			}
+			os.Exit(c.run(args[1:]))
+		}
+	}
+	fmt.Fprintf(os.Stderr, "agy-fleet: unknown command %q\n\n%s", args[0], usage())
+	os.Exit(2)
+}
+
+// runHere dispatches a per-host step; the controller runs these locally or over ssh.
+func runHere(args []string) int {
+	if len(args) == 0 {
+		return 2
+	}
+	arg := func(i int) string {
+		if i < len(args) {
+			return args[i]
+		}
+		return ""
+	}
+	switch args[0] {
+	case "status":
+		return hostStatus()
+	case "sessions":
+		return hostSessions()
+	case "restart":
+		return hostRestart()
+	case "check":
+		return hostCheck()
+	case "login-start":
+		return hostLoginStart()
+	case "login-finish":
+		return hostLoginFinish(arg(1))
+	case "slack-url":
+		return hostSlackURL()
+	case "slack-finish":
+		return hostSlackFinish(arg(1))
+	}
+	fmt.Printf("ERROR unknown step %q (is this machine running an older agy-fleet?)\n", args[0])
+	return 2
+}

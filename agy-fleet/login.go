@@ -1,0 +1,168 @@
+package main
+
+// Switching this machine's agy to another Google account. Model:
+// spec/LoginMigrate.tla.
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"time"
+)
+
+var googleURLRe = regexp.MustCompile(`https://accounts\.google\.com/o/oauth2/auth\S*state=[A-Za-z0-9_-]+`)
+
+func capture(session string) string {
+	return output("tmux", "capture-pane", "-t", session, "-p", "-J")
+}
+
+// hostLoginStart starts agy in a scratch HOME inside a tmux session and prints
+// the Google sign-in link it shows.
+func hostLoginStart() int {
+	agy, err := exec.LookPath("agy")
+	if err != nil {
+		fmt.Println("ERROR agy is not installed here")
+		return 1
+	}
+	exec.Command("tmux", "kill-session", "-t", loginSession).Run()
+	os.RemoveAll(loginHome)
+	if err := os.MkdirAll(loginHome, 0o700); err != nil {
+		fmt.Println("ERROR", err)
+		return 1
+	}
+	if err := exec.Command("tmux", "new-session", "-d", "-s", loginSession, "-x", "500", "-y", "60", "-c", loginHome,
+		"env HOME="+shellQuote(loginHome)+" "+shellQuote(agy)).Run(); err != nil {
+		fmt.Println("ERROR cannot start tmux:", err)
+		return 1
+	}
+	for i := 0; i < 30; i++ {
+		time.Sleep(time.Second)
+		screen := strings.Join(strings.Fields(capture(loginSession)), "")
+		if u := googleURLRe.FindString(screen); u != "" {
+			fmt.Println(u)
+			return 0
+		}
+		if strings.Contains(screen, "Selectloginmethod") {
+			exec.Command("tmux", "send-keys", "-t", loginSession, "Enter").Run()
+		}
+	}
+	screen := strings.Join(strings.Fields(capture(loginSession)), " ")
+	if len(screen) > 300 {
+		screen = screen[len(screen)-300:]
+	}
+	fmt.Printf("ERROR no sign-in link (screen: %s)\n", screen)
+	return 1
+}
+
+var agyErrRe = regexp.MustCompile(`error: .*`)
+
+// hostLoginFinish types the code into the pending sign-in, then installs the
+// new token, scope and plugin sign-ins while every session is stopped, and
+// relaunches the sessions.
+func hostLoginFinish(code string) int {
+	newToken := filepath.Join(loginHome, ".gemini/antigravity-cli/antigravity-oauth-token")
+	newScopeFile := filepath.Join(loginHome, ".config/antigravity/credential-user-scope")
+	if exec.Command("tmux", "has-session", "-t", loginSession).Run() != nil {
+		fmt.Println("ERROR no pending sign-in; run agy-fleet login again")
+		return 1
+	}
+	sendLine(loginSession, code)
+	for i := 0; i < 60 && !(nonEmpty(newToken) && nonEmpty(newScopeFile)); i++ {
+		if !nonEmpty(newToken) && agyErrRe.MatchString(capture(loginSession)) {
+			break // agy refused the code
+		}
+		time.Sleep(time.Second)
+	}
+	if !nonEmpty(newToken) {
+		why := agyErrRe.FindString(strings.Join(strings.Fields(capture(loginSession)), " "))
+		why, _, _ = strings.Cut(why, " Press any key")
+		exec.Command("tmux", "kill-session", "-t", loginSession).Run()
+		os.RemoveAll(loginHome)
+		if why == "" {
+			why = "no token after 60s"
+		}
+		fmt.Printf("ERROR sign-in failed (%s). Nothing changed; run agy-fleet login again for a new link.\n", why)
+		return 1
+	}
+	if !nonEmpty(newScopeFile) { // agy writes the scope on its first request
+		cmd := exec.Command("timeout", "120", "agy", "-p", "Reply OK")
+		cmd.Env = append(os.Environ(), "HOME="+loginHome)
+		cmd.Run()
+	}
+	exec.Command("tmux", "kill-session", "-t", loginSession).Run()
+	newScope := readTrim(newScopeFile)
+	if newScope == "" {
+		fmt.Println("ERROR signed in but agy wrote no account scope; nothing changed")
+		return 1
+	}
+
+	rc := restartWith(func() error { // every session is stopped here
+		stamp := time.Now().Format("20060102-150405")
+		tokenFile := filepath.Join(agyDir, "antigravity-oauth-token")
+		copyFile(tokenFile, tokenFile+"."+stamp) // keep the old token beside it
+		b, err := os.ReadFile(newToken)
+		if err != nil {
+			return err
+		}
+		if err := writeFile0600(tokenFile, b); err != nil {
+			return fmt.Errorf("installing the token: %w", err)
+		}
+		scopeFile := filepath.Join(cfgDir, "credential-user-scope")
+		oldScope := readTrim(scopeFile)
+		if err := writeFile0600(scopeFile, []byte(newScope)); err != nil {
+			return err
+		}
+		if err := migrateSecrets(filepath.Join(cfgDir, "plugin-secrets.json"), oldScope, newScope, stamp); err != nil {
+			return fmt.Errorf("moving plugin sign-ins: %w", err)
+		}
+		say("signed in as %s", account(tokenFile))
+		return nil
+	})
+	os.RemoveAll(loginHome)
+	return rc
+}
+
+func nonEmpty(path string) bool {
+	st, err := os.Stat(path)
+	return err == nil && st.Size() > 0
+}
+
+// migrateSecrets copies this machine's plugin sign-ins ("<scope>/<rest>") from
+// oldScope to newScope, keeping any entry newScope already has, after saving
+// a backup. Read and Write in LoginMigrate.tla.
+func migrateSecrets(path, oldScope, newScope, stamp string) error {
+	b, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	var secrets map[string]json.RawMessage
+	if err := json.Unmarshal(b, &secrets); err != nil {
+		return fmt.Errorf("%s: %w", path, err)
+	}
+	observe("LoginMigrate", "Read", nil, nil)
+	if err := os.WriteFile(path+"."+stamp, b, 0o600); err != nil {
+		return err
+	}
+	// The old scope's entries are the ones the sessions were using, so they
+	// replace any the new account has from an earlier stint (backed up above).
+	for k, v := range secrets {
+		if scope, rest, ok := strings.Cut(k, "/"); ok && scope == oldScope {
+			secrets[newScope+"/"+rest] = v
+		}
+	}
+	out, err := json.MarshalIndent(secrets, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := writeFile0600(path, out); err != nil {
+		return err
+	}
+	observe("LoginMigrate", "Write", nil, nil)
+	return nil
+}

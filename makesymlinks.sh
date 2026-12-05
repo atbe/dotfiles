@@ -49,7 +49,6 @@ links=(
     "global/zsh_plugins          : .zsh_plugins"
     "global/zshenv               : .zshenv"
     "global/llm.sh               : .llm.sh"
-    "global/bin/agy-fleet        : .local/bin/agy-fleet"
     "global/k9s/config.yaml      : .config/k9s/config.yaml"
     "global/k9s/views.yaml       : .config/k9s/views.yaml"
 )
@@ -129,6 +128,27 @@ lock_k9s() {
         printf '%s(k9s all-namespace pin skipped — run global/k9s/lock-all-ns.sh after k9s has used the context)%s\n' "$c_skip" "$c_reset"
 }
 lock_k9s
+
+# Best-effort: build the agy-fleet CLI (agy-fleet/) into ~/.local/bin, plus the
+# Linux binaries it ships to fleet hosts over ssh. Never fails the overall run.
+build_agy_fleet() {
+    command -v go >/dev/null 2>&1 || { printf '%s(agy-fleet not built: no go)%s\n' "$c_skip" "$c_reset"; return 0; }
+    local bin="$HOME/.local/bin" arch
+    if $dry_run; then
+        printf '%s plan build agy-fleet -> %s%s\n' "$c_ok" "$bin" "$c_reset"
+        return 0
+    fi
+    mkdir -p "$bin"
+    rm -f "$bin/agy-fleet"  # may be the old symlink into this repo; don't build through it
+    ( cd "$dotfiles_dir/agy-fleet" &&
+      CGO_ENABLED=0 go build -o "$bin/agy-fleet" . &&
+      for arch in amd64 arm64; do
+          CGO_ENABLED=0 GOOS=linux GOARCH=$arch go build -o "$bin/agy-fleet-linux-$arch" . || exit 1
+      done ) &&
+        printf '%s  built agy-fleet (+ linux amd64/arm64)%s\n' "$c_ok" "$c_reset" ||
+        printf '%s(agy-fleet build failed: cd agy-fleet && go build)%s\n' "$c_warn" "$c_reset"
+}
+build_agy_fleet
 
 # Best-effort: (re)load linked LaunchAgents so changes take effect without a
 # logout. Never fails the overall run.
