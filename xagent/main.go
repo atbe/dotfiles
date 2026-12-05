@@ -55,6 +55,8 @@ func run(args []string) int {
 		return cmdCleanup(home, args[1:])
 	case "install-mcp":
 		return cmdInstallMCP(home, args[1:])
+	case "upgrade":
+		return cmdUpgrade(args[1:])
 	case "mcp":
 		return runMCPCommand(home)
 	default:
@@ -88,6 +90,7 @@ Commands:
   show         Show full metadata, auth verification, attempts, diff stat, and output for a run_id
   cleanup      Remove a run's isolated git worktree/branch (or --stale for crashed runs)
   install-mcp  Idempotently register 'xagent mcp' in claude, codex, agy, and opencode
+  upgrade      Self-update xagent from GitHub Releases with SHA-256 verification (--check)
   mcp          Start stdio MCP server (used by claude/codex/agy/opencode MCP integration)
   version      Print xagent version
 
@@ -100,6 +103,7 @@ Examples:
   xagent run --model gpt-6.2-sol --mode write --worktree --prompt-file task.md --json
   xagent resume run-20261205-125501-a1b2 --prompt "Fix finding #2 and re-run tests"
   xagent cleanup --stale
+  xagent upgrade --check
 `, Version)
 }
 

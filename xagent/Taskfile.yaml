@@ -1,0 +1,90 @@
+version: "3"
+
+vars:
+  BIN_NAME: xagent
+  VERSION:
+    sh: git describe --tags --exact-match 2>/dev/null || echo "dev"
+
+tasks:
+  vet:
+    desc: Run go vet across all packages
+    cmds:
+      - go vet ./...
+
+  test:
+    desc: Run all tests with the Go race detector
+    env:
+      CGO_ENABLED: "1"
+    cmds:
+      - go test -race -v ./...
+
+  cover:
+    desc: Run tests with coverage summary
+    env:
+      CGO_ENABLED: "1"
+    cmds:
+      - go test -race -coverprofile=/tmp/xagent.cover ./...
+      - go tool cover -func=/tmp/xagent.cover | tail -n 1
+
+  model:
+    desc: Run everystate TLA+ verification (red counterexample on Buggy, exhaustive pass on Fixed)
+    cmds:
+      - |
+        if ! command -v everystate >/dev/null 2>&1; then
+          echo "everystate not installed (https://github.com/mattzcarey/everystate); skipping TLA+ check"
+          exit 0
+        fi
+        set +e
+        everystate -config specs/XAgentBuggy.cfg specs/XAgent.tla >/dev/null
+        rc=$?
+        set -e
+        if [ "$rc" -ne 12 ]; then
+          echo "expected safety counterexample (exit 12) on XAgentBuggy.cfg, got $rc"
+          exit 1
+        fi
+        everystate -config specs/XAgent.cfg specs/XAgent.tla
+
+  build:
+    desc: Build xagent for the current platform
+    cmds:
+      - go build -trimpath -ldflags="-s -w -X main.Version={{.VERSION}}" -o "{{.BIN_NAME}}" .
+
+  cross:
+    desc: Cross-compile xagent for linux/darwin amd64/arm64
+    cmds:
+      - |
+        for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do
+          os="${target%/*}"
+          arch="${target#*/}"
+          echo "Building ${os}/${arch}..."
+          CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build -trimpath -o "/tmp/xagent-${os}-${arch}" .
+        done
+
+  dist:
+    desc: Build release tarballs and SHA-256 checksums into dist/
+    cmds:
+      - |
+        mkdir -p dist
+        for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do
+          os="${target%/*}"
+          arch="${target#*/}"
+          stage="dist/stage_${os}_${arch}"
+          mkdir -p "$stage"
+          CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build \
+            -trimpath \
+            -ldflags="-s -w -X main.Version={{.VERSION}}" \
+            -o "${stage}/xagent" .
+          cp LICENSE README.md "$stage/"
+          tar -C "$stage" -czf "dist/xagent_{{.VERSION}}_${os}_${arch}.tar.gz" xagent LICENSE README.md
+          rm -rf "$stage"
+        done
+        (cd dist && sha256sum xagent_*.tar.gz > checksums.txt)
+        cat dist/checksums.txt
+
+  check:
+    desc: Full local verification gate (vet, race tests, cross-compile, TLA+ model)
+    cmds:
+      - task: vet
+      - task: test
+      - task: cross
+      - task: model
