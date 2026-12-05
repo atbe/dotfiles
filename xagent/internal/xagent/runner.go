@@ -1,4 +1,4 @@
-package main
+package xagent
 
 import (
 	"bytes"
@@ -53,8 +53,8 @@ type RunRequest struct {
 	UnsafeYolo   bool
 	CodexProfile string
 	Timeout      time.Duration
-	Retries      int      // retries per candidate on transient errors (default 1 when 0; negative disables)
-	NoFallback   bool     // disable fallback backend / intra-family sibling self-healing
+	Retries      int  // retries per candidate on transient errors (default 1 when 0; negative disables)
+	NoFallback   bool // disable fallback backend / intra-family sibling self-healing
 	ResumeID     string
 	ParentRunID  string
 	BaseEnv      []string // optional override for base environment (defaults to os.Environ())
@@ -299,11 +299,12 @@ func BuildCommand(backend Backend, spec ModelSpec, binPath, nativeModel, effort 
 
 	case BackendCodex:
 		sandboxVal := "read-only"
-		if mode == ModeRead {
+		switch mode {
+		case ModeRead:
 			if codexUsernsWorktreeBypass {
 				sandboxVal = "danger-full-access"
 			}
-		} else if mode == ModeWrite {
+		case ModeWrite:
 			if unsafeYolo || codexUsernsWorktreeBypass {
 				sandboxVal = "danger-full-access"
 			} else {
@@ -444,7 +445,7 @@ func envLookupFunc(env []string) func(string) string {
 }
 
 func runCommandWithPgid(ctx context.Context, cmdSpec CommandSpec, execDir string, env []string) (stdout, stderr []byte, exitCode int, err error) {
-	cmd := exec.Command(cmdSpec.BinPath, cmdSpec.Args...)
+	cmd := exec.CommandContext(ctx, cmdSpec.BinPath, cmdSpec.Args...)
 	cmd.Dir = execDir
 	cmd.Env = env
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -471,8 +472,9 @@ func runCommandWithPgid(ctx context.Context, cmdSpec CommandSpec, execDir string
 		if cmd.Process != nil {
 			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 		}
-		<-done
-		waitErr = ctx.Err()
+		if waitErr = <-done; ctx.Err() != nil {
+			waitErr = ctx.Err()
+		}
 	}
 
 	code := 0

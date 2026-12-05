@@ -1,4 +1,4 @@
-package main
+package xagent
 
 import (
 	"fmt"
@@ -336,7 +336,14 @@ func DetectCaller(getenv func(string) string) (Backend, Family) {
 	if fam, err := ParseFamily(getenv("XAGENT_CALLER_FAMILY")); err == nil && fam != "" {
 		return explicitCLI, fam
 	}
-	if explicitCLI == BackendOpenCode {
+	switch explicitCLI {
+	case BackendClaude:
+		return BackendClaude, FamilyAnthropic
+	case BackendCodex:
+		return BackendCodex, FamilyOpenAI
+	case BackendAgy:
+		return BackendAgy, FamilyGoogle
+	case BackendOpenCode:
 		return BackendOpenCode, ""
 	}
 	if getenv("CLAUDECODE") != "" || getenv("CLAUDE_CODE_ENTRYPOINT") != "" || getenv("CLAUDE_CODE_SESSION_ID") != "" {

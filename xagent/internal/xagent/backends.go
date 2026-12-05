@@ -1,4 +1,4 @@
-package main
+package xagent
 
 import (
 	"bytes"
@@ -493,17 +493,19 @@ func InstallMCPTargets(home, xagentBin string, targets []Backend, explicit bool,
 			continue
 		}
 		// Remove existing entry cleanly before re-adding so re-runs are idempotent.
+		mcpCtx, mcpCancel := context.WithTimeout(context.Background(), 30*time.Second)
 		switch b {
 		case BackendClaude:
-			_ = exec.Command(h.BinPath, "mcp", "remove", "-s", "user", "xagent").Run()
+			_ = exec.CommandContext(mcpCtx, h.BinPath, "mcp", "remove", "-s", "user", "xagent").Run()
 		case BackendCodex:
-			_ = exec.Command(h.BinPath, "mcp", "remove", "xagent").Run()
+			_ = exec.CommandContext(mcpCtx, h.BinPath, "mcp", "remove", "xagent").Run()
 		case BackendAgy:
-			_ = exec.Command(h.BinPath, "mcp", "remove", "xagent").Run()
+			_ = exec.CommandContext(mcpCtx, h.BinPath, "mcp", "remove", "xagent").Run()
 		}
-		cmd := exec.Command(argv[0], argv[1:]...)
+		cmd := exec.CommandContext(mcpCtx, argv[0], argv[1:]...)
 		cmd.Env = SanitizedChildEnv(os.Environ(), home, 0, 1, "")
 		raw, err := cmd.CombinedOutput()
+		mcpCancel()
 		if err != nil {
 			out = append(out, MCPInstallResult{
 				Backend: b,
@@ -681,7 +683,7 @@ func stripJSONC(in []byte) []byte {
 			}
 			if in[i+1] == '*' {
 				i += 2
-				for i+1 < len(in) && !(in[i] == '*' && in[i+1] == '/') {
+				for i+1 < len(in) && (in[i] != '*' || in[i+1] != '/') {
 					i++
 				}
 				i++

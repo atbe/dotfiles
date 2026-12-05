@@ -1,11 +1,13 @@
-package main
+package xagent
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 type WorktreeInfo struct {
@@ -15,7 +17,9 @@ type WorktreeInfo struct {
 }
 
 func gitOutput(dir string, args ...string) (string, error) {
-	cmd := exec.Command("git", args...)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = dir
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
@@ -25,7 +29,7 @@ func gitOutput(dir string, args ...string) (string, error) {
 		if msg == "" {
 			msg = strings.TrimSpace(stdout.String())
 		}
-		return "", fmt.Errorf("git %s: %v (%s)", strings.Join(args, " "), err, msg)
+		return "", fmt.Errorf("git %s: %w (%s)", strings.Join(args, " "), err, msg)
 	}
 	return strings.TrimSpace(stdout.String()), nil
 }
