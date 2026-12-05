@@ -22,11 +22,18 @@ func run(args []string) int {
 		printHelp()
 		return 0
 	}
+	if args[0] == "version" || args[0] == "--version" || args[0] == "-v" {
+		fmt.Printf("xagent %s\n", Version)
+		return 0
+	}
 
 	home, err := os.UserHomeDir()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: resolve home dir: %v\n", err)
 		return 1
+	}
+	if _, err := LoadUserConfig(home); err != nil {
+		fmt.Fprintf(os.Stderr, "warning: could not load %s: %v\n", UserConfigPath(home), err)
 	}
 
 	switch args[0] {
@@ -58,9 +65,12 @@ func run(args []string) int {
 }
 
 func printHelp() {
-	fmt.Print(`xagent - cross-model subagent delegation via logged-in claude, codex, and agy CLIs
+	fmt.Printf(`xagent (%s) - cross-model subagent delegation for Claude Code, Codex, Antigravity, and OpenCode
 
-Preferred 3x3 model roster (tier: flagship / balanced [default] / simple):
+Default auth mode: subscription (strips conflicting API keys from child processes to prevent accidental API billing).
+Use --auth api-key or --auth auto (subscription-first) when you want API key billing.
+
+Default 3x3 model roster (tier: flagship / balanced [default] / simple; effort capped at high):
   Anthropic (claude):  claude-fable-5.2 (flagship) | claude-opus-5.5 (balanced) | claude-haiku-5.5 (simple)
   OpenAI (codex):      gpt-6.2-astra (flagship)    | gpt-6.2-sol (balanced)     | gpt-6-luna (simple)
   Google (agy):        gemini-4-carbon (flagship)  | gemini-4-neon (balanced)   | gemini-4-hydrogen (simple)
@@ -69,27 +79,28 @@ Usage:
   xagent <command> [flags]
 
 Commands:
-  doctor       Check claude, codex, and agy binaries, auth, and MCP registration (--deep)
-  models       Print the 3x3 model roster with pricing, strengths, and when to use each
+  doctor       Check binaries, subscription vs API-key auth, stripped env vars, MCP hosts (--deep, --probe)
+  models       Print the 3x3 model roster with pricing, strengths, and routing guidance
   run          Run a single subagent on a target model or 'alt' (alternative family)
   fanout       Run the same prompt in parallel across multiple models or --alt-all
   resume       Continue an existing run_id with a follow-up prompt
   list         List recent delegated runs and their statuses
-  show         Show full metadata, attempts, diff stat, and output for a run_id
+  show         Show full metadata, auth verification, attempts, diff stat, and output for a run_id
   cleanup      Remove a run's isolated git worktree/branch (or --stale for crashed runs)
-  install-mcp  Idempotently register 'xagent mcp' globally in claude, codex, and agy
-  mcp          Start stdio MCP server (used by claude/codex/agy MCP integration)
+  install-mcp  Idempotently register 'xagent mcp' in claude, codex, agy, and opencode
+  mcp          Start stdio MCP server (used by claude/codex/agy/opencode MCP integration)
+  version      Print xagent version
 
 Examples:
-  xagent doctor --deep
+  xagent doctor --probe
+  xagent install-mcp --targets=claude,codex,agy,opencode
   xagent models
-  xagent run --model alt --tier simple --mode read --prompt "Extract all exported functions in cli/docs.go"
-  xagent run --model alt --tier balanced --mode read --prompt "Audit cli/crypto.go for edge cases"
-  xagent fanout --alt-all --tier flagship --mode read --prompt "Challenge this architecture from first principles"
-  xagent fanout --models claude-opus-5.5,gpt-6.2-sol,gemini-4-neon --mode write --worktree --prompt-file task.md
+  xagent run --model alt --tier simple --mode read --prompt "List all exported functions in main.go"
+  xagent fanout --alt-all --tier balanced --mode read --prompt "Review this diff for bugs and races"
+  xagent run --model gpt-6.2-sol --mode write --worktree --prompt-file task.md --json
   xagent resume run-20261205-125501-a1b2 --prompt "Fix finding #2 and re-run tests"
   xagent cleanup --stale
-`)
+`, Version)
 }
 
 func readPromptArg(promptFlag, promptFile string) (string, error) {
@@ -127,48 +138,109 @@ func printJSON(v any) int {
 func cmdDoctor(home string, args []string) int {
 	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
 	deep := fs.Bool("deep", false, "run live CLI auth/model checks")
+	probe := fs.Bool("probe", false, "run minimal live smoke check per provider proving subscription auth strips API keys")
+	authFlag := fs.String("auth", "", "auth mode to evaluate (subscription|api-key|auto; default: subscription)")
+	probeTimeout := fs.Duration("probe-timeout", 90*time.Second, "per-provider timeout for --probe")
 	asJSON := fs.Bool("json", false, "output JSON")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
+	if *authFlag != "" {
+		if _, err := ParseAuthMode(*authFlag); err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			return 2
+		}
+	}
 
-	health := CheckBackendHealthMode(home, *deep)
+	health := CheckBackendHealthWithAuth(home, *deep || *probe, *authFlag, os.Getenv)
+	mcpHosts := CheckMCPHosts(home, health)
 	callerCLI, callerFam := DetectCaller(os.Getenv)
+
+	var probes []ProbeResult
+	probeFailed := false
+	if *probe {
+		probes = ProbeBackends(context.Background(), home, *authFlag, *probeTimeout)
+		for _, p := range probes {
+			if !p.OK {
+				probeFailed = true
+			}
+		}
+	}
+
 	if *asJSON {
-		return printJSON(map[string]any{
+		payload := map[string]any{
+			"version":       Version,
 			"caller_cli":    callerCLI,
 			"caller_family": callerFam,
 			"backends":      health,
-		})
+			"mcp_hosts":     mcpHosts,
+		}
+		if *probe {
+			payload["probes"] = probes
+		}
+		code := printJSON(payload)
+		if probeFailed {
+			return 1
+		}
+		return code
 	}
 
 	if callerCLI != "" || callerFam != "" {
 		fmt.Printf("Detected caller: cli=%s family=%s\n\n", callerCLI, callerFam)
 	}
 	w := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
-	fmt.Fprintln(w, "BACKEND\tREADY\tMCP\tBINARY\tAUTH")
-	for _, b := range []Backend{BackendClaude, BackendCodex, BackendAgy} {
+	fmt.Fprintln(w, "BACKEND\tREADY\tAUTH_MODE\tSOURCE\tSUB_LOGIN\tAPI_KEY_ENV\tWILL_STRIP\tDETAIL")
+	for _, b := range ExecutionBackends {
 		h := health[b]
 		ready := "no"
 		if h.Available {
 			ready = "yes"
 		}
-		mcpStatus := "no"
-		if h.MCPRegistered {
-			mcpStatus = "yes"
+		sub := "no"
+		if h.SubscriptionAuthOK {
+			sub = "yes"
 		}
-		bin := h.BinPath
-		if bin == "" {
-			bin = "(not found)"
+		apiEnv := "no"
+		if h.APIKeyPresent {
+			apiEnv = strings.Join(h.APIKeyEnvVars, ",")
 		}
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", h.Backend, ready, mcpStatus, bin, h.AuthNote)
+		strips := "-"
+		if len(h.WillStripInSubMode) > 0 {
+			if h.AuthMode == AuthModeSubscription || (h.AuthMode == AuthModeAuto && h.SubscriptionAuthOK) {
+				strips = strings.Join(h.WillStripInSubMode, ",")
+			} else {
+				strips = "(kept)"
+			}
+		}
+		src := string(h.AuthSource)
+		if src == "" {
+			src = "-"
+		}
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+			h.Backend, ready, h.AuthMode, src, sub, apiEnv, strips, h.AuthNote)
 	}
 	_ = w.Flush()
+
+	fmt.Println("\nMCP hosts:")
+	wm := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
+	fmt.Fprintln(wm, "HOST\tROLE\tINSTALLED\tMCP_REGISTERED\tCONFIG")
+	for _, m := range mcpHosts {
+		inst := "no"
+		if m.Installed {
+			inst = "yes"
+		}
+		reg := "no"
+		if m.Registered {
+			reg = "yes"
+		}
+		fmt.Fprintf(wm, "%s\t%s\t%s\t%s\t%s\n", m.Host, m.Role, inst, reg, m.ConfigPath)
+	}
+	_ = wm.Flush()
 
 	fmt.Println("\nPreferred models:")
 	w2 := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
 	fmt.Fprintln(w2, "MODEL\tFAMILY\tTIER\tBACKEND\tSIBLING\tREADY")
-	for _, m := range PreferredModels {
+	for _, m := range EffectiveModels() {
 		b, _, err := PickBackend(m, health)
 		ready := "yes"
 		if err != nil {
@@ -178,12 +250,41 @@ func cmdDoctor(home string, args []string) int {
 		fmt.Fprintf(w2, "%s\t%s\t%s\t%s\t%s\t%s\n", m.Canonical, m.Family, m.Tier, b, m.SiblingModel, ready)
 	}
 	_ = w2.Flush()
+
+	if *probe {
+		fmt.Println("\nLive auth probes (poisoned API keys injected and stripped under subscription mode):")
+		wp := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
+		fmt.Fprintln(wp, "BACKEND\tMODEL\tRESULT\tAUTH_USED\tSTRIPPED_ENV\tDURATION\tOUTPUT_OR_ERROR")
+		for _, p := range probes {
+			resStr := "PASS"
+			msg := p.Output
+			if !p.OK {
+				resStr = "FAIL"
+				msg = p.Error
+			}
+			stripped := "-"
+			if len(p.StrippedEnvVars) > 0 {
+				stripped = strings.Join(p.StrippedEnvVars, ",")
+			}
+			src := string(p.AuthSourceUsed)
+			if src == "" {
+				src = "-"
+			}
+			fmt.Fprintf(wp, "%s\t%s\t%s\t%s\t%s\t%dms\t%s\n",
+				p.Backend, p.Model, resStr, src, stripped, p.DurationMS, msg)
+		}
+		_ = wp.Flush()
+	}
+
 	if LinuxUsernsRestricted() {
 		fmt.Println("\nNote: Linux AppArmor restricts unprivileged userns (kernel.apparmor_restrict_unprivileged_userns=1),")
 		fmt.Println("      which blocks Codex's bundled bwrap sandbox. xagent self-heals by:")
 		fmt.Println("        - mode=read: guarded read-only prompt + pre/post git-status integrity tripwire")
 		fmt.Println("        - mode=write --worktree: isolated git worktree branch")
 		fmt.Println("      To restore native Codex bwrap sandboxing on Ubuntu 24.04, allow userns via AppArmor/sysctl.")
+	}
+	if probeFailed {
+		return 1
 	}
 	return 0
 }
@@ -194,12 +295,13 @@ func cmdModels(args []string) int {
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
+	models := EffectiveModels()
 	if *asJSON {
-		return printJSON(PreferredModels)
+		return printJSON(models)
 	}
 	w := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
 	fmt.Fprintln(w, "MODEL\tFAMILY\tTIER\tCLI\tPRICE/1M\tBEST_FOR")
-	for _, m := range PreferredModels {
+	for _, m := range models {
 		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n",
 			m.Canonical, m.Family, m.Tier, m.PrimaryBackend, m.PricePer1M, m.BestFor)
 	}
@@ -214,6 +316,7 @@ func cmdRun(home string, args []string) int {
 	tier := fs.String("tier", "balanced", "tier when --model alt (simple|balanced|flagship)")
 	effort := fs.String("effort", "", "reasoning effort (low|medium|high; capped and defaulted at high)")
 	modeStr := fs.String("mode", "read", "execution mode (read|write)")
+	authMode := fs.String("auth", "", "auth mode (subscription|api-key|auto; default: subscription)")
 	cwd := fs.String("cwd", "", "working directory (default: current directory)")
 	worktree := fs.Bool("worktree", false, "run inside an isolated git worktree")
 	unsafeYolo := fs.Bool("unsafe-yolo", false, "bypass backend permission/sandbox prompts in write mode")
@@ -233,6 +336,12 @@ func cmdRun(home string, args []string) int {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		return 2
 	}
+	if *authMode != "" {
+		if _, err := ParseAuthMode(*authMode); err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			return 2
+		}
+	}
 	prompt, err := readPromptArg(*promptFlag, *promptFile)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
@@ -245,6 +354,7 @@ func cmdRun(home string, args []string) int {
 		Tier:         *tier,
 		Effort:       *effort,
 		Mode:         mode,
+		AuthMode:     *authMode,
 		Cwd:          *cwd,
 		Prompt:       prompt,
 		Worktree:     *worktree,
@@ -283,8 +393,9 @@ func cmdFanout(home string, args []string) int {
 	altAll := fs.Bool("alt-all", false, "run across one model per alternative family")
 	callerFamily := fs.String("caller-family", "", "override detected caller family (anthropic|openai|google)")
 	tier := fs.String("tier", "balanced", "tier for --alt-all (simple|balanced|flagship)")
-	effort := fs.String("effort", "", "reasoning effort override")
+	effort := fs.String("effort", "", "reasoning effort override (capped at high)")
 	modeStr := fs.String("mode", "read", "execution mode (read|write)")
+	authMode := fs.String("auth", "", "auth mode (subscription|api-key|auto; default: subscription)")
 	cwd := fs.String("cwd", "", "working directory")
 	worktree := fs.Bool("worktree", false, "give each model its own isolated git worktree")
 	unsafeYolo := fs.Bool("unsafe-yolo", false, "bypass backend prompts in write mode")
@@ -305,6 +416,12 @@ func cmdFanout(home string, args []string) int {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		return 2
 	}
+	if *authMode != "" {
+		if _, err := ParseAuthMode(*authMode); err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			return 2
+		}
+	}
 	prompt, err := readPromptArg(*promptFlag, *promptFile)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
@@ -322,6 +439,7 @@ func cmdFanout(home string, args []string) int {
 		Tier:         *tier,
 		Effort:       *effort,
 		Mode:         mode,
+		AuthMode:     *authMode,
 		Cwd:          *cwd,
 		Prompt:       prompt,
 		Worktree:     *worktree,
@@ -422,7 +540,7 @@ func cmdList(home string, args []string) int {
 		return printJSON(recs)
 	}
 	w := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
-	fmt.Fprintln(w, "RUN_ID\tMODEL\tFAMILY\tCLI\tMODE\tSTATUS\tDURATION\tWORKTREE")
+	fmt.Fprintln(w, "RUN_ID\tMODEL\tFAMILY\tCLI\tAUTH\tMODE\tSTATUS\tDURATION\tWORKTREE")
 	for _, r := range recs {
 		wt := ""
 		if r.Worktree != nil {
@@ -436,8 +554,12 @@ func cmdList(home string, args []string) int {
 				st = "failed"
 			}
 		}
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%dms\t%s\n",
-			r.RunID, r.Canonical, r.Family, r.Backend, r.Mode, st, r.DurationMS, wt)
+		authSrc := string(r.AuthSourceUsed)
+		if authSrc == "" {
+			authSrc = "-"
+		}
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%dms\t%s\n",
+			r.RunID, r.Canonical, r.Family, r.Backend, authSrc, r.Mode, st, r.DurationMS, wt)
 	}
 	_ = w.Flush()
 	return 0
@@ -512,27 +634,34 @@ func cmdCleanup(home string, args []string) int {
 
 func cmdInstallMCP(home string, args []string) int {
 	fs := flag.NewFlagSet("install-mcp", flag.ContinueOnError)
-	dryRun := fs.Bool("dry-run", false, "print commands without modifying CLI configs")
+	targetsFlag := fs.String("targets", "", "comma-separated MCP hosts (claude,codex,agy,opencode; default: auto-detect all)")
+	dryRun := fs.Bool("dry-run", false, "print planned actions without modifying CLI configs")
 	asJSON := fs.Bool("json", false, "output JSON")
 	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+
+	targets, explicit, err := ParseMCPTargets(*targetsFlag)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		return 2
 	}
 
 	xagentBin := filepath.Join(home, ".local", "bin", "xagent")
 	if exe, err := os.Executable(); err == nil {
 		if resolved, rErr := filepath.EvalSymlinks(exe); rErr == nil {
-			if strings.HasSuffix(resolved, "/xagent") {
+			if filepath.Base(resolved) == "xagent" {
 				xagentBin = resolved
 			}
 		}
 	}
 
-	results := InstallMCPAll(home, xagentBin, *dryRun)
+	results := InstallMCPTargets(home, xagentBin, targets, explicit, *dryRun)
 	if *asJSON {
 		return printJSON(results)
 	}
 	w := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
-	fmt.Fprintln(w, "BACKEND\tSTATUS\tDETAIL")
+	fmt.Fprintln(w, "TARGET\tSTATUS\tDETAIL")
 	failed := false
 	for _, r := range results {
 		fmt.Fprintf(w, "%s\t%s\t%s\n", r.Backend, r.Status, r.Detail)
@@ -554,12 +683,19 @@ func printRunText(rec *RunRecord) {
 	} else if rec.Healed {
 		status = "OK (HEALED)"
 	}
-	fmt.Printf("[%s] %s (%s via %s, effort=%s, mode=%s, %dms)\n",
-		status, rec.Canonical, rec.Family, rec.Backend, rec.Effort, rec.Mode, rec.DurationMS)
+	authPart := ""
+	if rec.AuthSourceUsed != "" {
+		authPart = fmt.Sprintf(", auth=%s", rec.AuthSourceUsed)
+	}
+	fmt.Printf("[%s] %s (%s via %s, effort=%s, mode=%s%s, %dms)\n",
+		status, rec.Canonical, rec.Family, rec.Backend, rec.Effort, rec.Mode, authPart, rec.DurationMS)
 	if rec.RunID != "" {
 		fmt.Printf("run_id: %s", rec.RunID)
 		if rec.SessionID != "" {
 			fmt.Printf(" | session_id: %s", rec.SessionID)
+		}
+		if len(rec.StrippedEnvVars) > 0 {
+			fmt.Printf(" | stripped_env: %s", strings.Join(rec.StrippedEnvVars, ","))
 		}
 		if len(rec.Attempts) > 1 {
 			fmt.Printf(" | attempts: %d", len(rec.Attempts))

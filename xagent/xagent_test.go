@@ -64,8 +64,7 @@ func TestResolveModelsAndEfforts(t *testing.T) {
 		}
 	}
 
-	// Verify universal high thinking cap across every model in PreferredModels:
-	// All families cap and default at high (never xhigh/max/ultra).
+	// Verify universal high thinking cap across every model in PreferredModels.
 	for _, m := range PreferredModels {
 		if m.DefaultEffort != "high" {
 			t.Errorf("%s DefaultEffort = %q, want high", m.Canonical, m.DefaultEffort)
@@ -90,6 +89,161 @@ func TestResolveModelsAndEfforts(t *testing.T) {
 
 	if _, _, err := ResolveModel("nonexistent-model"); err == nil {
 		t.Error("expected error for unknown model")
+	}
+}
+
+func TestAuthModesAndEnvStripping(t *testing.T) {
+	// Default auth mode must strictly be subscription.
+	mode, err := ResolveAuthMode("", BackendClaude, func(string) string { return "" })
+	if err != nil || mode != AuthModeSubscription {
+		t.Fatalf("default ResolveAuthMode = (%q, %v), want subscription", mode, err)
+	}
+
+	// Precedence: explicit > per-backend env > global env > default.
+	env := map[string]string{
+		"XAGENT_AUTH_MODE":   "auto",
+		"XAGENT_CODEX_AUTH":  "api-key",
+		"XAGENT_GOOGLE_AUTH": "subscription",
+	}
+	lookup := func(k string) string { return env[k] }
+	if m, err := ResolveAuthMode("", BackendClaude, lookup); err != nil || m != AuthModeAuto {
+		t.Fatalf("global env precedence failed: (%q, %v)", m, err)
+	}
+	if m, err := ResolveAuthMode("", BackendCodex, lookup); err != nil || m != AuthModeAPIKey {
+		t.Fatalf("per-backend env precedence failed: (%q, %v)", m, err)
+	}
+	if m, err := ResolveAuthMode("", BackendAgy, lookup); err != nil || m != AuthModeSubscription {
+		t.Fatalf("provider env precedence failed: (%q, %v)", m, err)
+	}
+	if m, err := ResolveAuthMode("subscription", BackendCodex, lookup); err != nil || m != AuthModeSubscription {
+		t.Fatalf("explicit flag precedence failed: (%q, %v)", m, err)
+	}
+	if _, err := ParseAuthMode("bogus"); err == nil {
+		t.Fatal("expected error for invalid auth mode")
+	}
+
+	// Resolution & fail-fast tests (NO silent fallback to API key under subscription!).
+	hOnlyKey := BackendHealth{Backend: BackendClaude, SubscriptionAuthOK: false, APIKeyPresent: true, APIKeyEnvVars: []string{"ANTHROPIC_API_KEY"}}
+	if _, err := ResolveBackendAuth(BackendClaude, AuthModeSubscription, hOnlyKey); err == nil {
+		t.Fatal("subscription mode must fail fast when only API key is present")
+	} else if !strings.Contains(err.Error(), "claude auth login") || !strings.Contains(err.Error(), "ignored under --auth=subscription") {
+		t.Errorf("unexpected subscription fail-fast message: %v", err)
+	}
+
+	hOnlySub := BackendHealth{Backend: BackendCodex, SubscriptionAuthOK: true, APIKeyPresent: false}
+	if _, err := ResolveBackendAuth(BackendCodex, AuthModeAPIKey, hOnlySub); err == nil {
+		t.Fatal("api-key mode must fail fast when API key is missing")
+	} else if !strings.Contains(err.Error(), "OPENAI_API_KEY") {
+		t.Errorf("unexpected api-key fail-fast message: %v", err)
+	}
+
+	// Auto mode strictly prefers subscription when both are present, else falls back to api-key.
+	hBoth := BackendHealth{Backend: BackendAgy, SubscriptionAuthOK: true, APIKeyPresent: true}
+	if src, err := ResolveBackendAuth(BackendAgy, AuthModeAuto, hBoth); err != nil || src != AuthSourceSubscription {
+		t.Fatalf("auto mode with both should prefer subscription, got (%q, %v)", src, err)
+	}
+	if src, err := ResolveBackendAuth(BackendClaude, AuthModeAuto, hOnlyKey); err != nil || src != AuthSourceAPIKey {
+		t.Fatalf("auto mode with only api-key should select api-key, got (%q, %v)", src, err)
+	}
+
+	// Subscription env stripping for all 3 providers + zero secret value leaks.
+	secretAnt := "sk-ant-SUPER-SECRET-VALUE-999"
+	secretOAI := "sk-proj-SUPER-SECRET-VALUE-888"
+	secretGem := "AIza-SUPER-SECRET-VALUE-777"
+	poisonedBase := []string{
+		"HOME=/tmp/h",
+		"PATH=/usr/bin",
+		"ANTHROPIC_API_KEY=" + secretAnt,
+		"ANTHROPIC_AUTH_TOKEN=tok-secret",
+		"ANTHROPIC_BASE_URL=https://custom.invalid",
+		"CLAUDE_CODE_USE_BEDROCK=1",
+		"CLAUDE_CODE_USE_VERTEX=1",
+		"CLAUDE_CODE_USE_FOUNDRY=1",
+		"OPENAI_API_KEY=" + secretOAI,
+		"CODEX_API_KEY=" + secretOAI,
+		"OPENAI_BASE_URL=https://custom.invalid",
+		"GEMINI_API_KEY=" + secretGem,
+		"GOOGLE_API_KEY=" + secretGem,
+		"GOOGLE_GENAI_USE_VERTEXAI=true",
+		"SAFE_VAR=keep",
+	}
+
+	checkStrip := func(target Backend, wantStripped []string, forbiddenSecret string) {
+		t.Helper()
+		childEnv, stripped := PrepareChildEnv(poisonedBase, "/tmp/h", 1, 1, BackendClaude, target, AuthSourceSubscription)
+		envMap := map[string]string{}
+		for _, kv := range childEnv {
+			k, v, _ := strings.Cut(kv, "=")
+			envMap[k] = v
+		}
+		for _, k := range wantStripped {
+			if _, ok := envMap[k]; ok {
+				t.Errorf("%s subscription child env must strip %s", target, k)
+			}
+		}
+		if envMap["SAFE_VAR"] != "keep" {
+			t.Errorf("%s child env dropped SAFE_VAR", target)
+		}
+		if len(stripped) != len(wantStripped) {
+			t.Errorf("%s stripped names = %v, want %v", target, stripped, wantStripped)
+		}
+		joinedStripped := strings.Join(stripped, ",")
+		if strings.Contains(joinedStripped, forbiddenSecret) || strings.Contains(joinedStripped, "SECRET") {
+			t.Fatalf("secret value leaked into stripped_env_vars: %v", stripped)
+		}
+	}
+
+	checkStrip(BackendClaude, []string{
+		"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL",
+		"CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_FOUNDRY", "CLAUDE_CODE_USE_VERTEX",
+	}, secretAnt)
+	checkStrip(BackendCodex, []string{"CODEX_API_KEY", "OPENAI_API_KEY", "OPENAI_BASE_URL"}, secretOAI)
+	checkStrip(BackendAgy, []string{"GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENAI_USE_VERTEXAI"}, secretGem)
+
+	// API-key mode preserves keys and mirrors OPENAI_API_KEY -> CODEX_API_KEY and GOOGLE_API_KEY -> GEMINI_API_KEY.
+	codexAPIEnv, codexStripped := PrepareChildEnv([]string{"OPENAI_API_KEY=" + secretOAI}, "/tmp/h", 1, 1, BackendClaude, BackendCodex, AuthSourceAPIKey)
+	if len(codexStripped) != 0 {
+		t.Errorf("api-key mode should not strip keys: %v", codexStripped)
+	}
+	foundCodexMirror := false
+	for _, kv := range codexAPIEnv {
+		if kv == "CODEX_API_KEY="+secretOAI {
+			foundCodexMirror = true
+		}
+	}
+	if !foundCodexMirror {
+		t.Errorf("expected OPENAI_API_KEY mirrored to CODEX_API_KEY in api-key mode")
+	}
+
+	agyAPIEnv, _ := PrepareChildEnv([]string{"GOOGLE_API_KEY=" + secretGem}, "/tmp/h", 1, 1, BackendClaude, BackendAgy, AuthSourceAPIKey)
+	foundAgyMirror := false
+	for _, kv := range agyAPIEnv {
+		if kv == "GEMINI_API_KEY="+secretGem {
+			foundAgyMirror = true
+		}
+	}
+	if !foundAgyMirror {
+		t.Errorf("expected GOOGLE_API_KEY mirrored to GEMINI_API_KEY in api-key mode")
+	}
+}
+
+func TestInspectCodexAuthFile(t *testing.T) {
+	tmp := t.TempDir()
+
+	// ChatGPT OAuth subscription file
+	pSub := filepath.Join(tmp, "sub.json")
+	_ = os.WriteFile(pSub, []byte(`{"auth_mode":"chatgpt","OPENAI_API_KEY":null,"tokens":{"access_token":"secret-tok"}}`), 0o600)
+	subOK, fileKey, note := inspectCodexAuthFile(pSub)
+	if !subOK || fileKey || strings.Contains(note, "secret-tok") {
+		t.Fatalf("chatgpt auth.json mismatch: subOK=%v fileKey=%v note=%q", subOK, fileKey, note)
+	}
+
+	// API-key mode auth.json must NOT report subscription OK
+	pKey := filepath.Join(tmp, "key.json")
+	_ = os.WriteFile(pKey, []byte(`{"auth_mode":"apikey","OPENAI_API_KEY":"sk-secret-key"}`), 0o600)
+	subOK, fileKey, note = inspectCodexAuthFile(pKey)
+	if subOK || !fileKey || strings.Contains(note, "sk-secret-key") {
+		t.Fatalf("apikey auth.json mismatch: subOK=%v fileKey=%v note=%q", subOK, fileKey, note)
 	}
 }
 
@@ -141,6 +295,17 @@ func TestAlternativeFamilySelectionAndCallerDetection(t *testing.T) {
 		t.Errorf("DetectCaller explicit = (%q, %q)", cli, fam)
 	}
 
+	// OpenCode caller detection
+	cli, fam = DetectCaller(func(k string) string {
+		if k == "XAGENT_CALLER_CLI" {
+			return "opencode"
+		}
+		return ""
+	})
+	if cli != BackendOpenCode || fam != "" {
+		t.Errorf("DetectCaller opencode = (%q, %q)", cli, fam)
+	}
+
 	cli, fam = DetectCaller(func(k string) string {
 		if k == "CLAUDECODE" {
 			return "1"
@@ -154,9 +319,9 @@ func TestAlternativeFamilySelectionAndCallerDetection(t *testing.T) {
 
 func TestSelfHealingFallbackChainAndTransientErrors(t *testing.T) {
 	health := map[Backend]BackendHealth{
-		BackendClaude: {Backend: BackendClaude, Available: true, BinPath: "/bin/claude"},
-		BackendCodex:  {Backend: BackendCodex, Available: true, BinPath: "/bin/codex"},
-		BackendAgy:    {Backend: BackendAgy, Available: true, BinPath: "/bin/agy"},
+		BackendClaude: {Backend: BackendClaude, Available: true, BinPath: "/bin/claude", AuthMode: AuthModeSubscription, AuthSource: AuthSourceSubscription},
+		BackendCodex:  {Backend: BackendCodex, Available: true, BinPath: "/bin/codex", AuthMode: AuthModeSubscription, AuthSource: AuthSourceSubscription},
+		BackendAgy:    {Backend: BackendAgy, Available: true, BinPath: "/bin/agy", AuthMode: AuthModeSubscription, AuthSource: AuthSourceSubscription},
 	}
 
 	opus, _, _ := ResolveModel("claude-opus-5.5")
@@ -177,7 +342,6 @@ func TestSelfHealingFallbackChainAndTransientErrors(t *testing.T) {
 		}
 	}
 
-	// Transient error classification
 	if !IsTransientError(1, "HTTP 429 rate limit exceeded", "") {
 		t.Error("expected 429 to be transient")
 	}
@@ -212,6 +376,7 @@ func TestRecursionGuardAndChildEnv(t *testing.T) {
 		"CLAUDECODE=1",
 		"ANTIGRAVITY_CONVERSATION_ID=123",
 		"CODEX_THREAD_ID=456",
+		"OPENCODE_SESSION_ID=789",
 		"XAGENT_CALLER_FAMILY=google",
 		"KEEP_ME=yes",
 	}, "/tmp/h", 1, 1, BackendClaude)
@@ -221,7 +386,7 @@ func TestRecursionGuardAndChildEnv(t *testing.T) {
 		k, v, _ := strings.Cut(kv, "=")
 		envMap[k] = v
 	}
-	for _, stripped := range []string{"CLAUDECODE", "ANTIGRAVITY_CONVERSATION_ID", "CODEX_THREAD_ID", "XAGENT_CALLER_FAMILY"} {
+	for _, stripped := range []string{"CLAUDECODE", "ANTIGRAVITY_CONVERSATION_ID", "CODEX_THREAD_ID", "OPENCODE_SESSION_ID", "XAGENT_CALLER_FAMILY"} {
 		if _, exists := envMap[stripped]; exists {
 			t.Errorf("expected %s to be stripped", stripped)
 		}
@@ -236,7 +401,7 @@ func TestRecursionGuardAndChildEnv(t *testing.T) {
 
 func TestBuildCommandsAndMCPInstall(t *testing.T) {
 	opus, _, _ := ResolveModel("claude-opus-5.5")
-	c := BuildCommand(BackendClaude, opus, "/bin/claude", "claude-opus-5-5", "high", ModeRead, "/repo", "check this", "/tmp/p.md", "", "", "", false, false, 2*time.Minute)
+	c := BuildCommand(BackendClaude, opus, "/bin/claude", "claude-opus-5-5", "high", ModeRead, AuthSourceSubscription, "/repo", "check this", "/tmp/p.md", "", "", "", false, false, 2*time.Minute)
 	joined := strings.Join(c.Args, " ")
 	for _, want := range []string{"--permission-mode plan", "--fallback-model claude-fable-5-2", "--no-chrome", "--append-system-prompt"} {
 		if !strings.Contains(joined, want) {
@@ -244,8 +409,9 @@ func TestBuildCommandsAndMCPInstall(t *testing.T) {
 		}
 	}
 
+	// Codex subscription mode passes -c model_provider="openai"
 	astra, _, _ := ResolveModel("gpt-6.2-astra")
-	c = BuildCommand(BackendCodex, astra, "/bin/codex", "gpt-6.2-astra", "high", ModeWrite, "/repo", "continue", "/tmp/p.md", "thread-99", "/tmp/last.md", "", false, false, 2*time.Minute)
+	c = BuildCommand(BackendCodex, astra, "/bin/codex", "gpt-6.2-astra", "high", ModeWrite, AuthSourceSubscription, "/repo", "continue", "/tmp/p.md", "thread-99", "/tmp/last.md", "", false, false, 2*time.Minute)
 	joined = strings.Join(c.Args, " ")
 	for _, want := range []string{"exec resume", `sandbox_mode="workspace-write"`, `approval_policy="never"`, `model_provider="openai"`, "thread-99 -"} {
 		if !strings.Contains(joined, want) {
@@ -253,39 +419,53 @@ func TestBuildCommandsAndMCPInstall(t *testing.T) {
 		}
 	}
 
-	// Self-healing bypass on Linux hosts with userns=1 (both read with tripwire and write+worktree)
-	cBypass := BuildCommand(BackendCodex, astra, "/bin/codex", "gpt-6.2-astra", "high", ModeWrite, "/wt", "edit", "/tmp/p.md", "", "/tmp/last.md", "", false, true, 2*time.Minute)
+	// Codex api-key mode must NOT force subscription-only model_provider override
+	cKey := BuildCommand(BackendCodex, astra, "/bin/codex", "gpt-6.2-astra", "high", ModeRead, AuthSourceAPIKey, "/repo", "inspect", "/tmp/p.md", "", "/tmp/last.md", "", false, false, 2*time.Minute)
+	if strings.Contains(strings.Join(cKey.Args, " "), `model_provider="openai"`) {
+		t.Errorf("codex api-key mode should not force model_provider=openai: %v", cKey.Args)
+	}
+
+	// Self-healing bypass on Linux hosts with userns=1
+	cBypass := BuildCommand(BackendCodex, astra, "/bin/codex", "gpt-6.2-astra", "high", ModeWrite, AuthSourceSubscription, "/wt", "edit", "/tmp/p.md", "", "/tmp/last.md", "", false, true, 2*time.Minute)
 	if !strings.Contains(strings.Join(cBypass.Args, " "), "--sandbox danger-full-access") {
 		t.Errorf("expected danger-full-access when codexUsernsWorktreeBypass=true (write): %v", cBypass.Args)
 	}
-	cReadBypass := BuildCommand(BackendCodex, astra, "/bin/codex", "gpt-6.2-astra", "high", ModeRead, "/repo", "inspect", "/tmp/p.md", "", "/tmp/last.md", "", false, true, 2*time.Minute)
+	cReadBypass := BuildCommand(BackendCodex, astra, "/bin/codex", "gpt-6.2-astra", "high", ModeRead, AuthSourceSubscription, "/repo", "inspect", "/tmp/p.md", "", "/tmp/last.md", "", false, true, 2*time.Minute)
 	if !strings.Contains(strings.Join(cReadBypass.Args, " "), "--sandbox danger-full-access") {
 		t.Errorf("expected danger-full-access when codexUsernsWorktreeBypass=true (read): %v", cReadBypass.Args)
 	}
 
+	// Agy subscription mode vs api-key mode
 	neon, _, _ := ResolveModel("gemini-4-neon")
-	c = BuildCommand(BackendAgy, neon, "/bin/agy", "gemini-4-neon-high", "high", ModeRead, "/repo", "-starts-with-dash", "/tmp/p.md", "", "", "", false, false, 90*time.Second)
+	c = BuildCommand(BackendAgy, neon, "/bin/agy", "gemini-4-neon-high", "high", ModeRead, AuthSourceSubscription, "/repo", "-starts-with-dash", "/tmp/p.md", "", "", "", false, false, 90*time.Second)
 	joined = strings.Join(c.Args, " ")
 	for _, want := range []string{"--print=-starts-with-dash", "--sandbox", "--disable-slash-commands", "--settings", "write_file", "command(rg *)"} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("agy read cmd missing %q: %s", want, joined)
 		}
 	}
+	if strings.Contains(joined, `"modelProvider":"gemini"`) {
+		t.Errorf("agy subscription mode must not force modelProvider=gemini: %s", joined)
+	}
+
+	cAgyKey := BuildCommand(BackendAgy, neon, "/bin/agy", "gemini-4-neon-high", "high", ModeRead, AuthSourceAPIKey, "/repo", "hi", "/tmp/p.md", "", "", "", false, false, 90*time.Second)
+	if !strings.Contains(strings.Join(cAgyKey.Args, " "), `"modelProvider":"gemini"`) {
+		t.Errorf("agy api-key mode should set modelProvider=gemini in settings: %v", cAgyKey.Args)
+	}
 
 	// Large agy prompt spills to disk path to avoid E2BIG
 	huge := strings.Repeat("x", MaxInlineAgyPromptBytes+100)
-	cHuge := BuildCommand(BackendAgy, neon, "/bin/agy", "gemini-4-neon-high", "high", ModeRead, "/repo", huge, "/tmp/run/prompt.md", "", "", "", false, false, 90*time.Second)
+	cHuge := BuildCommand(BackendAgy, neon, "/bin/agy", "gemini-4-neon-high", "high", ModeRead, AuthSourceSubscription, "/repo", huge, "/tmp/run/prompt.md", "", "", "", false, false, 90*time.Second)
 	if !strings.Contains(strings.Join(cHuge.Args, " "), "/tmp/run/prompt.md") {
 		t.Errorf("expected large agy prompt to spill to file path: %v", cHuge.Args)
 	}
 
-	// Verify exact MCP install commands (claude puts name BEFORE variadic -e; agy puts --env BEFORE name)
-	claudeMCP := strings.Join(InstallMCPCommand(BackendClaude, "/bin/claude", "/home/u/.local/bin/xagent"), " ")
+	// Verify exact MCP install commands
+	claudeMCP := strings.Join(InstallMCPCommand(BackendClaude, "/bin/claude", "/usr/local/bin/xagent"), " ")
 	if !strings.Contains(claudeMCP, "mcp add -s user xagent -e XAGENT_CALLER_CLI=claude") {
 		t.Errorf("unexpected claude mcp add: %s", claudeMCP)
 	}
-	agyMCP := InstallMCPCommand(BackendAgy, "/bin/agy", "/home/u/.local/bin/xagent")
-	// For agy, --env flags MUST precede the server name "xagent"
+	agyMCP := InstallMCPCommand(BackendAgy, "/bin/agy", "/usr/local/bin/xagent")
 	nameIdx, envIdx := -1, -1
 	for i, a := range agyMCP {
 		if a == "--env" && envIdx == -1 {
@@ -299,7 +479,7 @@ func TestBuildCommandsAndMCPInstall(t *testing.T) {
 		t.Errorf("agy mcp add must place --env before server name: %v", agyMCP)
 	}
 
-	// Verify tuneCodexMCPConfig injects tool_timeout_sec and default_tools_approval_mode idempotently
+	// Verify tuneCodexMCPConfig backs up, writes atomically, and is idempotent
 	cfgPath := filepath.Join(t.TempDir(), "config.toml")
 	orig := "[mcp_servers.xagent]\ncommand = \"/bin/xagent\"\nargs = [\"mcp\"]\n\n[mcp_servers.xagent.env]\nXAGENT_CALLER_CLI = \"codex\"\n"
 	if err := os.WriteFile(cfgPath, []byte(orig), 0o600); err != nil {
@@ -308,7 +488,9 @@ func TestBuildCommandsAndMCPInstall(t *testing.T) {
 	if err := tuneCodexMCPConfig(cfgPath); err != nil {
 		t.Fatal(err)
 	}
-	// Run twice to prove idempotency
+	if _, err := os.Stat(cfgPath + ".bak"); err != nil {
+		t.Fatalf("expected codex backup file %s.bak: %v", cfgPath, err)
+	}
 	if err := tuneCodexMCPConfig(cfgPath); err != nil {
 		t.Fatal(err)
 	}
@@ -316,6 +498,143 @@ func TestBuildCommandsAndMCPInstall(t *testing.T) {
 	s := string(after)
 	if strings.Count(s, "tool_timeout_sec = 660") != 1 || strings.Count(s, `default_tools_approval_mode = "approve"`) != 1 {
 		t.Fatalf("unexpected tuned codex config:\n%s", s)
+	}
+}
+
+func TestOpenCodeMCPInstaller(t *testing.T) {
+	home := t.TempDir()
+	xagentBin := "/usr/local/bin/xagent"
+
+	// 1. Dry-run creates nothing and returns planned
+	resDry := InstallOpenCodeMCP(home, xagentBin, true)
+	if resDry.Status != "planned" || !strings.Contains(resDry.Detail, "opencode.json") {
+		t.Fatalf("unexpected dry-run result: %+v", resDry)
+	}
+	cfgPath := filepath.Join(home, ".config", "opencode", "opencode.json")
+	if _, err := os.Stat(cfgPath); !os.IsNotExist(err) {
+		t.Fatalf("dry-run must not create %s", cfgPath)
+	}
+
+	// 2. Fresh install creates valid V2 opencode.json with mcp.servers.xagent
+	res := InstallOpenCodeMCP(home, xagentBin, false)
+	if res.Status != "installed" {
+		t.Fatalf("expected installed, got %+v", res)
+	}
+	raw1, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatalf("read opencode.json: %v", err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(raw1, &doc); err != nil {
+		t.Fatalf("invalid JSON written: %v\n%s", err, string(raw1))
+	}
+	if doc["$schema"] != "https://opencode.ai/config.json" {
+		t.Errorf("unexpected $schema: %v", doc["$schema"])
+	}
+	mcpObj := doc["mcp"].(map[string]any)
+	servers := mcpObj["servers"].(map[string]any)
+	xEntry := servers["xagent"].(map[string]any)
+	if xEntry["type"] != "local" {
+		t.Errorf("expected type=local, got %v", xEntry["type"])
+	}
+	cmdSlice := xEntry["command"].([]any)
+	if len(cmdSlice) != 2 || cmdSlice[0] != xagentBin || cmdSlice[1] != "mcp" {
+		t.Errorf("unexpected command array: %v", cmdSlice)
+	}
+
+	// 3. Re-running creates .bak backup and is idempotent while preserving unrelated keys
+	doc["model"] = "anthropic/claude-opus-5-5"
+	servers["other"] = map[string]any{"type": "remote", "url": "https://example.com/mcp"}
+	customBytes, _ := json.MarshalIndent(doc, "", "  ")
+	if err := os.WriteFile(cfgPath, customBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	res2 := InstallOpenCodeMCP(home, xagentBin, false)
+	if res2.Status != "installed" || !strings.Contains(res2.Detail, ".bak") {
+		t.Fatalf("expected installed with backup note, got %+v", res2)
+	}
+	if _, err := os.Stat(cfgPath + ".bak"); err != nil {
+		t.Fatalf("expected backup file: %v", err)
+	}
+	raw2, _ := os.ReadFile(cfgPath)
+	if !strings.Contains(string(raw2), "anthropic/claude-opus-5-5") || !strings.Contains(string(raw2), "https://example.com/mcp") {
+		t.Fatalf("existing OpenCode settings were not preserved:\n%s", string(raw2))
+	}
+	// Run third time and verify identical bytes (idempotency)
+	_ = InstallOpenCodeMCP(home, xagentBin, false)
+	raw3, _ := os.ReadFile(cfgPath)
+	if string(raw2) != string(raw3) {
+		t.Fatalf("opencode MCP installer is not idempotent:\n---run2---\n%s\n---run3---\n%s", raw2, raw3)
+	}
+
+	// 4. JSONC support (comments + trailing commas in existing opencode.jsonc)
+	homeC := t.TempDir()
+	jsoncPath := filepath.Join(homeC, ".config", "opencode", "opencode.jsonc")
+	_ = os.MkdirAll(filepath.Dir(jsoncPath), 0o700)
+	jsoncSample := "{\n  // user comment with https://url\n  \"$schema\": \"https://opencode.ai/config.json\",\n  /* block comment */\n  \"model\": \"openai/gpt-6.2-sol\",\n}\n"
+	_ = os.WriteFile(jsoncPath, []byte(jsoncSample), 0o600)
+	resC := InstallOpenCodeMCP(homeC, xagentBin, false)
+	if resC.Status != "installed" {
+		t.Fatalf("expected jsonc install to succeed, got %+v", resC)
+	}
+	rawC, _ := os.ReadFile(jsoncPath)
+	if !strings.Contains(string(rawC), `"openai/gpt-6.2-sol"`) || !strings.Contains(string(rawC), `"xagent"`) {
+		t.Fatalf("jsonc update lost fields:\n%s", string(rawC))
+	}
+
+	// 5. ParseMCPTargets validation
+	targets, explicit, err := ParseMCPTargets("claude,codex,agy,opencode")
+	if err != nil || !explicit || len(targets) != 4 {
+		t.Fatalf("ParseMCPTargets failed: targets=%v explicit=%v err=%v", targets, explicit, err)
+	}
+	if _, _, err := ParseMCPTargets("unknown-cli"); err == nil {
+		t.Fatal("expected error for unknown MCP target")
+	}
+}
+
+func TestUserConfigOverrides(t *testing.T) {
+	home := t.TempDir()
+	cfgPath := filepath.Join(home, ".config", "xagent", "config.json")
+	_ = os.MkdirAll(filepath.Dir(cfgPath), 0o700)
+	cfgJSON := `{
+  "auth_mode": "auto",
+  "models": [
+    {
+      "canonical": "custom-model-1",
+      "family": "openai",
+      "tier": "balanced",
+      "primary_backend": "codex",
+      "native_id": "custom-model-1",
+      "allowed_efforts": ["low", "medium", "high", "xhigh", "max"],
+      "default_effort": "xhigh",
+      "aliases": ["custom1"]
+    }
+  ]
+}`
+	if err := os.WriteFile(cfgPath, []byte(cfgJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("XAGENT_CONFIG", cfgPath)
+	defer func() {
+		configMu.Lock()
+		activeConfig = nil
+		configMu.Unlock()
+	}()
+
+	cfg, err := LoadUserConfig(home)
+	if err != nil || cfg == nil {
+		t.Fatalf("LoadUserConfig failed: %v", err)
+	}
+	spec, _, err := ResolveModel("custom1")
+	if err != nil || spec.Canonical != "custom-model-1" {
+		t.Fatalf("ResolveModel(custom1) failed: %+v, err=%v", spec, err)
+	}
+	// Thinking cap must still clamp xhigh/max -> high even in user config!
+	if spec.DefaultEffort != "high" || spec.ClampEffort("xhigh") != "high" || spec.ClampEffort("max") != "high" {
+		t.Fatalf("user config violated high thinking cap: %+v", spec)
+	}
+	if m, err := ResolveAuthMode("", BackendClaude, func(string) string { return "" }); err != nil || m != AuthModeAuto {
+		t.Fatalf("expected config auth_mode=auto, got (%q, %v)", m, err)
 	}
 }
 
@@ -357,16 +676,19 @@ func TestMCPServerAndPersistence(t *testing.T) {
 	t.Setenv("XAGENT_STATE_DIR", filepath.Join(home, "state"))
 
 	rec := &RunRecord{
-		RunID:        "run-test-001",
-		Status:       "completed",
-		CreatedAt:    time.Now(),
-		Canonical:    "gpt-6.2-astra",
-		Family:       FamilyOpenAI,
-		Backend:      BackendCodex,
-		Mode:         ModeRead,
-		OK:           true,
-		Output:       "ok",
-		ArtifactsDir: filepath.Join(RunsDir(home), "run-test-001"),
+		RunID:             "run-test-001",
+		Status:            "completed",
+		CreatedAt:         time.Now(),
+		Canonical:         "gpt-6.2-astra",
+		Family:            FamilyOpenAI,
+		Backend:           BackendCodex,
+		Mode:              ModeRead,
+		AuthModeRequested: AuthModeSubscription,
+		AuthSourceUsed:    AuthSourceSubscription,
+		StrippedEnvVars:   []string{"OPENAI_API_KEY"},
+		OK:                true,
+		Output:            "ok",
+		ArtifactsDir:      filepath.Join(RunsDir(home), "run-test-001"),
 	}
 	if err := os.MkdirAll(rec.ArtifactsDir, 0o700); err != nil {
 		t.Fatal(err)
@@ -375,7 +697,7 @@ func TestMCPServerAndPersistence(t *testing.T) {
 		t.Fatal(err)
 	}
 	loaded, err := LoadRunRecord(home, "run-test-001")
-	if err != nil || loaded.Canonical != "gpt-6.2-astra" {
+	if err != nil || loaded.Canonical != "gpt-6.2-astra" || loaded.AuthSourceUsed != AuthSourceSubscription || len(loaded.StrippedEnvVars) != 1 {
 		t.Fatalf("LoadRunRecord mismatch: %+v, err=%v", loaded, err)
 	}
 	if _, err := LoadRunRecord(home, "../escape"); err == nil {
@@ -388,6 +710,7 @@ func TestMCPServerAndPersistence(t *testing.T) {
 		`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`,
 		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"delegate_models","arguments":{}}}`,
 		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"delegate_show","arguments":{"run_id":"run-test-001"}}}`,
+		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"delegate_doctor","arguments":{"auth_mode":"subscription"}}}`,
 	}, "\n") + "\n"
 
 	var out bytes.Buffer
@@ -395,15 +718,14 @@ func TestMCPServerAndPersistence(t *testing.T) {
 		t.Fatal(err)
 	}
 	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
-	if len(lines) != 4 {
-		t.Fatalf("expected 4 MCP responses, got %d: %s", len(lines), out.String())
+	if len(lines) != 5 {
+		t.Fatalf("expected 5 MCP responses, got %d: %s", len(lines), out.String())
 	}
-	var resp3 map[string]any
-	if err := json.Unmarshal([]byte(lines[2]), &resp3); err != nil {
-		t.Fatal(err)
+	if !strings.Contains(lines[1], `"auth_mode"`) {
+		t.Fatalf("expected auth_mode parameter in tools/list: %s", lines[1])
 	}
-	if !strings.Contains(lines[2], "claude-opus-5.5") || !strings.Contains(lines[3], "run-test-001") {
-		t.Fatalf("unexpected MCP responses: %s | %s", lines[2], lines[3])
+	if !strings.Contains(lines[2], "claude-opus-5.5") || !strings.Contains(lines[3], "run-test-001") || !strings.Contains(lines[4], "mcp_hosts") {
+		t.Fatalf("unexpected MCP responses: %s | %s | %s", lines[2], lines[3], lines[4])
 	}
 }
 

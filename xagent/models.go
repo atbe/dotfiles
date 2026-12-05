@@ -18,10 +18,17 @@ const (
 type Backend string
 
 const (
-	BackendClaude Backend = "claude"
-	BackendCodex  Backend = "codex"
-	BackendAgy    Backend = "agy"
+	BackendClaude   Backend = "claude"
+	BackendCodex    Backend = "codex"
+	BackendAgy      Backend = "agy"
+	BackendOpenCode Backend = "opencode" // MCP host only (wraps Anthropic/OpenAI/Google providers)
 )
+
+// ExecutionBackends lists the CLI backends that xagent delegates subagents to.
+var ExecutionBackends = []Backend{BackendClaude, BackendCodex, BackendAgy}
+
+// AllMCPTargets lists all supported MCP host CLIs for `xagent install-mcp`.
+var AllMCPTargets = []Backend{BackendClaude, BackendCodex, BackendAgy, BackendOpenCode}
 
 type Tier string
 
@@ -49,10 +56,11 @@ type ModelSpec struct {
 	AvoidWhen       string   `json:"avoid_when"`
 }
 
-// PreferredModels defines Abe's 3x3 cross-family roster (flagship, balanced, simple)
+// PreferredModels defines the default 3x3 cross-family roster (flagship, balanced, simple)
 // across Anthropic (claude), OpenAI (codex), and Google (agy).
+// Override or extend via ~/.config/xagent/config.json if desired.
 var PreferredModels = []ModelSpec{
-	// --- Anthropic (claude CLI: capped and defaulted at high; never xhigh/max) ---
+	// Anthropic (claude CLI: capped and defaulted at high; never xhigh/max)
 	{
 		Canonical:      "claude-fable-5.2",
 		Family:         FamilyAnthropic,
@@ -98,7 +106,7 @@ var PreferredModels = []ModelSpec{
 		AvoidWhen:      "Open-ended architecture, subtle concurrency bugs, or >100k prompt cliffs",
 	},
 
-	// --- OpenAI (codex CLI: capped and defaulted at high; never xhigh/max/ultra) ---
+	// OpenAI (codex CLI: capped and defaulted at high; never xhigh/max/ultra)
 	{
 		Canonical:      "gpt-6.2-astra",
 		Family:         FamilyOpenAI,
@@ -142,7 +150,7 @@ var PreferredModels = []ModelSpec{
 		AvoidWhen:      "Multi-file architectural reasoning or ambiguous requirements",
 	},
 
-	// --- Google (agy CLI: ladder low/medium/high/xhigh; never use xhigh, cap & default at high) ---
+	// Google (agy CLI: capped and defaulted at high; never xhigh/max/ultra)
 	{
 		Canonical:      "gemini-4-carbon",
 		Family:         FamilyGoogle,
@@ -236,8 +244,9 @@ func ResolveModel(input string) (ModelSpec, string, error) {
 		return ModelSpec{}, "", fmt.Errorf("empty model name")
 	}
 
+	models := EffectiveModels()
 	var effortHint string
-	for _, spec := range PreferredModels {
+	for _, spec := range models {
 		if normalizeKey(spec.Canonical) == key || normalizeKey(spec.NativeID) == key {
 			return spec, "", nil
 		}
@@ -255,13 +264,13 @@ func ResolveModel(input string) (ModelSpec, string, error) {
 	}
 
 	var valid []string
-	for _, m := range PreferredModels {
+	for _, m := range models {
 		valid = append(valid, m.Canonical)
 	}
-	return ModelSpec{}, "", fmt.Errorf("unknown model %q (preferred: %s)", input, strings.Join(valid, ", "))
+	return ModelSpec{}, "", fmt.Errorf("unknown model %q (available: %s)", input, strings.Join(valid, ", "))
 }
 
-// ClampEffort returns an effort level supported by the model spec.
+// ClampEffort returns an effort level supported by the model spec (universally capped at high).
 func (m ModelSpec) ClampEffort(requested string) string {
 	eff := normalizeKey(requested)
 	if eff == "" {
@@ -273,7 +282,7 @@ func (m ModelSpec) ClampEffort(requested string) string {
 		}
 	}
 	if eff == "ultra" || eff == "max" || eff == "xhigh" {
-		for _, fallback := range []string{"xhigh", "high", "medium"} {
+		for _, fallback := range []string{"high", "medium", "low"} {
 			for _, allowed := range m.AllowedEfforts {
 				if allowed == fallback {
 					return fallback
@@ -281,7 +290,10 @@ func (m ModelSpec) ClampEffort(requested string) string {
 			}
 		}
 	}
-	return m.DefaultEffort
+	if m.DefaultEffort != "" {
+		return m.DefaultEffort
+	}
+	return "high"
 }
 
 // EffectiveNativeModel computes the exact model string for the chosen backend and effort.
@@ -290,7 +302,7 @@ func (m ModelSpec) EffectiveNativeModel(backend Backend, effort string) string {
 	if backend == m.FallbackBackend && m.FallbackNative != "" {
 		if backend == BackendAgy {
 			agyEff := eff
-			if agyEff == "max" || agyEff == "xhigh" {
+			if agyEff == "max" || agyEff == "xhigh" || agyEff == "ultra" {
 				agyEff = "high"
 			}
 			return m.FallbackNative + "-" + agyEff
@@ -320,8 +332,12 @@ func DetectCaller(getenv func(string) string) (Backend, Family) {
 	if getenv == nil {
 		getenv = os.Getenv
 	}
+	explicitCLI := Backend(normalizeKey(getenv("XAGENT_CALLER_CLI")))
 	if fam, err := ParseFamily(getenv("XAGENT_CALLER_FAMILY")); err == nil && fam != "" {
-		return Backend(normalizeKey(getenv("XAGENT_CALLER_CLI"))), fam
+		return explicitCLI, fam
+	}
+	if explicitCLI == BackendOpenCode {
+		return BackendOpenCode, ""
 	}
 	if getenv("CLAUDECODE") != "" || getenv("CLAUDE_CODE_ENTRYPOINT") != "" || getenv("CLAUDE_CODE_SESSION_ID") != "" {
 		return BackendClaude, FamilyAnthropic
@@ -332,7 +348,10 @@ func DetectCaller(getenv func(string) string) (Backend, Family) {
 	if getenv("ANTIGRAVITY_AGENT") != "" || getenv("ANTIGRAVITY_CONVERSATION_ID") != "" || getenv("ANTIGRAVITY_TRAJECTORY_ID") != "" {
 		return BackendAgy, FamilyGoogle
 	}
-	return "", ""
+	if getenv("OPENCODE") != "" || getenv("OPENCODE_SESSION_ID") != "" {
+		return BackendOpenCode, ""
+	}
+	return explicitCLI, ""
 }
 
 // SelectAlternativeModels returns one model per alternative family (excluding excludedFamily),
@@ -341,12 +360,13 @@ func SelectAlternativeModels(excludedFamily Family, tier Tier, avail map[Backend
 	if tier == "" {
 		tier = TierBalanced
 	}
+	models := EffectiveModels()
 	var picked []ModelSpec
 	for _, fam := range FamilyOrder {
 		if excludedFamily != "" && fam == excludedFamily {
 			continue
 		}
-		for _, spec := range PreferredModels {
+		for _, spec := range models {
 			if spec.Family != fam || spec.Tier != tier {
 				continue
 			}
@@ -393,8 +413,9 @@ func ParseModelList(raw string) ([]ModelSpec, map[string]string, error) {
 }
 
 func ModelCanonicalNames() []string {
-	names := make([]string, 0, len(PreferredModels))
-	for _, m := range PreferredModels {
+	models := EffectiveModels()
+	names := make([]string, 0, len(models))
+	for _, m := range models {
 		names = append(names, m.Canonical)
 	}
 	sort.Strings(names)

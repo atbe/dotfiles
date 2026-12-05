@@ -46,60 +46,66 @@ type RunRequest struct {
 	Tier         string
 	Effort       string
 	Mode         ExecMode
+	AuthMode     string // subscription (default), api-key, auto
 	Cwd          string
 	Prompt       string
 	Worktree     bool
 	UnsafeYolo   bool
 	CodexProfile string
 	Timeout      time.Duration
-	Retries      int  // retries per candidate on transient errors (default 1 when 0; negative disables)
-	NoFallback   bool // disable fallback backend / intra-family sibling self-healing
+	Retries      int      // retries per candidate on transient errors (default 1 when 0; negative disables)
+	NoFallback   bool     // disable fallback backend / intra-family sibling self-healing
 	ResumeID     string
 	ParentRunID  string
+	BaseEnv      []string // optional override for base environment (defaults to os.Environ())
 }
 
 type AttemptRecord struct {
-	Attempt     int     `json:"attempt"`
-	Canonical   string  `json:"canonical_model"`
-	NativeModel string  `json:"native_model"`
-	Backend     Backend `json:"backend"`
-	ExitCode    int     `json:"exit_code"`
-	DurationMS  int64   `json:"duration_ms"`
-	OK          bool    `json:"ok"`
-	Transient   bool    `json:"transient,omitempty"`
-	Error       string  `json:"error,omitempty"`
+	Attempt     int        `json:"attempt"`
+	Canonical   string     `json:"canonical_model"`
+	NativeModel string     `json:"native_model"`
+	Backend     Backend    `json:"backend"`
+	AuthSource  AuthSource `json:"auth_source,omitempty"`
+	ExitCode    int        `json:"exit_code"`
+	DurationMS  int64      `json:"duration_ms"`
+	OK          bool       `json:"ok"`
+	Transient   bool       `json:"transient,omitempty"`
+	Error       string     `json:"error,omitempty"`
 }
 
 type RunRecord struct {
-	RunID        string          `json:"run_id"`
-	Status       string          `json:"status"` // running, completed, failed, timed_out
-	PID          int             `json:"pid,omitempty"`
-	CreatedAt    time.Time       `json:"created_at"`
-	UpdatedAt    time.Time       `json:"updated_at"`
-	Canonical    string          `json:"canonical_model"`
-	NativeModel  string          `json:"native_model"`
-	Family       Family          `json:"family"`
-	Backend      Backend         `json:"backend"`
-	Effort       string          `json:"effort"`
-	Mode         ExecMode        `json:"mode"`
-	Cwd          string          `json:"cwd"`
-	ExecDir      string          `json:"exec_dir"`
-	Worktree     *WorktreeInfo   `json:"worktree,omitempty"`
-	SessionID    string          `json:"session_id,omitempty"`
-	ExitCode     int             `json:"exit_code"`
-	DurationMS   int64           `json:"duration_ms"`
-	OK           bool            `json:"ok"`
-	Healed       bool            `json:"healed,omitempty"`
-	Attempts     []AttemptRecord `json:"attempts,omitempty"`
-	Error        string          `json:"error,omitempty"`
-	Usage        UsageSummary    `json:"usage,omitempty"`
-	Output       string          `json:"output"`
-	GitStatus    string          `json:"git_status,omitempty"`
-	GitDiffStat  string          `json:"git_diff_stat,omitempty"`
-	ArtifactsDir string          `json:"artifacts_dir"`
-	ParentRunID  string          `json:"parent_run_id,omitempty"`
-	CallerCLI    Backend         `json:"caller_cli,omitempty"`
-	CallerFamily Family          `json:"caller_family,omitempty"`
+	RunID             string          `json:"run_id"`
+	Status            string          `json:"status"` // running, completed, failed, timed_out, interrupted
+	PID               int             `json:"pid,omitempty"`
+	CreatedAt         time.Time       `json:"created_at"`
+	UpdatedAt         time.Time       `json:"updated_at"`
+	Canonical         string          `json:"canonical_model"`
+	NativeModel       string          `json:"native_model"`
+	Family            Family          `json:"family"`
+	Backend           Backend         `json:"backend"`
+	Effort            string          `json:"effort"`
+	Mode              ExecMode        `json:"mode"`
+	AuthModeRequested AuthMode        `json:"auth_mode_requested"`
+	AuthSourceUsed    AuthSource      `json:"auth_source_used,omitempty"`
+	StrippedEnvVars   []string        `json:"stripped_env_vars,omitempty"`
+	Cwd               string          `json:"cwd"`
+	ExecDir           string          `json:"exec_dir"`
+	Worktree          *WorktreeInfo   `json:"worktree,omitempty"`
+	SessionID         string          `json:"session_id,omitempty"`
+	ExitCode          int             `json:"exit_code"`
+	DurationMS        int64           `json:"duration_ms"`
+	OK                bool            `json:"ok"`
+	Healed            bool            `json:"healed,omitempty"`
+	Attempts          []AttemptRecord `json:"attempts,omitempty"`
+	Error             string          `json:"error,omitempty"`
+	Usage             UsageSummary    `json:"usage,omitempty"`
+	Output            string          `json:"output"`
+	GitStatus         string          `json:"git_status,omitempty"`
+	GitDiffStat       string          `json:"git_diff_stat,omitempty"`
+	ArtifactsDir      string          `json:"artifacts_dir"`
+	ParentRunID       string          `json:"parent_run_id,omitempty"`
+	CallerCLI         Backend         `json:"caller_cli,omitempty"`
+	CallerFamily      Family          `json:"caller_family,omitempty"`
 }
 
 type CommandSpec struct {
@@ -115,6 +121,8 @@ type executionCandidate struct {
 	BinPath     string
 	Effort      string
 	NativeModel string
+	AuthMode    AuthMode
+	AuthSource  AuthSource
 }
 
 func StateBaseDir(home string) string {
@@ -210,12 +218,22 @@ func BuildFallbackChain(primary ModelSpec, requestedEffort string, health map[Ba
 			return
 		}
 		seen[key] = true
+		authMode := h.AuthMode
+		if authMode == "" {
+			authMode = AuthModeSubscription
+		}
+		authSrc := h.AuthSource
+		if authSrc == "" {
+			authSrc = AuthSourceSubscription
+		}
 		chain = append(chain, executionCandidate{
 			Spec:        spec,
 			Backend:     b,
 			BinPath:     h.BinPath,
 			Effort:      eff,
 			NativeModel: native,
+			AuthMode:    authMode,
+			AuthSource:  authSrc,
 		})
 	}
 
@@ -243,7 +261,10 @@ func BuildFallbackChain(primary ModelSpec, requestedEffort string, health map[Ba
 
 // BuildCommand constructs the exact CLI arguments for claude, codex, or agy
 // using verified flags from each CLI's official reference.
-func BuildCommand(backend Backend, spec ModelSpec, binPath, nativeModel, effort string, mode ExecMode, execDir, prompt, promptFileOnDisk, resumeSessionID, lastMsgPath, codexProfile string, unsafeYolo, codexUsernsWorktreeBypass bool, timeout time.Duration) CommandSpec {
+func BuildCommand(backend Backend, spec ModelSpec, binPath, nativeModel, effort string, mode ExecMode, authSource AuthSource, execDir, prompt, promptFileOnDisk, resumeSessionID, lastMsgPath, codexProfile string, unsafeYolo, codexUsernsWorktreeBypass bool, timeout time.Duration) CommandSpec {
+	if authSource == "" {
+		authSource = AuthSourceSubscription
+	}
 	switch backend {
 	case BackendClaude:
 		args := []string{
@@ -301,7 +322,9 @@ func BuildCommand(backend Backend, spec ModelSpec, binPath, nativeModel, effort 
 				"--json",
 				"-o", lastMsgPath,
 			}
-			if codexProfile == "" {
+			// In subscription mode, force built-in OpenAI provider so a custom provider
+			// in ~/.codex/config.toml cannot hijack ChatGPT subscription auth.
+			if authSource == AuthSourceSubscription && codexProfile == "" {
 				args = append(args, "-c", `model_provider="openai"`)
 			}
 			if unsafeYolo && mode == ModeWrite {
@@ -321,7 +344,7 @@ func BuildCommand(backend Backend, spec ModelSpec, binPath, nativeModel, effort 
 			}
 			if codexProfile != "" {
 				args = append(args, "-p", codexProfile)
-			} else {
+			} else if authSource == AuthSourceSubscription {
 				args = append(args, "-c", `model_provider="openai"`)
 			}
 			if mode == ModeWrite && unsafeYolo {
@@ -339,17 +362,34 @@ func BuildCommand(backend Backend, spec ModelSpec, binPath, nativeModel, effort 
 		}
 
 	case BackendAgy:
-		agySettings := `{"artifactReviewPolicy":"always-proceed","notifications":false}`
+		settingsMap := map[string]any{
+			"artifactReviewPolicy": "always-proceed",
+			"notifications":        false,
+		}
+		if authSource == AuthSourceAPIKey {
+			settingsMap["modelProvider"] = "gemini"
+		}
 		if mode == ModeRead {
 			// Least-privilege headless read policy: allow narrow read-only inspection commands
-			// while explicitly denying file edits/writes (agy has no separate ls/glob/grep tools).
-			agySettings = `{"artifactReviewPolicy":"always-proceed","notifications":false,"permissions":{"allow":["command(ls *)","command(ls)","command(find *)","command(rg *)","command(grep *)","command(cat *)","command(head *)","command(tail *)","command(wc *)","command(git status*)","command(git diff*)","command(git log*)","command(git show*)","command(git ls-files*)","command(git rev-parse*)","command(git branch*)","command(tree *)","command(stat *)","command(file *)","command(pwd)","command(go list*)","command(go doc*)"],"deny":["write_file","edit_file"]}}`
+			// while explicitly denying file edits/writes.
+			settingsMap["permissions"] = map[string]any{
+				"allow": []string{
+					"command(ls *)", "command(ls)", "command(find *)", "command(rg *)", "command(grep *)",
+					"command(cat *)", "command(head *)", "command(tail *)", "command(wc *)",
+					"command(git status*)", "command(git diff*)", "command(git log*)", "command(git show*)",
+					"command(git ls-files*)", "command(git rev-parse*)", "command(git branch*)",
+					"command(tree *)", "command(stat *)", "command(file *)", "command(pwd)",
+					"command(go list*)", "command(go doc*)",
+				},
+				"deny": []string{"write_file", "edit_file"},
+			}
 		}
+		settingsBytes, _ := json.Marshal(settingsMap)
 		args := []string{
 			"--model", nativeModel,
 			"--output-format", "json",
 			"--disable-slash-commands",
-			"--settings", agySettings,
+			"--settings", string(settingsBytes),
 		}
 		if timeout > 0 {
 			args = append(args, "--print-timeout", timeout.Round(time.Second).String())
@@ -378,8 +418,8 @@ func BuildCommand(backend Backend, spec ModelSpec, binPath, nativeModel, effort 
 	return CommandSpec{BinPath: binPath}
 }
 
-func resolveCallerInfo(explicitFamily string) (Backend, Family, error) {
-	detectedCLI, detectedFam := DetectCaller(os.Getenv)
+func resolveCallerInfo(explicitFamily string, getenv func(string) string) (Backend, Family, error) {
+	detectedCLI, detectedFam := DetectCaller(getenv)
 	if strings.TrimSpace(explicitFamily) != "" {
 		fam, err := ParseFamily(explicitFamily)
 		if err != nil {
@@ -388,6 +428,19 @@ func resolveCallerInfo(explicitFamily string) (Backend, Family, error) {
 		return detectedCLI, fam, nil
 	}
 	return detectedCLI, detectedFam, nil
+}
+
+func envLookupFunc(env []string) func(string) string {
+	if env == nil {
+		return os.Getenv
+	}
+	m := make(map[string]string, len(env))
+	for _, kv := range env {
+		if k, v, ok := strings.Cut(kv, "="); ok {
+			m[k] = v
+		}
+	}
+	return func(k string) string { return m[k] }
 }
 
 func runCommandWithPgid(ctx context.Context, cmdSpec CommandSpec, execDir string, env []string) (stdout, stderr []byte, exitCode int, err error) {
@@ -435,12 +488,23 @@ func runCommandWithPgid(ctx context.Context, cmdSpec CommandSpec, execDir string
 }
 
 func RunSingle(ctx context.Context, home string, req RunRequest) (*RunRecord, error) {
-	curDepth, maxDepth, err := CheckRecursionGuard(os.Getenv)
+	baseEnv := req.BaseEnv
+	if baseEnv == nil {
+		baseEnv = os.Environ()
+	}
+	getenv := envLookupFunc(baseEnv)
+
+	curDepth, maxDepth, err := CheckRecursionGuard(getenv)
 	if err != nil {
 		return nil, err
 	}
 	if strings.TrimSpace(req.Prompt) == "" {
 		return nil, fmt.Errorf("prompt is required")
+	}
+	if req.AuthMode != "" {
+		if _, err := ParseAuthMode(req.AuthMode); err != nil {
+			return nil, err
+		}
 	}
 	if req.Mode == "" {
 		req.Mode = ModeRead
@@ -466,12 +530,12 @@ func RunSingle(ctx context.Context, home string, req RunRequest) (*RunRecord, er
 		return nil, err
 	}
 
-	callerCLI, callerFam, err := resolveCallerInfo(req.CallerFamily)
+	callerCLI, callerFam, err := resolveCallerInfo(req.CallerFamily, getenv)
 	if err != nil {
 		return nil, err
 	}
 
-	health := CheckBackendHealth(home)
+	health := CheckBackendHealthWithAuth(home, false, req.AuthMode, getenv)
 
 	var spec ModelSpec
 	var effortHint string
@@ -526,28 +590,29 @@ func RunSingle(ctx context.Context, home string, req RunRequest) (*RunRecord, er
 
 	// Persist durable "running" record before launching subprocesses.
 	rec := &RunRecord{
-		RunID:        runID,
-		Status:       "running",
-		PID:          os.Getpid(),
-		CreatedAt:    now,
-		UpdatedAt:    now,
-		Canonical:    chain[0].Spec.Canonical,
-		NativeModel:  chain[0].NativeModel,
-		Family:       chain[0].Spec.Family,
-		Backend:      chain[0].Backend,
-		Effort:       chain[0].Effort,
-		Mode:         req.Mode,
-		Cwd:          absCwd,
-		ExecDir:      execDir,
-		Worktree:     wt,
-		ArtifactsDir: runDir,
-		ParentRunID:  req.ParentRunID,
-		CallerCLI:    callerCLI,
-		CallerFamily: callerFam,
+		RunID:             runID,
+		Status:            "running",
+		PID:               os.Getpid(),
+		CreatedAt:         now,
+		UpdatedAt:         now,
+		Canonical:         chain[0].Spec.Canonical,
+		NativeModel:       chain[0].NativeModel,
+		Family:            chain[0].Spec.Family,
+		Backend:           chain[0].Backend,
+		Effort:            chain[0].Effort,
+		Mode:              req.Mode,
+		AuthModeRequested: chain[0].AuthMode,
+		AuthSourceUsed:    chain[0].AuthSource,
+		Cwd:               absCwd,
+		ExecDir:           execDir,
+		Worktree:          wt,
+		ArtifactsDir:      runDir,
+		ParentRunID:       req.ParentRunID,
+		CallerCLI:         callerCLI,
+		CallerFamily:      callerFam,
 	}
 	_ = SaveRunRecord(rec)
 
-	childEnv := SanitizedChildEnv(os.Environ(), home, curDepth+1, maxDepth, callerCLI)
 	lastMsgPath := filepath.Join(runDir, "codex-last.md")
 	totalStart := time.Now()
 
@@ -559,6 +624,7 @@ func RunSingle(ctx context.Context, home string, req RunRequest) (*RunRecord, er
 
 	var finalParsed ParsedResult
 	var finalCand executionCandidate
+	var finalStripped []string
 	var finalExit int
 	var finalErrMsg string
 	var finalOK bool
@@ -581,6 +647,10 @@ Outer:
 				}
 			}
 
+			// Prepare child env per candidate so subscription mode strictly strips
+			// conflicting API keys and records stripped var names (never values).
+			childEnv, stripped := PrepareChildEnv(baseEnv, home, curDepth+1, maxDepth, callerCLI, cand.Backend, cand.AuthSource)
+
 			// On Linux hosts with AppArmor userns restriction, Codex's bundled bwrap fails
 			// for both read-only and workspace-write. We allow guarded bypass for:
 			//  - ModeRead (paired with read-only system guard + pre/post git-status tripwire)
@@ -591,7 +661,7 @@ Outer:
 			}
 			cmdSpec := BuildCommand(
 				cand.Backend, cand.Spec, binPath, cand.NativeModel, cand.Effort,
-				req.Mode, execDir, fullPrompt, promptPath, req.ResumeID, lastMsgPath,
+				req.Mode, cand.AuthSource, execDir, fullPrompt, promptPath, req.ResumeID, lastMsgPath,
 				req.CodexProfile, req.UnsafeYolo, codexUsernsBypass, req.Timeout,
 			)
 
@@ -637,6 +707,7 @@ Outer:
 				Canonical:   cand.Spec.Canonical,
 				NativeModel: cand.NativeModel,
 				Backend:     cand.Backend,
+				AuthSource:  cand.AuthSource,
 				ExitCode:    code,
 				DurationMS:  attemptElapsed.Milliseconds(),
 				OK:          ok,
@@ -646,6 +717,7 @@ Outer:
 
 			finalParsed = parsed
 			finalCand = cand
+			finalStripped = stripped
 			finalExit = code
 			finalErrMsg = errMsg
 			finalOK = ok
@@ -707,6 +779,9 @@ Outer:
 	rec.Family = finalCand.Spec.Family
 	rec.Backend = finalCand.Backend
 	rec.Effort = finalCand.Effort
+	rec.AuthModeRequested = finalCand.AuthMode
+	rec.AuthSourceUsed = finalCand.AuthSource
+	rec.StrippedEnvVars = finalStripped
 	rec.SessionID = finalParsed.SessionID
 	rec.ExitCode = finalExit
 	rec.DurationMS = time.Since(totalStart).Milliseconds()
@@ -736,6 +811,7 @@ func ResumeRun(ctx context.Context, home, runID, prompt string, timeout time.Dur
 		Model:       prev.Canonical,
 		Effort:      prev.Effort,
 		Mode:        prev.Mode,
+		AuthMode:    string(prev.AuthModeRequested),
 		Cwd:         prev.ExecDir,
 		Prompt:      prompt,
 		Timeout:     timeout,
@@ -752,6 +828,7 @@ type FanoutRequest struct {
 	Tier         string
 	Effort       string
 	Mode         ExecMode
+	AuthMode     string
 	Cwd          string
 	Prompt       string
 	Worktree     bool
@@ -770,8 +847,13 @@ func RunFanout(ctx context.Context, home string, req FanoutRequest) ([]*RunRecor
 	if strings.TrimSpace(req.Prompt) == "" {
 		return nil, fmt.Errorf("prompt is required")
 	}
+	if req.AuthMode != "" {
+		if _, err := ParseAuthMode(req.AuthMode); err != nil {
+			return nil, err
+		}
+	}
 
-	_, callerFam, err := resolveCallerInfo(req.CallerFamily)
+	_, callerFam, err := resolveCallerInfo(req.CallerFamily, os.Getenv)
 	if err != nil {
 		return nil, err
 	}
@@ -783,7 +865,7 @@ func RunFanout(ctx context.Context, home string, req FanoutRequest) ([]*RunRecor
 		if tErr != nil {
 			return nil, tErr
 		}
-		health := CheckBackendHealth(home)
+		health := CheckBackendHealthWithAuth(home, false, req.AuthMode, os.Getenv)
 		specs, err = SelectAlternativeModels(callerFam, tier, AvailableBackends(health))
 		if err != nil {
 			return nil, err
@@ -821,6 +903,7 @@ func RunFanout(ctx context.Context, home string, req FanoutRequest) ([]*RunRecor
 				CallerFamily: string(callerFam),
 				Effort:       eff,
 				Mode:         req.Mode,
+				AuthMode:     req.AuthMode,
 				Cwd:          req.Cwd,
 				Prompt:       req.Prompt,
 				Worktree:     req.Worktree,
@@ -869,11 +952,7 @@ func SaveRunRecord(rec *RunRecord) error {
 	}
 	data = append(data, '\n')
 	dst := filepath.Join(rec.ArtifactsDir, "meta.json")
-	tmp := dst + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, dst)
+	return atomicWriteFile(dst, data, 0o600)
 }
 
 func LoadRunRecord(home, runID string) (*RunRecord, error) {

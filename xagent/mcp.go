@@ -42,19 +42,26 @@ func mcpTools() []mcpToolDef {
 	return []mcpToolDef{
 		{
 			Name:        "delegate_doctor",
-			Description: "Check installed claude, codex, and agy CLIs and logged-in account readiness.",
-			InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
+			Description: "Check installed claude, codex, agy, and opencode CLIs, subscription vs API-key auth status, stripped env vars, and MCP registration.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"auth_mode": map[string]any{"type": "string", "description": "Auth mode to evaluate: subscription (default), api-key, or auto."},
+					"deep":      map[string]any{"type": "boolean", "description": "Run live CLI auth/model verification checks."},
+					"probe":     map[string]any{"type": "boolean", "description": "Run a live minimal smoke probe proving subscription auth works while stripping API keys."},
+				},
+			},
 			Annotations: readOnlyAnn,
 		},
 		{
 			Name:        "delegate_models",
-			Description: "List Abe's 3x3 model roster (flagship, balanced, simple) across Anthropic, OpenAI, and Google with pricing and routing guidance.",
+			Description: "List the 3x3 cross-family model roster (flagship, balanced, simple) across Anthropic, OpenAI, and Google with pricing and routing guidance.",
 			InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
 			Annotations: readOnlyAnn,
 		},
 		{
 			Name:        "delegate_run",
-			Description: "Delegate a task to a specific model or an alternative model family ('alt') using logged-in claude/codex/agy CLIs with automatic self-healing retries and intra-family fallback.",
+			Description: "Delegate a task to a specific model or an alternative model family ('alt') using logged-in claude/codex/agy subscriptions (default) or API keys, with automatic self-healing retries and intra-family fallback.",
 			Annotations: delegateAnn,
 			InputSchema: map[string]any{
 				"type": "object",
@@ -64,6 +71,7 @@ func mcpTools() []mcpToolDef {
 					"tier":          map[string]any{"type": "string", "description": "Tier when model='alt': simple (ultra-cheap workhorse), balanced (default daily driver), or flagship (hardest reasoning)."},
 					"effort":        map[string]any{"type": "string", "description": "Reasoning effort: low, medium, or high (default and max cap: high; never xhigh/max/ultra)."},
 					"mode":          map[string]any{"type": "string", "description": "read (default, read-only) or write."},
+					"auth_mode":     map[string]any{"type": "string", "description": "Authentication mode: subscription (default, strips conflicting API keys), api-key, or auto (subscription-first)."},
 					"cwd":           map[string]any{"type": "string", "description": "Working directory for the delegated subagent."},
 					"worktree":      map[string]any{"type": "boolean", "description": "Isolate execution in a fresh git worktree (recommended for mode=write)."},
 					"timeout_sec":   map[string]any{"type": "integer", "description": "Timeout in seconds (default 600)."},
@@ -77,6 +85,7 @@ func mcpTools() []mcpToolDef {
 		{
 			Name:        "delegate_fanout",
 			Description: "Delegate the same prompt in parallel across multiple alternative model families.",
+			Annotations: delegateAnn,
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -84,8 +93,9 @@ func mcpTools() []mcpToolDef {
 					"alt_all":       map[string]any{"type": "boolean", "description": "Run across one model per alternative family (excluding caller_family)."},
 					"caller_family": map[string]any{"type": "string", "description": "Your own model family to exclude (anthropic, openai, google)."},
 					"tier":          map[string]any{"type": "string", "description": "simple (ultra-cheap workhorse), balanced (default), or flagship (hardest problems)."},
-					"effort":        map[string]any{"type": "string", "description": "Reasoning effort override."},
+					"effort":        map[string]any{"type": "string", "description": "Reasoning effort override (capped at high)."},
 					"mode":          map[string]any{"type": "string", "description": "read (default) or write."},
+					"auth_mode":     map[string]any{"type": "string", "description": "Authentication mode: subscription (default), api-key, or auto."},
 					"cwd":           map[string]any{"type": "string", "description": "Working directory."},
 					"worktree":      map[string]any{"type": "boolean", "description": "Give each model its own isolated git worktree."},
 					"timeout_sec":   map[string]any{"type": "integer", "description": "Per-model timeout in seconds (default 600)."},
@@ -99,6 +109,7 @@ func mcpTools() []mcpToolDef {
 		{
 			Name:        "delegate_resume",
 			Description: "Send a follow-up prompt to a previous xagent run using its persisted backend session.",
+			Annotations: delegateAnn,
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -112,6 +123,7 @@ func mcpTools() []mcpToolDef {
 		{
 			Name:        "delegate_list",
 			Description: "List recent delegated runs and their statuses.",
+			Annotations: readOnlyAnn,
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -121,7 +133,8 @@ func mcpTools() []mcpToolDef {
 		},
 		{
 			Name:        "delegate_show",
-			Description: "Show full metadata, attempts, diff stat, and output for a run_id.",
+			Description: "Show full metadata, auth verification, attempts, diff stat, and output for a run_id.",
+			Annotations: readOnlyAnn,
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -178,13 +191,17 @@ func ServeMCP(home string, in io.Reader, out io.Writer) error {
 func handleMCPRequest(home string, req rpcRequest) rpcResponse {
 	switch req.Method {
 	case "initialize":
+		ver := Version
+		if ver == "" {
+			ver = "dev"
+		}
 		return rpcResponse{
 			JSONRPC: "2.0",
 			ID:      req.ID,
 			Result: map[string]any{
 				"protocolVersion": "2024-11-05",
 				"capabilities":    map[string]any{"tools": map[string]any{}},
-				"serverInfo":      map[string]any{"name": "xagent", "version": "1.1.0"},
+				"serverInfo":      map[string]any{"name": "xagent", "version": ver},
 			},
 		}
 	case "ping":
@@ -224,9 +241,30 @@ func dispatchMCPTool(home, name string, rawArgs json.RawMessage) (any, bool) {
 	ctx := context.Background()
 	switch name {
 	case "delegate_doctor":
-		return CheckBackendHealth(home), false
+		var a struct {
+			AuthMode string `json:"auth_mode"`
+			Deep     bool   `json:"deep"`
+			Probe    bool   `json:"probe"`
+		}
+		if len(rawArgs) > 0 {
+			_ = json.Unmarshal(rawArgs, &a)
+		}
+		if a.AuthMode != "" {
+			if _, err := ParseAuthMode(a.AuthMode); err != nil {
+				return map[string]string{"error": err.Error()}, true
+			}
+		}
+		health := CheckBackendHealthWithAuth(home, a.Deep || a.Probe, a.AuthMode, os.Getenv)
+		res := map[string]any{
+			"backends":  health,
+			"mcp_hosts": CheckMCPHosts(home, health),
+		}
+		if a.Probe {
+			res["probes"] = ProbeBackends(ctx, home, a.AuthMode, 90*time.Second)
+		}
+		return res, false
 	case "delegate_models":
-		return PreferredModels, false
+		return EffectiveModels(), false
 	case "delegate_run":
 		var a struct {
 			Model        string `json:"model"`
@@ -234,6 +272,7 @@ func dispatchMCPTool(home, name string, rawArgs json.RawMessage) (any, bool) {
 			Tier         string `json:"tier"`
 			Effort       string `json:"effort"`
 			Mode         string `json:"mode"`
+			AuthMode     string `json:"auth_mode"`
 			Cwd          string `json:"cwd"`
 			Worktree     bool   `json:"worktree"`
 			TimeoutSec   int    `json:"timeout_sec"`
@@ -254,6 +293,7 @@ func dispatchMCPTool(home, name string, rawArgs json.RawMessage) (any, bool) {
 			Tier:         a.Tier,
 			Effort:       a.Effort,
 			Mode:         mode,
+			AuthMode:     a.AuthMode,
 			Cwd:          a.Cwd,
 			Worktree:     a.Worktree,
 			Timeout:      time.Duration(a.TimeoutSec) * time.Second,
@@ -273,6 +313,7 @@ func dispatchMCPTool(home, name string, rawArgs json.RawMessage) (any, bool) {
 			Tier         string   `json:"tier"`
 			Effort       string   `json:"effort"`
 			Mode         string   `json:"mode"`
+			AuthMode     string   `json:"auth_mode"`
 			Cwd          string   `json:"cwd"`
 			Worktree     bool     `json:"worktree"`
 			TimeoutSec   int      `json:"timeout_sec"`
@@ -294,6 +335,7 @@ func dispatchMCPTool(home, name string, rawArgs json.RawMessage) (any, bool) {
 			Tier:         a.Tier,
 			Effort:       a.Effort,
 			Mode:         mode,
+			AuthMode:     a.AuthMode,
 			Cwd:          a.Cwd,
 			Worktree:     a.Worktree,
 			Timeout:      time.Duration(a.TimeoutSec) * time.Second,
