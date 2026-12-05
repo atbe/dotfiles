@@ -49,6 +49,8 @@ func RunCLI(args []string) int {
 		return cmdList(home, args[1:])
 	case "show":
 		return cmdShow(home, args[1:])
+	case "stats":
+		return cmdStats(home, args[1:])
 	case "cleanup":
 		return cmdCleanup(home, args[1:])
 	case "install-mcp":
@@ -93,6 +95,7 @@ Commands:
   resume       Continue an existing run_id with a follow-up prompt
   list         List recent delegated runs and their statuses
   show         Show full metadata, auth verification, attempts, diff stat, and output for a run_id
+  stats        Show local cross-agent collaboration stats and shareable scorecard (--since, --share, --svg, --json)
   cleanup      Remove a run's isolated git worktree/branch (or --stale for crashed runs)
   install-mcp  Idempotently register 'xagent mcp' in claude, codex, agy, and opencode
   config       Show active config path and effective settings (--init, --path, --json)
@@ -111,6 +114,7 @@ Examples:
   xagent run --model gpt-6.2-sol --mode write --worktree --prompt-file task.md --json
   xagent resume run-20261205-125501-a1b2 --prompt "Fix finding #2 and re-run tests"
   xagent cleanup --stale
+  xagent stats --since 7d --share
   xagent update --check
   xagent verify
   xagent version --verbose

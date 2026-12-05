@@ -144,6 +144,17 @@ func mcpTools() []mcpToolDef {
 			},
 		},
 		{
+			Name:        "delegate_stats",
+			Description: "Compute 100% local cross-model delegation statistics (counts, success rate, latency p50/p90/max, subscription share, stripped API keys, cross-family collaboration matrix, streaks, and 14-day activity).",
+			Annotations: readOnlyAnn,
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"since": map[string]any{"type": "string", "description": "Optional time window: all (default), 24h, 7d, 30d, 90d, or YYYY-MM-DD."},
+				},
+			},
+		},
+		{
 			Name:        "delegate_cleanup",
 			Description: "Remove an isolated git worktree and branch created by a run_id.",
 			InputSchema: map[string]any{
@@ -386,6 +397,27 @@ func dispatchMCPTool(home, name string, rawArgs json.RawMessage) (any, bool) {
 			return map[string]string{"error": err.Error()}, true
 		}
 		return rec, false
+	case "delegate_stats":
+		var a struct {
+			Since string `json:"since"`
+		}
+		if len(rawArgs) > 0 {
+			_ = json.Unmarshal(rawArgs, &a)
+		}
+		now := time.Now()
+		since, label, err := ParseSinceWindow(a.Since, now)
+		if err != nil {
+			return map[string]string{"error": err.Error()}, true
+		}
+		recs, err := ListRunRecords(home, 0)
+		if err != nil {
+			return map[string]string{"error": err.Error()}, true
+		}
+		return ComputeStats(recs, StatsOptions{
+			Since:      since,
+			SinceLabel: label,
+			Now:        now,
+		}), false
 	case "delegate_cleanup":
 		var a struct {
 			RunID string `json:"run_id"`

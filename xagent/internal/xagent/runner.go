@@ -57,6 +57,7 @@ type RunRequest struct {
 	NoFallback   bool // disable fallback backend / intra-family sibling self-healing
 	ResumeID     string
 	ParentRunID  string
+	IsFanout     bool
 	BaseEnv      []string // optional override for base environment (defaults to os.Environ())
 }
 
@@ -82,9 +83,14 @@ type RunRecord struct {
 	Canonical         string          `json:"canonical_model"`
 	NativeModel       string          `json:"native_model"`
 	Family            Family          `json:"family"`
+	Tier              Tier            `json:"tier,omitempty"`
 	Backend           Backend         `json:"backend"`
 	Effort            string          `json:"effort"`
 	Mode              ExecMode        `json:"mode"`
+	IsFanout          bool            `json:"is_fanout,omitempty"`
+	IsResume          bool            `json:"is_resume,omitempty"`
+	PromptBytes       int             `json:"prompt_bytes,omitempty"`
+	OutputBytes       int             `json:"output_bytes,omitempty"`
 	AuthModeRequested AuthMode        `json:"auth_mode_requested"`
 	AuthSourceUsed    AuthSource      `json:"auth_source_used,omitempty"`
 	StrippedEnvVars   []string        `json:"stripped_env_vars,omitempty"`
@@ -600,9 +606,13 @@ func RunSingle(ctx context.Context, home string, req RunRequest) (*RunRecord, er
 		Canonical:         chain[0].Spec.Canonical,
 		NativeModel:       chain[0].NativeModel,
 		Family:            chain[0].Spec.Family,
+		Tier:              chain[0].Spec.Tier,
 		Backend:           chain[0].Backend,
 		Effort:            chain[0].Effort,
 		Mode:              req.Mode,
+		IsFanout:          req.IsFanout,
+		IsResume:          req.ResumeID != "" || req.ParentRunID != "",
+		PromptBytes:       len(req.Prompt),
 		AuthModeRequested: chain[0].AuthMode,
 		AuthSourceUsed:    chain[0].AuthSource,
 		Cwd:               absCwd,
@@ -779,6 +789,7 @@ Outer:
 	rec.Canonical = finalCand.Spec.Canonical
 	rec.NativeModel = finalCand.NativeModel
 	rec.Family = finalCand.Spec.Family
+	rec.Tier = finalCand.Spec.Tier
 	rec.Backend = finalCand.Backend
 	rec.Effort = finalCand.Effort
 	rec.AuthModeRequested = finalCand.AuthMode
@@ -792,6 +803,7 @@ Outer:
 	rec.Error = finalErrMsg
 	rec.Usage = finalParsed.Usage
 	rec.Output = finalParsed.Output
+	rec.OutputBytes = len(finalParsed.Output)
 	rec.GitStatus = gitStatus
 	rec.GitDiffStat = gitDiffStat
 
@@ -914,6 +926,7 @@ func RunFanout(ctx context.Context, home string, req FanoutRequest) ([]*RunRecor
 				Timeout:      req.Timeout,
 				Retries:      req.Retries,
 				NoFallback:   req.NoFallback,
+				IsFanout:     true,
 			})
 			if runErr != nil && rec == nil {
 				rec = &RunRecord{

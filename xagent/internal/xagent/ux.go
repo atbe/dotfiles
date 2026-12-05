@@ -189,7 +189,7 @@ _xagent_completions() {
   COMPREPLY=()
   cur="${COMP_WORDS[COMP_CWORD]}"
   prev="${COMP_WORDS[COMP_CWORD-1]}"
-  cmds="init doctor models run fanout resume list show cleanup install-mcp config upgrade update verify completion mcp version help"
+  cmds="init doctor models run fanout resume list show stats cleanup install-mcp config upgrade update verify completion mcp version help"
 
   if [[ ${COMP_CWORD} -eq 1 ]]; then
     COMPREPLY=( $(compgen -W "${cmds}" -- "${cur}") )
@@ -227,6 +227,9 @@ _xagent_completions() {
     init)
       COMPREPLY=( $(compgen -W "--targets --dry-run --probe" -- "${cur}") )
       ;;
+    stats)
+      COMPREPLY=( $(compgen -W "--since --share --svg --no-color --color --json" -- "${cur}") )
+      ;;
   esac
 }
 complete -F _xagent_completions xagent
@@ -245,6 +248,7 @@ _xagent() {
     'resume:Continue an existing run_id with a follow-up prompt'
     'list:List recent delegated runs'
     'show:Inspect metadata, auth proof, and output for a run_id'
+    'stats:Show local delegation stats and shareable scorecard'
     'cleanup:Remove isolated git worktrees and stale runs'
     'install-mcp:Register xagent MCP server in claude, codex, agy, opencode'
     'config:Show or initialize ~/.config/xagent/config.json'
@@ -293,6 +297,7 @@ complete -c xagent -n "__fish_use_subcommand" -a "fanout" -d "Run a prompt in pa
 complete -c xagent -n "__fish_use_subcommand" -a "resume" -d "Continue an existing run_id"
 complete -c xagent -n "__fish_use_subcommand" -a "list" -d "List recent delegated runs"
 complete -c xagent -n "__fish_use_subcommand" -a "show" -d "Inspect a delegated run"
+complete -c xagent -n "__fish_use_subcommand" -a "stats" -d "Show local delegation stats and scorecard"
 complete -c xagent -n "__fish_use_subcommand" -a "cleanup" -d "Remove isolated git worktrees"
 complete -c xagent -n "__fish_use_subcommand" -a "install-mcp" -d "Register xagent MCP in host CLIs"
 complete -c xagent -n "__fish_use_subcommand" -a "config" -d "Show or initialize user config"
