@@ -40,8 +40,8 @@ it was launched with (--conversation=…).`, each("sessions")},
 to name the identity each MCP server sees. NONE means that server is not
 signed in or not reachable.`, cmdCheck},
 		{"restart", "[-y] [HOST…]", "restart sessions on their own conversations",
-			`Every agy session in tmux is stopped and relaunched on the conversation it
-held, with its other flags kept, then told it was restarted. Each pane's
+			`Every agy session in tmux or rex is stopped and relaunched on the conversation
+it held, with its other flags kept, then told it was restarted. Each target's
 conversation is recorded in ~/.cache/agy-fleet/sessions-*.txt first.
 
   -y   do not ask for confirmation`, cmdRestart},

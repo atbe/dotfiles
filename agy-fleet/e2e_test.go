@@ -54,6 +54,7 @@ func setup(t *testing.T) *env {
 		os.MkdirAll(d, 0o700)
 	}
 	e.vars = append(os.Environ(), "HOME="+e.home, "TMUX_TMPDIR="+filepath.Join(dir, "tmux"), "TMUX=",
+		"REX_SERVER=unix://"+filepath.Join(dir, "rex", "server.sock"), "REX_BLOCK=",
 		"PATH="+builtDir+":"+os.Getenv("PATH"), "AGY_FLEET_TRACE="+e.trace, "AGY_FLEET_SETTLE=0.5",
 		"AGY_FLEET_HOSTS=local", "SHELL=/bin/sh")
 	t.Cleanup(func() { e.cmd("tmux", "kill-server").Run() })

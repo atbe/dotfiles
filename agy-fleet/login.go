@@ -16,12 +16,53 @@ import (
 
 var googleURLRe = regexp.MustCompile(`https://accounts\.google\.com/o/oauth2/auth\S*state=[A-Za-z0-9_-]+`)
 
-func capture(session string) string {
-	return output("tmux", "capture-pane", "-t", session, "-p", "-J")
+const loginTargetFile = "mux-target"
+
+func writeLoginTarget(p pane) {
+	_ = writeFile0600(filepath.Join(loginHome, loginTargetFile), []byte(p.source+":"+p.id))
 }
 
-// hostLoginStart starts agy in a scratch HOME inside a tmux session and prints
-// the Google sign-in link it shows.
+func readLoginTarget() (pane, bool) {
+	raw := readTrim(filepath.Join(loginHome, loginTargetFile))
+	if src, id, ok := strings.Cut(raw, ":"); ok && id != "" {
+		return pane{source: src, id: id}, true
+	}
+	return pane{source: muxTmux, id: loginSession}, false
+}
+
+func killLoginSession(target pane) {
+	if target.source == muxRex {
+		rexKillSession(loginSession)
+		return
+	}
+	exec.Command("tmux", "kill-session", "-t", loginSession).Run()
+}
+
+func hasLoginSession(target pane) bool {
+	if target.source == muxRex {
+		return rexHasSession(loginSession)
+	}
+	return exec.Command("tmux", "has-session", "-t", loginSession).Run() == nil
+}
+
+// chooseLoginMux selects the multiplexer for the temporary login session.
+// Uses tmux when available (keeping headless sign-in out of attached Rex UIs),
+// and uses Rex when AGY_FLEET_MUX=rex or when tmux is not installed and Rex is running.
+func chooseLoginMux() string {
+	if strings.EqualFold(strings.TrimSpace(os.Getenv("AGY_FLEET_MUX")), muxRex) && rexServerReachable() {
+		return muxRex
+	}
+	if _, err := exec.LookPath("tmux"); err == nil {
+		return muxTmux
+	}
+	if rexServerReachable() {
+		return muxRex
+	}
+	return muxTmux
+}
+
+// hostLoginStart starts agy in a scratch HOME inside a tmux or rex session and
+// prints the Google sign-in link it shows.
 func hostLoginStart() int {
 	agy, err := exec.LookPath("agy")
 	if err != nil {
@@ -29,28 +70,45 @@ func hostLoginStart() int {
 		return 1
 	}
 	exec.Command("tmux", "kill-session", "-t", loginSession).Run()
+	if rexServerReachable() {
+		rexKillSession(loginSession)
+	}
 	os.RemoveAll(loginHome)
 	if err := os.MkdirAll(loginHome, 0o700); err != nil {
 		fmt.Println("ERROR", err)
 		return 1
 	}
-	if err := exec.Command("tmux", "new-session", "-d", "-s", loginSession, "-x", "500", "-y", "60", "-c", loginHome,
-		"env HOME="+shellQuote(loginHome)+" "+shellQuote(agy)).Run(); err != nil {
-		fmt.Println("ERROR cannot start tmux:", err)
-		return 1
+
+	var target pane
+	if chooseLoginMux() == muxRex {
+		blockID, err := rexStartLoginSession(loginSession, loginHome, agy)
+		if err != nil {
+			fmt.Println("ERROR cannot start rex login session:", err)
+			return 1
+		}
+		target = pane{source: muxRex, id: blockID}
+	} else {
+		if err := exec.Command("tmux", "new-session", "-d", "-s", loginSession, "-x", "500", "-y", "60", "-c", loginHome,
+			"env HOME="+shellQuote(loginHome)+" "+shellQuote(agy)).Run(); err != nil {
+			fmt.Println("ERROR cannot start tmux:", err)
+			return 1
+		}
+		target = pane{source: muxTmux, id: loginSession}
 	}
+	writeLoginTarget(target)
+
 	for i := 0; i < 30; i++ {
 		time.Sleep(time.Second)
-		screen := strings.Join(strings.Fields(capture(loginSession)), "")
+		screen := strings.Join(strings.Fields(capturePane(target)), "")
 		if u := googleURLRe.FindString(screen); u != "" {
 			fmt.Println(u)
 			return 0
 		}
 		if strings.Contains(screen, "Selectloginmethod") {
-			exec.Command("tmux", "send-keys", "-t", loginSession, "Enter").Run()
+			_ = sendKey(target, "Enter")
 		}
 	}
-	screen := strings.Join(strings.Fields(capture(loginSession)), " ")
+	screen := strings.Join(strings.Fields(capturePane(target)), " ")
 	if len(screen) > 300 {
 		screen = screen[len(screen)-300:]
 	}
@@ -66,21 +124,22 @@ var agyErrRe = regexp.MustCompile(`error: .*`)
 func hostLoginFinish(code string) int {
 	newToken := filepath.Join(loginHome, ".gemini/antigravity-cli/antigravity-oauth-token")
 	newScopeFile := filepath.Join(loginHome, ".config/antigravity/credential-user-scope")
-	if exec.Command("tmux", "has-session", "-t", loginSession).Run() != nil {
+	target, _ := readLoginTarget()
+	if !hasLoginSession(target) {
 		fmt.Println("ERROR no pending sign-in; run agy-fleet login again")
 		return 1
 	}
-	sendLine(loginSession, code)
+	sendLine(target, code)
 	for i := 0; i < 60 && !(nonEmpty(newToken) && nonEmpty(newScopeFile)); i++ {
-		if !nonEmpty(newToken) && agyErrRe.MatchString(capture(loginSession)) {
+		if !nonEmpty(newToken) && agyErrRe.MatchString(capturePane(target)) {
 			break // agy refused the code
 		}
 		time.Sleep(time.Second)
 	}
 	if !nonEmpty(newToken) {
-		why := agyErrRe.FindString(strings.Join(strings.Fields(capture(loginSession)), " "))
+		why := agyErrRe.FindString(strings.Join(strings.Fields(capturePane(target)), " "))
 		why, _, _ = strings.Cut(why, " Press any key")
-		exec.Command("tmux", "kill-session", "-t", loginSession).Run()
+		killLoginSession(target)
 		os.RemoveAll(loginHome)
 		if why == "" {
 			why = "no token after 60s"
@@ -93,7 +152,7 @@ func hostLoginFinish(code string) int {
 		cmd.Env = append(os.Environ(), "HOME="+loginHome)
 		cmd.Run()
 	}
-	exec.Command("tmux", "kill-session", "-t", loginSession).Run()
+	killLoginSession(target)
 	newScope := readTrim(newScopeFile)
 	if newScope == "" {
 		fmt.Println("ERROR signed in but agy wrote no account scope; nothing changed")
