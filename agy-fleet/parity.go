@@ -106,6 +106,9 @@ type HarnessConfig struct {
 type SessionAudit struct {
 	Source        string  `json:"source"`
 	Pane          string  `json:"pane,omitempty"`
+	SessionID     string  `json:"session_id,omitempty"`
+	WindowID      string  `json:"window_id,omitempty"`
+	BlockID       string  `json:"block_id,omitempty"`
 	PID           int     `json:"pid"`
 	ConvID        string  `json:"conv_id"`
 	FirstTsUnix   int64   `json:"first_ts_unix"`
@@ -727,31 +730,79 @@ func fileExistsPath(path string) bool {
 // ---- read-only stale AGY session audit -------------------------------------
 
 func collectLiveSessions(agyDataDir string, rolloutCutoff int64, staleMB float64) []SessionAudit {
-	sessions := []SessionAudit{}
-	seen := map[string]bool{}
-
-	for _, p := range agyPanes() {
-		pid := paneAgyPID(p.id)
-		if pid == 0 {
-			continue
+	pt := snapshotProc()
+	tmuxPanes := tmuxAgyPanes(pt)
+	inMux := make(map[int]bool, len(tmuxPanes))
+	for _, p := range tmuxPanes {
+		if p.agyPID != 0 {
+			inMux[p.agyPID] = true
 		}
-		convs := sessionConvsForPID(pid)
-		for _, conv := range convs {
-			key := conv
-			if seen[key] {
-				continue
-			}
-			seen[key] = true
-			sessions = append(sessions, auditSession(agyDataDir, "tmux", p.name, pid, conv, rolloutCutoff, staleMB))
+	}
+	rexPanes := rexAgyPanes(pt, inMux)
+	for _, p := range rexPanes {
+		if p.agyPID != 0 {
+			inMux[p.agyPID] = true
+		}
+	}
+	allPanes := make([]pane, 0, len(tmuxPanes)+len(rexPanes))
+	allPanes = append(allPanes, tmuxPanes...)
+	allPanes = append(allPanes, rexPanes...)
+
+	strayStrs := strayAgyFrom(pt, inMux, os.Getpid(), os.Getuid())
+	strayPIDs := make([]int, 0, len(strayStrs))
+	for _, pidStr := range strayStrs {
+		if pid, err := strconv.Atoi(pidStr); err == nil && pid != 0 {
+			strayPIDs = append(strayPIDs, pid)
 		}
 	}
 
-	for _, pidStr := range strayAgy() {
-		pid, err := strconv.Atoi(pidStr)
-		if err != nil || pid == 0 {
+	return collectLiveSessionsFrom(agyDataDir, allPanes, strayPIDs, sessionConvsForPID, rolloutCutoff, staleMB)
+}
+
+func collectLiveSessionsFrom(
+	agyDataDir string,
+	panes []pane,
+	strayPIDs []int,
+	convsForPID func(int) []string,
+	rolloutCutoff int64,
+	staleMB float64,
+) []SessionAudit {
+	sessions := []SessionAudit{}
+	seen := map[string]bool{}
+
+	for _, p := range panes {
+		pid := p.agyPID
+		if pid == 0 {
+			pid = paneAgyPID(p)
+		}
+		if pid == 0 {
 			continue
 		}
-		convs := sessionConvsForPID(pid)
+		src := p.source
+		if src == "" {
+			src = muxTmux
+		}
+		convs := convsForPID(pid)
+		for _, conv := range convs {
+			if seen[conv] {
+				continue
+			}
+			seen[conv] = true
+			sa := auditSession(agyDataDir, src, p.name, pid, conv, rolloutCutoff, staleMB)
+			if src == muxRex {
+				sa.SessionID = p.sessionID
+				sa.WindowID = p.windowID
+				sa.BlockID = p.id
+			}
+			sessions = append(sessions, sa)
+		}
+	}
+
+	for _, pid := range strayPIDs {
+		if pid == 0 {
+			continue
+		}
+		convs := convsForPID(pid)
 		for _, conv := range convs {
 			if seen[conv] {
 				continue

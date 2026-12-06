@@ -34,8 +34,8 @@ var (
 const loginSession = "agy-fleet-login"
 
 func init() {
-	// agy and tmux live in linuxbrew on some machines, and ssh sessions do not
-	// load the shell profile: look there after the caller's PATH.
+	// agy, tmux, and rex may live in linuxbrew or ~/.local/bin, and ssh sessions
+	// do not load the shell profile: look there after the caller's PATH.
 	os.Setenv("PATH", os.Getenv("PATH")+":/home/linuxbrew/.linuxbrew/bin:"+filepath.Join(home(), ".local/bin"))
 }
 
