@@ -192,6 +192,43 @@ the corresponding .enc bundle exists.
 			run: cmdLock,
 		},
 		{
+			name:  "sync-harnesses",
+			args:  "[--dry-run] [--home DIR]",
+			short: "reconcile non-secret defaults across claude, codex, and antigravity configs",
+			long: `Declaratively reconciles shared, non-secret harness defaults while strictly
+preserving per-host OAuth tokens, credentials, trustedWorkspaces, local custom
+plugins, existing hooks, and unrelated keys. Always writes a timestamped backup
+(<file>.bak-<ts>) before modifying an existing file.
+
+Targets:
+  ~/.claude/settings.json                  effortLevel (default "medium"), skipDangerousModePermissionPrompt, switchModelsOnFlag
+  ~/.codex/config.toml                     model_reasoning_effort (default "high"), [mcp_servers.xagent] tool_timeout_sec (default 660)
+  ~/.gemini/antigravity-cli/settings.json  preserved read-only (never logs or overwrites auth/secret fields)
+
+Flags:
+  -n, --dry-run      show planned changes without modifying files
+      --home DIR     override home directory (defaults to $HOME)`,
+			run: cmdSyncHarnesses,
+		},
+		{
+			name:  "patch-ponytail",
+			args:  "[--check] [--dry-run] [--home DIR]",
+			short: "strip em dashes and enforce XAGENT_DEPTH guard in ponytail plugin files",
+			long: `Scans ~/.claude/plugins/cache/ponytail and ~/.claude/plugins/marketplaces/ponytail
+(skipping .git/ and *.bak-* files). Replaces U+2014 em dashes with '-' across
+text files and ensures 'if (process.env.XAGENT_DEPTH) process.exit(0);' is
+present at the top of ponytail-activate.js, ponytail-subagent.js, and
+ponytail-mode-tracker.js.
+
+Creates <file>.bak-<ts> before modifying any file atomically.
+
+Flags:
+      --check        read-only check; exit 0 if clean (or not installed), 1 if files need patching
+  -n, --dry-run      show planned patches without modifying files
+      --home DIR     override home directory (defaults to $HOME)`,
+			run: cmdPatchPonytail,
+		},
+		{
 			name:  "hook-check",
 			args:  "",
 			short: "verify no unencrypted files under agents/ are staged for commit",
@@ -501,6 +538,7 @@ func cmdSetup(args []string) int {
 	loadLaunchAgents(repo, home, dryRun, col)
 	buildAgentGuard(repo, home, dryRun, col)
 	reloadRex(dryRun, col)
+	patchPonytail(home, dryRun, col)
 
 	if hookRes, err := InstallPreCommitHook(repo, dryRun); err != nil {
 		fmt.Printf("%s(pre-commit hook failed: %v)%s\n", col.warn, err, col.reset)
