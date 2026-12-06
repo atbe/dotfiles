@@ -472,4 +472,59 @@ func TestLinkAgentRulesAndAiDocsBackup(t *testing.T) {
 	if stats.Linked != 0 || stats.Skipped != 4 || stats.BackedUp != 0 {
 		t.Fatalf("re-run stats = %+v, want Linked=0 Skipped=4 BackedUp=0", stats)
 	}
+
+	// Absent guardrails.json does NOT create policy.json symlink.
+	policyDst := filepath.Join(home, ".config", "agent-guardrails", "policy.json")
+	if _, err := os.Lstat(policyDst); !os.IsNotExist(err) {
+		t.Fatalf("policy.json should not be linked when guardrails.json is absent")
+	}
+
+	// Present guardrails.json links ~/.config/agent-guardrails/policy.json idempotently.
+	guardSrc := ProfileGuardrailsFile(repo, ProfilePersonal)
+	if err := writeFileAtomic(guardSrc, []byte(`{"mergeGatedOrgs":["example"]}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stats, err = linkAgentRules(repo, home, ProfilePersonal, backupDir, false, colors{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.Linked != 1 || stats.Skipped != 4 || stats.BackedUp != 0 {
+		t.Fatalf("with guardrails.json stats = %+v, want Linked=1 Skipped=4 BackedUp=0", stats)
+	}
+	gotTarget, err := os.Readlink(policyDst)
+	if err != nil || gotTarget != guardSrc {
+		t.Fatalf("policy.json -> %q (err=%v), want %q", gotTarget, err, guardSrc)
+	}
+	stats, err = linkAgentRules(repo, home, ProfilePersonal, backupDir, false, colors{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.Linked != 0 || stats.Skipped != 5 || stats.BackedUp != 0 {
+		t.Fatalf("re-run with guardrails.json stats = %+v, want Linked=0 Skipped=5 BackedUp=0", stats)
+	}
+}
+
+func TestBuildAgentGuard(t *testing.T) {
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo := filepath.Dir(cwd)
+	home := t.TempDir()
+
+	// Dry run creates nothing.
+	buildAgentGuard(repo, home, true, colors{})
+	if fileExists(filepath.Join(home, ".local", "bin", "agent-guard")) {
+		t.Fatalf("dry-run should not build agent-guard")
+	}
+
+	// Real build produces native + linux amd64/arm64 binaries.
+	buildAgentGuard(repo, home, false, colors{})
+	for _, name := range []string{"agent-guard", "agent-guard-linux-amd64", "agent-guard-linux-arm64"} {
+		p := filepath.Join(home, ".local", "bin", name)
+		info, err := os.Stat(p)
+		if err != nil || info.Size() == 0 {
+			t.Fatalf("expected built binary %s: err=%v", p, err)
+		}
+	}
 }

@@ -326,6 +326,23 @@ tasks:
     cmds:
       - '"$HOME/.local/bin/xagent" install-mcp {{.CLI_ARGS}}'
 
+  guardrails:build:
+    desc: Build agent-guard static binary (+ linux amd64/arm64) into ~/.local/bin
+    cmds:
+      - |
+        mkdir -p "$HOME/.local/bin"
+        rm -f "$HOME/.local/bin/agent-guard"
+        (cd guardrails &&
+          CGO_ENABLED=0 go build -ldflags="-s -w" -o "$HOME/.local/bin/agent-guard" . &&
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o "$HOME/.local/bin/agent-guard-linux-amd64" . &&
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -o "$HOME/.local/bin/agent-guard-linux-arm64" .)
+        echo "Built agent-guard (+ linux amd64/arm64) into ~/.local/bin ✅"
+
+  guardrails:test:
+    desc: Run Go unit tests with race detector for guardrails/
+    cmds:
+      - (cd guardrails && CGO_ENABLED=1 go test -race -v ./...)
+
   git:setup-hooks:
     aliases: [setup-git-hooks]
     desc: Install git pre-commit hook preventing plaintext agents/*.md commits

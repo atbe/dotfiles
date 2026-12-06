@@ -152,6 +152,15 @@ func linkAgentRules(repo, home, profile, backupDir string, dryRun bool, col colo
 			return stats, err
 		}
 	}
+	guardSrc := ProfileGuardrailsFile(repo, profile)
+	if fileExists(guardSrc) {
+		guardLabel := filepath.Join("agents", profile, "guardrails.json")
+		guardDstRel := filepath.Join(".config", "agent-guardrails", "policy.json")
+		guardDstAbs := filepath.Join(home, guardDstRel)
+		if err := linkOne(guardSrc, guardLabel, guardDstAbs, guardDstRel, backupDir, dryRun, false, &stats, col); err != nil {
+			return stats, err
+		}
+	}
 	return stats, nil
 }
 
@@ -285,4 +294,57 @@ func loadLaunchAgents(repo, home string, dryRun bool, col colors) {
 			fmt.Printf("%s(failed to load %s: launchctl bootstrap %s ~/Library/LaunchAgents/%s)%s\n", col.warn, label, domain, name, col.reset)
 		}
 	}
+}
+
+func buildAgentGuard(repo, home string, dryRun bool, col colors) {
+	guardDir := filepath.Join(repo, "guardrails")
+	if !fileExists(filepath.Join(guardDir, "go.mod")) {
+		return
+	}
+	goBin, err := exec.LookPath("go")
+	if err != nil {
+		fmt.Printf("%s(agent-guard not built: no go)%s\n", col.skip, col.reset)
+		return
+	}
+	binDir := filepath.Join(home, ".local", "bin")
+	if dryRun {
+		fmt.Printf("%s plan build agent-guard -> %s%s\n", col.ok, binDir, col.reset)
+		return
+	}
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		fmt.Printf("%s(agent-guard build failed: %v)%s\n", col.warn, err, col.reset)
+		return
+	}
+	nativeBin := filepath.Join(binDir, "agent-guard")
+	_ = os.Remove(nativeBin)
+
+	build := func(goos, goarch, outPath string) error {
+		cmd := exec.Command(goBin, "build", "-ldflags=-s -w", "-o", outPath, ".")
+		cmd.Dir = guardDir
+		env := append(os.Environ(), "CGO_ENABLED=0")
+		if goos != "" {
+			env = append(env, "GOOS="+goos)
+		}
+		if goarch != "" {
+			env = append(env, "GOARCH="+goarch)
+		}
+		cmd.Env = env
+		if out, err := cmd.CombinedOutput(); err != nil {
+			return fmt.Errorf("%v: %s", err, strings.TrimSpace(string(out)))
+		}
+		return nil
+	}
+
+	if err := build("", "", nativeBin); err != nil {
+		fmt.Printf("%s(agent-guard build failed: %v)%s\n", col.warn, err, col.reset)
+		return
+	}
+	for _, arch := range []string{"amd64", "arm64"} {
+		outPath := filepath.Join(binDir, "agent-guard-linux-"+arch)
+		if err := build("linux", arch, outPath); err != nil {
+			fmt.Printf("%s(agent-guard linux/%s build failed: %v)%s\n", col.warn, arch, err, col.reset)
+			return
+		}
+	}
+	fmt.Printf("%s  built agent-guard (+ linux amd64/arm64)%s\n", col.ok, col.reset)
 }
