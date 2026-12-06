@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
@@ -285,5 +286,32 @@ func loadLaunchAgents(repo, home string, dryRun bool, col colors) {
 		} else {
 			fmt.Printf("%s(failed to load %s: launchctl bootstrap %s ~/Library/LaunchAgents/%s)%s\n", col.warn, label, domain, name, col.reset)
 		}
+	}
+}
+
+// reloadRex makes a running Rex server re-read ~/.config/rex/init.lua. The
+// server reads its config at startup, so a link created after Rex launched
+// (e.g. a first setup on a new machine) otherwise leaves no custom bindings
+// until Rex restarts. It never starts a server.
+func reloadRex(dryRun bool, col colors) {
+	rexBin, err := exec.LookPath("rex")
+	if err != nil {
+		app := "/Applications/Rex.app/Contents/MacOS/rex"
+		if !fileExists(app) {
+			return
+		}
+		rexBin = app
+	}
+	if dryRun {
+		fmt.Printf("%s plan rex: reload config%s\n", col.ok, col.reset)
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, rexBin, "config", "reload", "--autostart=false", "--timeout", "5s")
+	if err := cmd.Run(); err == nil {
+		fmt.Printf("%s reload rex config%s\n", col.ok, col.reset)
+	} else {
+		fmt.Printf("%s(rex config not reloaded - no running server; it loads on next start)%s\n", col.skip, col.reset)
 	}
 }
