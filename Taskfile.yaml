@@ -293,36 +293,38 @@ tasks:
 
   cli:build:
     aliases: [build]
-    desc: Build dotfiles, xagent, and agy-fleet Go CLIs into ~/.local/bin
+    desc: Build dotfiles, agy-fleet, and agent-guard Go CLIs into ~/.local/bin
     cmds:
       - |
         mkdir -p "$HOME/.local/bin"
         (cd cli && CGO_ENABLED=0 go build -o "$HOME/.local/bin/dotfiles" .)
-        (cd xagent && CGO_ENABLED=0 go build -o "$HOME/.local/bin/xagent" .)
         rm -f "$HOME/.local/bin/agy-fleet"
         (cd agy-fleet &&
           CGO_ENABLED=0 go build -o "$HOME/.local/bin/agy-fleet" . &&
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o "$HOME/.local/bin/agy-fleet-linux-amd64" . &&
           CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o "$HOME/.local/bin/agy-fleet-linux-arm64" .)
-        echo "Built dotfiles, xagent, and agy-fleet into ~/.local/bin ✅"
+        rm -f "$HOME/.local/bin/agent-guard"
+        (cd guardrails &&
+          CGO_ENABLED=0 go build -ldflags="-s -w" -o "$HOME/.local/bin/agent-guard" . &&
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o "$HOME/.local/bin/agent-guard-linux-amd64" . &&
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -o "$HOME/.local/bin/agent-guard-linux-arm64" .)
+        echo "Built dotfiles, agy-fleet, and agent-guard into ~/.local/bin ✅"
 
   cli:test:
     aliases: [test]
-    desc: Run Go unit tests for cli/, xagent/, and agy-fleet/
+    desc: Run Go unit tests for cli/, guardrails/, and agy-fleet/
     cmds:
       - (cd cli && go test -v ./...)
-      - (cd xagent && go test -v ./...)
+      - (cd guardrails && go test -v ./...)
       - (cd agy-fleet && go test ./...)
 
   xagent:doctor:
     desc: Check claude, codex, and agy CLIs, live auth, and MCP registration
-    deps: [cli:build]
     cmds:
       - '"$HOME/.local/bin/xagent" doctor --deep {{.CLI_ARGS}}'
 
   xagent:install-mcp:
     desc: Register xagent stdio MCP server globally in claude, codex, and agy
-    deps: [cli:build]
     cmds:
       - '"$HOME/.local/bin/xagent" install-mcp {{.CLI_ARGS}}'
 

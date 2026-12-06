@@ -239,36 +239,6 @@ func buildAgyFleet(repo, home string, dryRun bool, col colors) {
 	fmt.Printf("%s  built agy-fleet (+ linux amd64/arm64)%s\n", col.ok, col.reset)
 }
 
-func buildXagent(repo, home string, dryRun bool, col colors) {
-	xagentDir := filepath.Join(repo, "xagent")
-	if !fileExists(filepath.Join(xagentDir, "go.mod")) {
-		return
-	}
-	goBin, err := exec.LookPath("go")
-	if err != nil {
-		fmt.Printf("%s(xagent not built: no go)%s\n", col.skip, col.reset)
-		return
-	}
-	binDir := filepath.Join(home, ".local", "bin")
-	if dryRun {
-		fmt.Printf("%s plan build xagent -> %s%s\n", col.ok, binDir, col.reset)
-		return
-	}
-	if err := os.MkdirAll(binDir, 0o755); err != nil {
-		fmt.Printf("%s(xagent build failed: %v)%s\n", col.warn, err, col.reset)
-		return
-	}
-	outPath := filepath.Join(binDir, "xagent")
-	cmd := exec.Command(goBin, "build", "-o", outPath, ".")
-	cmd.Dir = xagentDir
-	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
-	if out, err := cmd.CombinedOutput(); err != nil {
-		fmt.Printf("%s(xagent build failed: %v: %s)%s\n", col.warn, err, strings.TrimSpace(string(out)), col.reset)
-		return
-	}
-	fmt.Printf("%s  built xagent -> %s%s\n", col.ok, outPath, col.reset)
-}
-
 func loadLaunchAgents(repo, home string, dryRun bool, col colors) {
 	if runtime.GOOS != "darwin" {
 		return

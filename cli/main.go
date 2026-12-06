@@ -497,7 +497,7 @@ func cmdSetup(args []string) int {
 	// 4. Best-effort post steps + git pre-commit hook
 	lockK9s(repo, dryRun, col)
 	buildAgyFleet(repo, home, dryRun, col)
-	buildXagent(repo, home, dryRun, col)
+	installXagent(home, dryRun, col)
 	loadLaunchAgents(repo, home, dryRun, col)
 	buildAgentGuard(repo, home, dryRun, col)
 

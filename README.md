@@ -58,18 +58,22 @@ dotfiles lock [--inactive]              # or: task agents:lock     (remove decry
 
 ## xagent (cross-model subagent delegation)
 
-`xagent/` is a zero-dependency Go CLI and stdio MCP server that lets `claude`,
+[atbe/xagent](https://github.com/atbe/xagent) is a zero-dependency Go CLI and stdio MCP server that lets `claude`,
 `codex`, and `agy` delegate subagents to alternative model families using your
-already logged-in CLI accounts (no extra API keys):
+already logged-in CLI accounts (no extra API keys).
 
-- Anthropic (`claude`): `claude-fable-5.2` (flagship), `claude-opus-5.5` (balanced), `claude-haiku-5.5` (simple)
-- OpenAI (`codex`): `gpt-6.2-astra` (flagship), `gpt-6.2-sol` (balanced), `gpt-6-luna` (simple)
-- Google (`agy`): `gemini-4-carbon` (flagship), `gemini-4-neon` (balanced), `gemini-4-hydrogen` (simple)
-- Thinking effort across all models is capped and defaulted at `high` (never `xhigh`, `max`, or `ultra`).
-
-`./setup.sh` and `task cli:build` install it to `~/.local/bin/xagent`. Run
-`xagent doctor --deep` to verify all three CLIs and accounts, or
+`./setup.sh` downloads and SHA-256-verifies the pinned `atbe/xagent` release
+binary into `~/.local/bin/xagent`. Run `xagent update && xagent verify` to
+upgrade, `xagent doctor --deep` to verify all three CLIs and accounts, or
 `xagent install-mcp` to register it globally across `claude`, `codex`, and `agy`.
+
+## agent-guard (cross-CLI mechanical guardrails)
+
+`guardrails/` builds a `<3ms` static Go Bash-AST hook binary (`agent-guard`)
+into `~/.local/bin/agent-guard` for Claude Code, Codex, and AGY (`PreToolUse`
+and `PostToolUse`): shell-safety AST rules, `git commit`/`gh pr` em-dash checks,
+dirty `git reset --hard` protection, and optional policy-driven pre-merge gates
+(`~/.config/agent-guardrails/policy.json`). Run `agent-guard install-hooks`.
 
 ## agy-fleet
 
