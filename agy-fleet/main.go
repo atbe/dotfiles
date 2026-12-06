@@ -59,6 +59,22 @@ The callback URL holds a one-time code: paste it here, nowhere else.`, cmdSlack}
 Example:
   agy-fleet slack-finish local 'http://localhost:3118/callback?code=…&state=…'`, cmdSlackFinish},
 		{"hosts", "", "list the machines and where the list comes from", "", cmdHosts},
+		{"parity", "[--json] [--stale-mb=5] [--strict-stale] [HOST…]", "read-only audit of dotfiles, binaries, harness knobs, and stale sessions",
+			`Fans out in parallel across machines and checks cross-host parity without
+killing, compacting, or restarting any session.
+
+Checks:
+  - ~/dotfiles git branch (main), commit match, dirty count == 0
+  - dotfiles status --json verification, symlinks, manifest SHA-256
+  - ~/.local/bin/{dotfiles,xagent,agy-fleet,agent-guard} buildinfo vcs_revision
+    (cross-arch), vcs_modified == false, and sha256_12 (within each goos/goarch)
+  - agy --version and non-secret Claude/Codex/Gemini harness knobs
+  - live AGY sessions started before latest rollout (size >= stale-mb or daemon cron)
+
+Flags:
+  --json          emit raw JSON parity report
+  --stale-mb=N    session size threshold in MB for stale warning (default 5)
+  --strict-stale  exit 1 when stale sessions are detected`, cmdParity},
 	}
 }
 
@@ -158,6 +174,8 @@ func runHere(args []string) int {
 		return hostSlackURL()
 	case "slack-finish":
 		return hostSlackFinish(arg(1))
+	case "parity":
+		return hostParity(args[1:])
 	}
 	fmt.Printf("ERROR unknown step %q (is this machine running an older agy-fleet?)\n", args[0])
 	return 2

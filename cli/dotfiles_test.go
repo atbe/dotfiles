@@ -2,11 +2,16 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestEncryptDecryptRoundTrip(t *testing.T) {
@@ -471,5 +476,186 @@ func TestLinkAgentRulesAndAiDocsBackup(t *testing.T) {
 	}
 	if stats.Linked != 0 || stats.Skipped != 4 || stats.BackedUp != 0 {
 		t.Fatalf("re-run stats = %+v, want Linked=0 Skipped=4 BackedUp=0", stats)
+	}
+}
+
+func runGitTest(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	cmd.Env = append(os.Environ(),
+		"GIT_AUTHOR_NAME=Test User",
+		"GIT_AUTHOR_EMAIL=test@example.com",
+		"GIT_COMMITTER_NAME=Test User",
+		"GIT_COMMITTER_EMAIL=test@example.com",
+	)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func captureStdout(t *testing.T, fn func() int) (int, string) {
+	t.Helper()
+	orig := os.Stdout
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stdout = w
+	done := make(chan string, 1)
+	go func() {
+		var buf bytes.Buffer
+		_, _ = io.Copy(&buf, r)
+		done <- buf.String()
+	}()
+	code := fn()
+	_ = w.Close()
+	os.Stdout = orig
+	out := <-done
+	_ = r.Close()
+	return code, out
+}
+
+func TestStatusJSONSchemaAndSymlinkMtime(t *testing.T) {
+	repo := t.TempDir()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("NO_COLOR", "1")
+
+	// Initialize a real git repo on branch main.
+	runGitTest(t, repo, "init", "-b", "main")
+	if err := writeFileAtomic(filepath.Join(repo, "global", "gitconfig"), []byte("[user]\n\tname = Test\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeFileAtomic(filepath.Join(repo, ".gitignore"), []byte("agents/work/\nagents/personal/\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed work profile, add a doc, encrypt it, and commit agents/work.enc.
+	profDir := makeSeededProfile(t, repo, ProfileWork, "Be terse.")
+	if _, rep, err := ScaffoldDoc(profDir, "notes/check", "Check", "Check doc.", "When running checks."); err != nil || !rep.OK() {
+		t.Fatalf("ScaffoldDoc: err=%v rep=%+v", err, rep)
+	}
+	if changed, err := EncryptProfile(repo, ProfileWork, []byte("test-pw"), false, false); err != nil || !changed {
+		t.Fatalf("EncryptProfile: changed=%v err=%v", changed, err)
+	}
+
+	runGitTest(t, repo, "add", ".gitignore", "global/gitconfig", "agents/work.enc")
+	runGitTest(t, repo, "commit", "-m", "seed repo and work bundle")
+
+	wantCommit := runGitTest(t, repo, "rev-parse", "--short=12", "HEAD")
+	wantRolloutStr := runGitTest(t, repo, "log", "-1", "--format=%ct", "--", "agents/work.enc")
+	wantRollout, err := strconv.ParseInt(wantRolloutStr, 10, 64)
+	if err != nil {
+		t.Fatalf("parse rollout ts: %v", err)
+	}
+
+	if _, err := SeedIdentity(WhoamiPath(home), ProfileWork); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := linkAgentRules(repo, home, ProfileWork, filepath.Join(home, "dotfiles_old", "test"), false, colors{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Set target AGENTS.md mtime to a distinct historical timestamp so os.Stat
+	// (follows symlink) and os.Lstat (symlink inode mtime = now) diverge.
+	targetPath := ProfileAgentsFile(repo, ProfileWork)
+	oldTime := time.Date(2025, 1, 15, 12, 0, 0, 0, time.UTC)
+	if err := os.Chtimes(targetPath, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+
+	code, rawJSON := captureStdout(t, func() int {
+		return cmdStatus([]string{"--json", "--repo", repo})
+	})
+	if code != 0 {
+		t.Fatalf("cmdStatus --json exit=%d output=%s", code, rawJSON)
+	}
+
+	// Verify exact required JSON schema keys.
+	var keyMap map[string]any
+	if err := json.Unmarshal([]byte(rawJSON), &keyMap); err != nil {
+		t.Fatalf("unmarshal raw map: %v\n%s", err, rawJSON)
+	}
+	for _, k := range []string{
+		"profile", "repo_branch", "repo_commit", "repo_dirty_count",
+		"verify_ok", "verify_errors", "manifest_sha256", "doc_count",
+		"symlinks_ok", "agents_md_mtime_unix", "rollout_ts_unix",
+	} {
+		if _, ok := keyMap[k]; !ok {
+			t.Errorf("missing required JSON key %q in output:\n%s", k, rawJSON)
+		}
+	}
+
+	var got StatusJSON
+	if err := json.Unmarshal([]byte(rawJSON), &got); err != nil {
+		t.Fatalf("unmarshal StatusJSON: %v", err)
+	}
+	if got.Profile != ProfileWork {
+		t.Errorf("profile = %q, want %q", got.Profile, ProfileWork)
+	}
+	if got.RepoBranch != "main" {
+		t.Errorf("repo_branch = %q, want main", got.RepoBranch)
+	}
+	if got.RepoCommit != wantCommit {
+		t.Errorf("repo_commit = %q, want %q", got.RepoCommit, wantCommit)
+	}
+	if got.RepoDirtyCount != 0 {
+		t.Errorf("repo_dirty_count = %d, want 0", got.RepoDirtyCount)
+	}
+	if !got.VerifyOK || len(got.VerifyErrors) != 0 {
+		t.Errorf("verify_ok=%v errors=%v, want true []", got.VerifyOK, got.VerifyErrors)
+	}
+	if len(got.ManifestSHA256) != 64 {
+		t.Errorf("manifest_sha256 = %q, want 64-char sha256", got.ManifestSHA256)
+	}
+	if got.DocCount != 1 {
+		t.Errorf("doc_count = %d, want 1", got.DocCount)
+	}
+	if !got.SymlinksOK {
+		t.Errorf("symlinks_ok = false, want true")
+	}
+	if got.AgentsMDMtimeUnix != oldTime.Unix() {
+		t.Errorf("agents_md_mtime_unix = %d, want target mtime %d (must follow symlink via os.Stat, not os.Lstat)", got.AgentsMDMtimeUnix, oldTime.Unix())
+	}
+	if got.RolloutTsUnix != wantRollout {
+		t.Errorf("rollout_ts_unix = %d, want %d", got.RolloutTsUnix, wantRollout)
+	}
+
+	// Update target file mtime without touching symlink; mtime must update.
+	newTime := time.Date(2026, 6, 1, 8, 30, 0, 0, time.UTC)
+	if err := os.Chtimes(targetPath, newTime, newTime); err != nil {
+		t.Fatal(err)
+	}
+	got2 := collectStatusJSON(repo, home)
+	if got2.AgentsMDMtimeUnix != newTime.Unix() {
+		t.Errorf("after target touch, agents_md_mtime_unix = %d, want %d", got2.AgentsMDMtimeUnix, newTime.Unix())
+	}
+
+	// Dirty tree and missing symlink are detected accurately.
+	if err := os.WriteFile(filepath.Join(repo, "untracked.txt"), []byte("dirty\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(home, ".codex", "AGENTS.md")); err != nil {
+		t.Fatal(err)
+	}
+	got3 := collectStatusJSON(repo, home)
+	if got3.RepoDirtyCount != 1 {
+		t.Errorf("dirty repo_dirty_count = %d, want 1", got3.RepoDirtyCount)
+	}
+	if got3.SymlinksOK {
+		t.Errorf("symlinks_ok = true after removing symlink, want false")
+	}
+
+	// Human-readable output is preserved when --json is omitted.
+	codeHuman, humanOut := captureStdout(t, func() int {
+		return cmdStatus([]string{"--repo", repo})
+	})
+	if codeHuman != 0 {
+		t.Fatalf("cmdStatus human exit=%d", codeHuman)
+	}
+	if !strings.Contains(humanOut, "Agent bundles & progressive-disclosure trees:") || !strings.Contains(humanOut, "CLI & ~/.ai-docs symlinks:") {
+		t.Errorf("human status output missing expected sections:\n%s", humanOut)
 	}
 }

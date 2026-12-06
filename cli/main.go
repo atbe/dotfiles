@@ -4,12 +4,14 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 
 	"golang.org/x/term"
@@ -168,9 +170,14 @@ agents/<profile>.enc.`,
 		},
 		{
 			name:  "status",
-			args:  "",
+			args:  "[--json]",
 			short: "show identity, encrypted bundles, verification proof, symlinks, hooks",
-			run:   cmdStatus,
+			long: `Shows machine identity, encrypted bundles, verification status, symlinks, and git hook state.
+
+Flags:
+      --json        emit machine-readable JSON status for the active profile
+      --repo PATH   dotfiles repository path`,
+			run: cmdStatus,
 		},
 		{
 			name:  "lock",
@@ -1052,11 +1059,120 @@ func cmdWhoami(args []string) int {
 	}
 }
 
+type StatusJSON struct {
+	Profile           string   `json:"profile"`
+	RepoBranch        string   `json:"repo_branch"`
+	RepoCommit        string   `json:"repo_commit"`
+	RepoDirtyCount    int      `json:"repo_dirty_count"`
+	VerifyOK          bool     `json:"verify_ok"`
+	VerifyErrors      []string `json:"verify_errors"`
+	ManifestSHA256    string   `json:"manifest_sha256"`
+	DocCount          int      `json:"doc_count"`
+	SymlinksOK        bool     `json:"symlinks_ok"`
+	AgentsMDMtimeUnix int64    `json:"agents_md_mtime_unix"`
+	RolloutTsUnix     int64    `json:"rollout_ts_unix"`
+}
+
+func gitOutput(repo string, args ...string) (string, error) {
+	fullArgs := append([]string{"-C", repo}, args...)
+	out, err := exec.Command("git", fullArgs...).Output()
+	if err != nil {
+		return "", err
+	}
+	return string(out), nil
+}
+
+func collectStatusJSON(repo, home string) StatusJSON {
+	profile := activeProfileFromWhoami(home)
+
+	st := StatusJSON{
+		Profile:      profile,
+		VerifyErrors: []string{},
+	}
+
+	if out, err := gitOutput(repo, "rev-parse", "--abbrev-ref", "HEAD"); err == nil {
+		st.RepoBranch = strings.TrimSpace(out)
+	}
+	if out, err := gitOutput(repo, "rev-parse", "--short=12", "HEAD"); err == nil {
+		st.RepoCommit = strings.TrimSpace(out)
+	}
+	if out, err := gitOutput(repo, "status", "--porcelain"); err == nil {
+		for _, line := range strings.Split(out, "\n") {
+			if strings.TrimSpace(line) != "" {
+				st.RepoDirtyCount++
+			}
+		}
+	}
+
+	profDir := ProfileDir(repo, profile)
+	if dirExists(profDir) {
+		rep := VerifyProfileTree(profDir)
+		st.VerifyOK = rep.OK()
+		if len(rep.Errors) > 0 {
+			st.VerifyErrors = rep.Errors
+		}
+		st.ManifestSHA256 = rep.ManifestSHA256
+		st.DocCount = rep.DocCount
+	} else {
+		st.VerifyOK = false
+		st.VerifyErrors = []string{fmt.Sprintf("profile directory not decrypted: agents/%s/", profile)}
+	}
+
+	symlinksOK := true
+	for _, t := range AgentTargets {
+		var srcAbs string
+		if t.IsDir {
+			srcAbs = ProfileAiDocsDir(repo, profile)
+		} else {
+			srcAbs = ProfileAgentsFile(repo, profile)
+		}
+		dstAbs := filepath.Join(home, t.RelHome)
+		if _, err := os.Readlink(dstAbs); err != nil || !fileExists(dstAbs) || !isSameLink(srcAbs, dstAbs) {
+			symlinksOK = false
+			break
+		}
+	}
+	st.SymlinksOK = symlinksOK
+
+	// Use symlink-following os.Stat (NOT os.Lstat) so mtime reflects the
+	// decrypted AGENTS.md target rather than the symlink inode.
+	for _, cand := range []string{
+		filepath.Join(home, ".gemini", "AGENTS.md"),
+		filepath.Join(home, ".claude", "CLAUDE.md"),
+		filepath.Join(home, ".codex", "AGENTS.md"),
+		ProfileAgentsFile(repo, profile),
+	} {
+		if info, err := os.Stat(cand); err == nil {
+			st.AgentsMDMtimeUnix = info.ModTime().Unix()
+			break
+		}
+	}
+
+	encRel := filepath.Join("agents", profile+".enc")
+	if out, err := gitOutput(repo, "log", "-1", "--format=%ct", "--", encRel); err == nil {
+		if ts, parseErr := strconv.ParseInt(strings.TrimSpace(out), 10, 64); parseErr == nil {
+			st.RolloutTsUnix = ts
+		}
+	}
+
+	return st
+}
+
 func cmdStatus(args []string) int {
-	repoFlag, _, err := parseRepoFlag(args)
+	repoFlag, rest, err := parseRepoFlag(args)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		return 2
+	}
+	asJSON := false
+	for _, a := range rest {
+		switch a {
+		case "--json":
+			asJSON = true
+		default:
+			fmt.Fprintf(os.Stderr, "unknown argument: %s (try 'dotfiles status --help')\n", a)
+			return 2
+		}
 	}
 
 	col := getColors()
@@ -1065,6 +1181,17 @@ func cmdStatus(args []string) int {
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		return 1
+	}
+
+	if asJSON {
+		st := collectStatusJSON(repo, home)
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(st); err != nil {
+			fmt.Fprintf(os.Stderr, "error: encode json: %v\n", err)
+			return 1
+		}
+		return 0
 	}
 
 	fmt.Printf("%sPlatform:%s %s/%s\n", col.bold, col.reset, currentPlatform(), runtime.GOARCH)
