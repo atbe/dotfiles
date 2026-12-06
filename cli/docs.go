@@ -562,34 +562,20 @@ func (st *scannedTree) renderDirIndex(dirRel string) string {
 
 func (st *scannedTree) renderAgentsBlock() string {
 	manifest := st.subtreeManifestSHA(".")
-	subdirs := st.directSubdirs(".")
-	direct := st.directDocs(".")
-	totalDocs := len(st.docs)
+	allDocs := st.subtreeDocs(".")
+	totalDocs := len(allDocs)
 	totalTopics := len(st.dirs) - 1
 
 	var b strings.Builder
 	b.WriteString(agentsBeginMark + "\n")
 	fmt.Fprintf(&b, "<!-- manifest-sha256: %s -->\n\n", manifest)
 	b.WriteString("## Progressive Disclosure (`~/.ai-docs`)\n\n")
-	b.WriteString("Keep context lean: only open docs in `~/.ai-docs` when the trigger matches your current task. Start with `~/.ai-docs/INDEX.md` or jump to a topic index below.\n\n")
+	fmt.Fprintf(&b, "Read the matching doc directly before acting on its domain (full tree: `~/.ai-docs/%s`, %d docs across %d topics).\n\n", indexFilename, totalDocs, totalTopics)
 
 	b.WriteString("| Path | When to read |\n")
 	b.WriteString("| --- | --- |\n")
-	fmt.Fprintf(&b, "| `~/.ai-docs/%s` | Full index (%d docs, %d topics) |\n", indexFilename, totalDocs, totalTopics)
 
-	for _, sub := range subdirs {
-		idxPath := "~/.ai-docs/" + sub.RelPath + "/" + indexFilename
-		when := sub.When
-		if when == "" {
-			when = sub.Summary
-		}
-		if when == "" {
-			when = fmt.Sprintf("%s (%d docs)", sub.Title, len(st.subtreeDocs(sub.RelPath)))
-		}
-		fmt.Fprintf(&b, "| `%s` | %s |\n", idxPath, escapeTableCell(when))
-	}
-
-	for _, doc := range direct {
+	for _, doc := range allDocs {
 		docPath := "~/.ai-docs/" + doc.RelPath
 		fmt.Fprintf(&b, "| `%s` | %s |\n", docPath, escapeTableCell(doc.When))
 	}
@@ -862,19 +848,28 @@ func VerifyProfileTree(profileDir string) *VerifyReport {
 		adj[ref.SourceRel] = append(adj[ref.SourceRel], "ai-docs/"+ref.TargetRel)
 	}
 
-	// Invariant 4: Zero orphans - BFS from AGENTS.md must reach every .md file in ai-docs/.
-	visited := map[string]bool{"AGENTS.md": true}
-	queue := []string{"AGENTS.md"}
-	for len(queue) > 0 {
-		cur := queue[0]
-		queue = queue[1:]
-		for _, nxt := range adj[cur] {
-			if !visited[nxt] {
-				visited[nxt] = true
-				queue = append(queue, nxt)
+	// Invariant 4 (dual-root reachability):
+	// 4a) BFS from AGENTS.md must reach every .md file in ai-docs/ (zero orphans).
+	// 4b) BFS from ai-docs/INDEX.md must independently reach every other .md file in ai-docs/
+	//     so direct 1-hop shortcuts in AGENTS.md can never mask a broken INDEX.md edge.
+	bfs := func(start string) map[string]bool {
+		vis := map[string]bool{start: true}
+		q := []string{start}
+		for len(q) > 0 {
+			cur := q[0]
+			q = q[1:]
+			for _, nxt := range adj[cur] {
+				if !vis[nxt] {
+					vis[nxt] = true
+					q = append(q, nxt)
+				}
 			}
 		}
+		return vis
 	}
+	visitedFromAgents := bfs("AGENTS.md")
+	rootIndexNode := "ai-docs/" + indexFilename
+	visitedFromRootIndex := bfs(rootIndexNode)
 
 	var existingFiles []string
 	for rel := range st.allFiles {
@@ -885,8 +880,11 @@ func VerifyProfileTree(profileDir string) *VerifyReport {
 	sort.Strings(existingFiles)
 	for _, rel := range existingFiles {
 		node := "ai-docs/" + rel
-		if !visited[node] {
+		if !visitedFromAgents[node] {
 			rep.Errors = append(rep.Errors, fmt.Sprintf("%s: unreachable orphan (not reachable from AGENTS.md)", node))
+		}
+		if node != rootIndexNode && !visitedFromRootIndex[node] {
+			rep.Errors = append(rep.Errors, fmt.Sprintf("%s: unreachable from %s (direct AGENTS.md links must not mask broken index edges)", node, rootIndexNode))
 		}
 	}
 

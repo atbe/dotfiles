@@ -247,6 +247,26 @@ No filler.
 		t.Fatalf("unexpected counts: %+v", rep1)
 	}
 
+	// Verify AGENTS.md block renders direct 1-hop leaf rows while preserving root INDEX.md reachability.
+	agentsBytes, err := os.ReadFile(filepath.Join(profDir, "AGENTS.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	agentsStr := string(agentsBytes)
+	for _, want := range []string{
+		"Read the matching doc directly before acting on its domain (full tree: `~/.ai-docs/INDEX.md`, 3 docs across 2 topics).",
+		"| `~/.ai-docs/engineering/go/testing.md` | When writing or refactoring Go tests. |",
+		"| `~/.ai-docs/engineering/style.md` | When naming packages, types, or functions. |",
+		"| `~/.ai-docs/writing.md` | When drafting docs, RFCs, or PR descriptions. |",
+	} {
+		if !strings.Contains(agentsStr, want) {
+			t.Fatalf("AGENTS.md missing expected 1-hop entry %q:\n%s", want, agentsStr)
+		}
+	}
+	if strings.Contains(agentsStr, "| `~/.ai-docs/engineering/INDEX.md` |") {
+		t.Fatalf("AGENTS.md table should list 1-hop leaf docs, not topic INDEX.md rows:\n%s", agentsStr)
+	}
+
 	// Determinism check: second run yields identical hash and index bytes.
 	rootIdx1, _ := os.ReadFile(filepath.Join(profDir, "ai-docs", "INDEX.md"))
 	rep2, err := GenerateProfileIndexes(profDir)
@@ -302,7 +322,25 @@ No filler.
 	}
 	_ = os.Remove(orphanPath)
 
-	// Proof test D: Missing frontmatter & bad filename are caught.
+	// Proof test D: Dual-root reachability catches broken ai-docs/INDEX.md edge even when AGENTS.md links directly to leaf.
+	rootIdxPath := filepath.Join(profDir, "ai-docs", "INDEX.md")
+	tamperedRoot := strings.NewReplacer(
+		"`~/.ai-docs/engineering/INDEX.md`", "removed",
+		"`~/.ai-docs/engineering/style.md`", "removed",
+		"`~/.ai-docs/engineering/go/testing.md`", "removed",
+	).Replace(string(rootIdx1))
+	if err := writeFileAtomic(rootIdxPath, []byte(tamperedRoot), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	repDual := VerifyProfileTree(profDir)
+	if repDual.OK() || !containsSubstring(repDual.Errors, "unreachable from ai-docs/INDEX.md") {
+		t.Fatalf("expected dual-root reachability error, got %v", repDual.Errors)
+	}
+	if rep, _ := GenerateProfileIndexes(profDir); !rep.OK() {
+		t.Fatalf("expected clean restore after dual-root test, got %v", rep.Errors)
+	}
+
+	// Proof test E: Missing frontmatter & bad filename are caught.
 	badPath := filepath.Join(profDir, "ai-docs", "Bad Name.md")
 	if err := writeFileAtomic(badPath, []byte("# No Frontmatter\n"), 0o600); err != nil {
 		t.Fatal(err)
