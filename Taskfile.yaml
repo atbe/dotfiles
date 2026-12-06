@@ -121,7 +121,7 @@ tasks:
             echo "Installing task"
           fi
           if [[ "$(uname -s)" == "Darwin" ]]; then
-            brew install go-task/tap/go-task
+            brew install go-task
           elif [[ "$(uname -s)" == "Linux" ]]; then
             case "$(uname -m)" in
               x86_64|amd64)  T_ARCH="amd64" ;;
