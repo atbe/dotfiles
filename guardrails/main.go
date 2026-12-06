@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
@@ -32,6 +33,8 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer, home string, 
 		return cmdHook(args[1:], stdin, stdout, stderr, home, now)
 	case "stamp":
 		return cmdStamp(args[1:], stdout, stderr, home, now)
+	case "stats":
+		return cmdStats(args[1:], stdout, stderr, home, now)
 	case "install-hooks":
 		return cmdInstallHooks(args[1:], stdout, stderr, home, now)
 	default:
@@ -45,6 +48,7 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "Usage:")
 	fmt.Fprintln(w, "  agent-guard hook --cli claude|codex|agy --event pre-tool|post-tool")
 	fmt.Fprintln(w, "  agent-guard stamp merge-blocks [--ttl 15m]")
+	fmt.Fprintln(w, "  agent-guard stats [--since 24h|7d|30d|all] [--json]")
 	fmt.Fprintln(w, "  agent-guard install-hooks [--dry-run] [--home <dir>] [--bin <path>]")
 }
 
@@ -98,12 +102,22 @@ func cmdHook(args []string, stdin io.Reader, stdout, stderr io.Writer, home stri
 		Home:      home,
 		Policy:    policy,
 		CachePath: defaultCachePath(home),
+		StatsPath: defaultStatsPath(home),
 		Now:       now,
 		Warn:      stderr,
 	}
 
 	if eventVal == EventPostTool {
-		HandlePostToolUse(ctx, in)
+		if HandlePostToolUse(ctx, in) {
+			recordStatsBestEffort(ctx.StatsPath, StatsRecord{
+				TS:       now().Unix(),
+				CLI:      cliVal,
+				Event:    EventPostTool,
+				Decision: statsDecisionStamp,
+				Rule:     ruleMergeBlocksStamp,
+				Repo:     resolveRepoFast(in.CWD),
+			}, stderr)
+		}
 		if err := WriteHookOutput(stdout, cliVal, eventVal, allowDecision()); err != nil {
 			fmt.Fprintf(stderr, "agent-guard: warn: write output: %v\n", err)
 		}
@@ -113,6 +127,20 @@ func cmdHook(args []string, stdin io.Reader, stdout, stderr io.Writer, home stri
 	dec := allowDecision()
 	if in.Command != "" {
 		dec = EvaluateCommand(ctx, in.Command)
+	}
+	if !dec.Allow {
+		repo := dec.Repo
+		if repo == "" {
+			repo = resolveRepoFast(in.CWD)
+		}
+		recordStatsBestEffort(ctx.StatsPath, StatsRecord{
+			TS:       now().Unix(),
+			CLI:      cliVal,
+			Event:    EventPreTool,
+			Decision: statsDecisionDeny,
+			Rule:     dec.Rule,
+			Repo:     repo,
+		}, stderr)
 	}
 	if err := WriteHookOutput(stdout, cliVal, eventVal, dec); err != nil {
 		fmt.Fprintf(stderr, "agent-guard: warn: write output: %v\n", err)
@@ -155,11 +183,60 @@ func cmdStamp(args []string, stdout, stderr io.Writer, home string, now func() t
 		fmt.Fprintf(stderr, "agent-guard: write stamp: %v\n", err)
 		return 1
 	}
+	wd, _ := os.Getwd()
+	recordStatsBestEffort(defaultStatsPath(home), StatsRecord{
+		TS:       stamp.CheckedAtUnix,
+		CLI:      statsCLIManual,
+		Event:    statsEventStamp,
+		Decision: statsDecisionStamp,
+		Rule:     ruleMergeBlocksStamp,
+		Repo:     resolveRepoFast(wd),
+	}, stderr)
 	if ttlSec > 0 {
 		fmt.Fprintf(stdout, "stamped merge-blocks (ttl %ds) -> %s\n", ttlSec, cachePath)
 	} else {
 		fmt.Fprintf(stdout, "stamped merge-blocks -> %s\n", cachePath)
 	}
+	return 0
+}
+
+func cmdStats(args []string, stdout, stderr io.Writer, home string, now func() time.Time) int {
+	fs := flag.NewFlagSet("stats", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	sinceStr := fs.String("since", "all", "time window: 24h, 7d, 30d, or all")
+	jsonOut := fs.Bool("json", false, "output structured JSON")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+
+	sinceDur, all, err := parseSinceWindow(*sinceStr)
+	if err != nil {
+		fmt.Fprintf(stderr, "agent-guard: %v\n", err)
+		return 2
+	}
+	sinceLabel := strings.ToLower(strings.TrimSpace(*sinceStr))
+	if sinceLabel == "" {
+		sinceLabel = "all"
+	}
+
+	records, err := ReadStatsRecords(defaultStatsPath(home))
+	if err != nil {
+		fmt.Fprintf(stderr, "agent-guard: read stats: %v\n", err)
+		return 1
+	}
+
+	summary := SummarizeStats(records, sinceLabel, sinceDur, all, now())
+	if *jsonOut {
+		b, err := json.MarshalIndent(summary, "", "  ")
+		if err != nil {
+			fmt.Fprintf(stderr, "agent-guard: marshal stats: %v\n", err)
+			return 1
+		}
+		fmt.Fprintf(stdout, "%s\n", b)
+		return 0
+	}
+
+	renderStatsTable(stdout, summary)
 	return 0
 }
 

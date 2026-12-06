@@ -32,6 +32,7 @@ type EvalContext struct {
 	Home      string
 	Policy    *Policy
 	CachePath string
+	StatsPath string
 	Now       func() time.Time
 	Warn      io.Writer
 }
@@ -76,7 +77,7 @@ func evaluateFile(ctx *EvalContext, file *syntax.File, depth int) Decision {
 		}
 		switch n := node.(type) {
 		case *syntax.ProcSubst:
-			dec = denyDecision(denyReasonProcSubst)
+			dec = denyDecision(ruleShellProcSubst, denyReasonProcSubst)
 			return false
 		case *syntax.Stmt:
 			if call, ok := n.Cmd.(*syntax.CallExpr); ok && len(call.Args) > 0 {
@@ -522,7 +523,7 @@ func checkRMArgs(args []*syntax.Word) Decision {
 			return true
 		})
 		if found {
-			return denyDecision(denyReasonRM)
+			return denyDecision(ruleShellRMVar, denyReasonRM)
 		}
 	}
 	return allowDecision()
@@ -557,10 +558,10 @@ func checkCatTeeHeredoc(cmdName string, args []*syntax.Word, stmt *syntax.Stmt) 
 		return allowDecision()
 	}
 	if hasFileOut {
-		return denyDecision(denyReasonCatHeredoc)
+		return denyDecision(ruleShellCatHeredoc, denyReasonCatHeredoc)
 	}
 	if cmdName == "tee" && teeHasFileArg(args) {
-		return denyDecision(denyReasonCatHeredoc)
+		return denyDecision(ruleShellCatHeredoc, denyReasonCatHeredoc)
 	}
 	return allowDecision()
 }
@@ -597,7 +598,7 @@ func checkPkillArgs(args []*syntax.Word) Decision {
 			break
 		}
 		if s == "--full" || strings.HasPrefix(s, "--full=") {
-			return denyDecision(denyReasonPkillFull)
+			return denyDecision(ruleShellPkillF, denyReasonPkillFull)
 		}
 		if strings.HasPrefix(s, "--") || !strings.HasPrefix(s, "-") || len(s) == 1 {
 			continue
@@ -611,7 +612,7 @@ func checkPkillArgs(args []*syntax.Word) Decision {
 		for idx := 0; idx < len(flags); idx++ {
 			ch := flags[idx]
 			if ch == 'f' {
-				return denyDecision(denyReasonPkillFull)
+				return denyDecision(ruleShellPkillF, denyReasonPkillFull)
 			}
 			// Short options that consume a value argument.
 			if strings.ContainsRune("uUgGPstF", rune(ch)) {
@@ -659,7 +660,7 @@ func checkNestedShell(ctx *EvalContext, args []*syntax.Word, depth int) Decision
 	}
 
 	if innerHasForbiddenPattern(innerFile) {
-		return denyDecision(denyReasonNestedShell)
+		return denyDecision(ruleShellNestedBashC, denyReasonNestedShell)
 	}
 
 	// Enforce all other rules (rm, pkill, em-dash, pre-merge gate, etc.) inside bash -c.
@@ -878,7 +879,7 @@ func checkGitResetHard(ctx *EvalContext, args []*syntax.Word) Decision {
 		return allowDecision()
 	}
 	if dirty {
-		return denyDecision(denyReasonGitReset)
+		return denyDecisionWithRepo(ruleGitResetHardDirty, denyReasonGitReset, resolveRepoFast(effectiveDir))
 	}
 	return allowDecision()
 }

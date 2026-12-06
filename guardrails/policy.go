@@ -234,13 +234,13 @@ func checkGHPolicyMerge(ctx *EvalContext, ghArgs []*syntax.Word, stmt *syntax.St
 	fullRepo := owner + "/" + repo
 
 	if usesSquash && containsFold(ctx.Policy.NoSquashRepos, fullRepo) {
-		return denyDecision(fmt.Sprintf("Repo %s forbids --squash merges; use 'gh pr merge --merge' instead.", fullRepo))
+		return denyDecisionWithRepo(ruleMergeNoSquash, fmt.Sprintf("Repo %s forbids --squash merges; use 'gh pr merge --merge' instead.", fullRepo), fullRepo)
 	}
 
 	if containsFold(ctx.Policy.MergeGatedOrgs, owner) {
 		stamp, err := ReadMergeBlocksStamp(ctx.CachePath)
 		if err != nil || !isStampFresh(stamp, ctx.Policy, ctx.now()) {
-			return denyDecision(formatMergeBlocksDenyReason(owner, ctx.Policy))
+			return denyDecisionWithRepo(ruleMergeBlocksGate, formatMergeBlocksDenyReason(owner, ctx.Policy), fullRepo)
 		}
 	}
 

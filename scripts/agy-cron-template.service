@@ -1,0 +1,23 @@
+# Generic systemd user template service for fresh-session AGY cron jobs.
+#
+# Install:
+#   mkdir -p ~/.config/systemd/user
+#   command cp -f scripts/agy-cron-template.service ~/.config/systemd/user/agy-cron@.service
+#   systemctl --user daemon-reload
+#
+# Test one run manually:
+#   systemctl --user start agy-cron@<job>.service
+#   journalctl --user -u agy-cron@<job>.service -n 50 --no-pager
+
+[Unit]
+Description=Fresh-session AGY cron job (%i)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/.local/bin/agy-cron-run %i
+TimeoutStartSec=360
+StandardOutput=journal
+StandardError=journal

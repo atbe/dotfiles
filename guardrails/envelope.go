@@ -36,14 +36,20 @@ type HookInput struct {
 type Decision struct {
 	Allow  bool
 	Reason string
+	Rule   string
+	Repo   string
 }
 
 func allowDecision() Decision {
 	return Decision{Allow: true}
 }
 
-func denyDecision(reason string) Decision {
-	return Decision{Allow: false, Reason: reason}
+func denyDecision(rule, reason string) Decision {
+	return Decision{Allow: false, Rule: rule, Reason: reason}
+}
+
+func denyDecisionWithRepo(rule, reason, repo string) Decision {
+	return Decision{Allow: false, Rule: rule, Reason: reason, Repo: repo}
 }
 
 type claudeCodexPayload struct {

@@ -1,0 +1,241 @@
+#!/usr/bin/env bash
+# Generic fresh-session AGY cron runner.
+#
+# Usage:
+#   agy-cron-run <job>
+#
+# Reads:
+#   ~/.config/agy-cron/<job>.prompt       (required job prompt)
+#   ~/.config/agy-cron/<job>.env          (optional KEY=VALUE overrides)
+#   ~/.local/state/agy-cron/<job>.last.json (optional bounded <=4KB prior state)
+#
+# Writes:
+#   ~/.local/state/agy-cron/<job>.last.json (atomic, 0600, bounded <4KB)
+#   ~/.local/state/agy-cron/<job>.log       (append-only timestamped summary)
+
+set -euo pipefail
+umask 077
+
+if [[ $# -ne 1 || "$1" == "-h" || "$1" == "--help" ]]; then
+  echo "Usage: agy-cron-run <job>" >&2
+  exit 2
+fi
+
+JOB="$1"
+if [[ ! "$JOB" =~ ^[A-Za-z0-9._-]+$ ]]; then
+  echo "agy-cron-run: invalid job name '$JOB' (allowed: A-Z a-z 0-9 . _ -)" >&2
+  exit 2
+fi
+
+export PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin:${PATH:-}"
+
+CONFIG_DIR="${AGY_CRON_CONFIG_DIR:-$HOME/.config/agy-cron}"
+STATE_DIR="${AGY_CRON_STATE_DIR:-$HOME/.local/state/agy-cron}"
+PROMPT_FILE="$CONFIG_DIR/${JOB}.prompt"
+ENV_FILE="$CONFIG_DIR/${JOB}.env"
+STATE_FILE="$STATE_DIR/${JOB}.last.json"
+LOG_FILE="$STATE_DIR/${JOB}.log"
+LOCK_FILE="$STATE_DIR/${JOB}.lock"
+
+if [[ ! -f "$PROMPT_FILE" ]]; then
+  echo "agy-cron-run: missing prompt file: $PROMPT_FILE" >&2
+  exit 1
+fi
+
+# Load optional per-job environment overrides (e.g. AGY_CRON_MODEL, AGY_CRON_WORKDIR).
+if [[ -f "$ENV_FILE" ]]; then
+  set -a
+  # shellcheck disable=SC1090
+  source "$ENV_FILE"
+  set +a
+fi
+
+AGY_BIN="${AGY_CRON_BIN:-agy}"
+MODEL="${AGY_CRON_MODEL:-gemini-4-neon-high}"
+TIMEOUT="${AGY_CRON_TIMEOUT:-300s}"
+MAX_STATE_BYTES="${AGY_CRON_MAX_STATE_BYTES:-4000}"
+
+# agy --print-timeout requires a Go duration unit (e.g. 300s).
+if [[ "$TIMEOUT" =~ ^[0-9]+$ ]]; then
+  TIMEOUT="${TIMEOUT}s"
+fi
+
+if ! command -v "$AGY_BIN" >/dev/null 2>&1; then
+  echo "agy-cron-run: binary not found in PATH: $AGY_BIN" >&2
+  exit 127
+fi
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "agy-cron-run: python3 is required for bounded atomic state updates" >&2
+  exit 127
+fi
+
+mkdir -p "$STATE_DIR"
+chmod 700 "$STATE_DIR"
+
+if [[ -n "${AGY_CRON_WORKDIR:-}" ]]; then
+  cd "$AGY_CRON_WORKDIR"
+fi
+
+# Prevent overlapping runs of the same job.
+if command -v flock >/dev/null 2>&1; then
+  exec 9>"$LOCK_FILE"
+  if ! flock -n 9; then
+    TS="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    printf '%s job=%s status=SKIPPED rc=0 reason=locked\n' "$TS" "$JOB" >> "$LOG_FILE"
+    exit 0
+  fi
+fi
+
+# Assemble prompt + bounded prior state (<4KB) safely in Python.
+COMBINED_PROMPT="$(python3 - "$PROMPT_FILE" "$STATE_FILE" "$MAX_STATE_BYTES" <<'PY'
+import os, sys
+
+prompt_path, state_path, max_bytes = sys.argv[1], sys.argv[2], int(sys.argv[3])
+with open(prompt_path, "r", encoding="utf-8") as f:
+    prompt = f.read().strip()
+
+if not prompt:
+    sys.stderr.write(f"agy-cron-run: prompt file is empty: {prompt_path}\n")
+    sys.exit(1)
+
+prior = "{}"
+if os.path.exists(state_path):
+    with open(state_path, "rb") as f:
+        raw = f.read(max_bytes)
+    prior = raw.decode("utf-8", errors="replace").strip() or "{}"
+
+out = (
+    f"{prompt}\n\n"
+    f"Prior run state (bounded <= {max_bytes} bytes, read-only context):\n"
+    f"```json\n{prior}\n```\n"
+)
+sys.stdout.write(out)
+PY
+)"
+
+# Execute fresh AGY session (0 prior turns; reloads ~/.gemini/AGENTS.md every run).
+OUT_TMP="$(mktemp "$STATE_DIR/.${JOB}.out.XXXXXX")"
+ERR_TMP="$(mktemp "$STATE_DIR/.${JOB}.err.XXXXXX")"
+trap 'python3 -c "import os,sys;[os.path.exists(p) and os.unlink(p) for p in sys.argv[1:]]" "$OUT_TMP" "$ERR_TMP"' EXIT
+
+START_EPOCH="$(date -u +%s)"
+RC=0
+"$AGY_BIN" \
+  --model "$MODEL" \
+  --sandbox \
+  --print-timeout="$TIMEOUT" \
+  --output-format=json \
+  --print "$COMBINED_PROMPT" \
+  >"$OUT_TMP" 2>"$ERR_TMP" || RC=$?
+END_EPOCH="$(date -u +%s)"
+ELAPSED=$((END_EPOCH - START_EPOCH))
+
+# Atomically update <job>.last.json (bounded <4KB, mode 0600) and append to <job>.log.
+python3 - "$JOB" "$STATE_FILE" "$LOG_FILE" "$OUT_TMP" "$ERR_TMP" "$RC" "$ELAPSED" "$MAX_STATE_BYTES" <<'PY'
+import datetime
+import json
+import os
+import sys
+import tempfile
+
+job, state_file, log_file, out_tmp, err_tmp, rc_str, elapsed_str, max_bytes_str = sys.argv[1:9]
+rc = int(rc_str)
+elapsed = int(elapsed_str)
+max_bytes = min(int(max_bytes_str), 4096)
+if max_bytes < 256:
+    max_bytes = 256
+
+now_iso = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+with open(out_tmp, "rb") as f:
+    raw_out = f.read().decode("utf-8", errors="replace").strip()
+with open(err_tmp, "rb") as f:
+    raw_err = f.read().decode("utf-8", errors="replace").strip()
+
+parsed = None
+if raw_out:
+    try:
+        parsed = json.loads(raw_out)
+    except Exception:
+        # Handle occasional trailing/leading noise by scanning last JSON line.
+        for line in reversed(raw_out.splitlines()):
+            line = line.strip()
+            if line.startswith("{") and line.endswith("}"):
+                try:
+                    parsed = json.loads(line)
+                    break
+                except Exception:
+                    pass
+
+conv_id = ""
+status = "SUCCESS" if rc == 0 else "ERROR"
+dur_sec = float(elapsed)
+summary_text = ""
+
+if isinstance(parsed, dict):
+    conv_id = str(parsed.get("conversation_id") or "")
+    if parsed.get("status"):
+        status = str(parsed.get("status"))
+    if isinstance(parsed.get("duration_seconds"), (int, float)):
+        dur_sec = round(float(parsed["duration_seconds"]), 2)
+    resp = parsed.get("response")
+    if isinstance(resp, str) and resp.strip():
+        summary_text = resp.strip()
+    elif parsed.get("error"):
+        summary_text = str(parsed.get("error")).strip()
+
+if not summary_text:
+    summary_text = raw_out or raw_err or f"exit_code={rc}"
+
+def build_payload(text: str) -> bytes:
+    obj = {
+        "job": job,
+        "updated_at": now_iso,
+        "exit_code": rc,
+        "status": status,
+        "conversation_id": conv_id,
+        "duration_seconds": dur_sec,
+        "summary": text,
+    }
+    return (json.dumps(obj, ensure_ascii=True, separators=(",", ":")) + "\n").encode("utf-8")
+
+payload = build_payload(summary_text)
+if len(payload) > max_bytes:
+    suffix = "...(truncated)"
+    lo, hi = 0, len(summary_text)
+    best = build_payload("")
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        cand = build_payload(summary_text[:mid] + suffix)
+        if len(cand) <= max_bytes:
+            best = cand
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    payload = best
+
+state_dir = os.path.dirname(state_file)
+fd, tmp_path = tempfile.mkstemp(prefix=f".{job}.last.", dir=state_dir)
+try:
+    os.chmod(tmp_path, 0o600)
+    with os.fdopen(fd, "wb") as tf:
+        tf.write(payload)
+        tf.flush()
+        os.fsync(tf.fileno())
+    os.replace(tmp_path, state_file)
+except Exception:
+    if os.path.exists(tmp_path):
+        os.unlink(tmp_path)
+    raise
+
+one_line = " ".join(summary_text.split())
+if len(one_line) > 240:
+    one_line = one_line[:237] + "..."
+log_line = f"{now_iso} job={job} status={status} rc={rc} dur={dur_sec}s conv={conv_id or '-'} summary={one_line}\n"
+
+log_fd = os.open(log_file, os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
+with os.fdopen(log_fd, "a", encoding="utf-8") as lf:
+    lf.write(log_line)
+PY
+
+exit "$RC"

@@ -703,3 +703,288 @@ func TestInstallHooksBackupPreserveAndIdempotency(t *testing.T) {
 		t.Fatalf("corrupt file was clobbered: %q", string(afterBad))
 	}
 }
+
+func TestStatsTelemetryPrivacyPermsAndAllRules(t *testing.T) {
+	home := t.TempDir()
+	stateDir := filepath.Join(t.TempDir(), "custom-state")
+	t.Setenv("AGENT_GUARD_STATE_DIR", stateDir)
+
+	policy := Policy{
+		MergeGatedOrgs:         []string{"acme-org"},
+		MergeBlocksChannelID:   "C01234567",
+		MergeBlocksChannelName: "#merge-blocks",
+		MergeBlocksTTLSec:      900,
+		NoSquashRepos:          []string{"acme-org/monorepo"},
+	}
+	writeTestPolicy(t, home, policy)
+
+	repo := initTempGitRepo(t, "https://user:ghp_CREDENTIAL_SECRET@github.com/acme-org/service.git")
+	if err := os.WriteFile(filepath.Join(repo, "README.md"), []byte("dirty\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	baseTime := time.Unix(1700000000, 0)
+
+	// Allow event must NOT create stats.jsonl or write a record.
+	code, out, errOut := runHookCLI(t, home, "claude", "pre-tool",
+		`{"tool_name":"Bash","tool_input":{"command":"git status"},"cwd":"`+repo+`"}`, baseTime)
+	if code != 0 || out != "" || errOut != "" {
+		t.Fatalf("allow failed: code=%d out=%q err=%q", code, out, errOut)
+	}
+	statsPath := filepath.Join(stateDir, "stats.jsonl")
+	if _, err := os.Stat(statsPath); !os.IsNotExist(err) {
+		t.Fatalf("allow hook must not write stats.jsonl")
+	}
+
+	// Trigger every single deny rule with secret sentinels embedded in commands.
+	secretToken := "SECRET_TOKEN_9f8e7d6c"
+	secretCommit := "TOP_SECRET_COMMIT_BODY"
+	denyCases := []struct {
+		cli      string
+		cmd      string
+		cwd      string
+		wantRule string
+		wantRepo string
+	}{
+		{"claude", `API_KEY=` + secretToken + ` rm -rf "$DIR"`, repo, ruleShellRMVar, "acme-org/service"},
+		{"codex", "cat > /tmp/" + secretToken + ".txt <<'EOF'\n" + secretToken + "\nEOF", repo, ruleShellCatHeredoc, "acme-org/service"},
+		{"agy", `diff -u <(echo ` + secretToken + `) <(echo b)`, repo, ruleShellProcSubst, "acme-org/service"},
+		{"claude", `pkill -f ` + secretToken, "/tmp", ruleShellPkillF, ""},
+		{"codex", `bash -c 'echo ` + secretToken + ` | wc -l'`, "/tmp", ruleShellNestedBashC, ""},
+		{"agy", `git reset --hard HEAD`, repo, ruleGitResetHardDirty, "acme-org/service"},
+		{"claude", "git commit -m '" + secretCommit + " \u2014 bad'", repo, ruleTextEmDash, "acme-org/service"},
+		{"claude", `gh pr merge 42 -R acme-org/service --merge`, "/tmp", ruleMergeBlocksGate, "acme-org/service"},
+		{"codex", `gh pr merge 10 -R acme-org/monorepo --squash`, "/tmp", ruleMergeNoSquash, "acme-org/monorepo"},
+	}
+
+	for i, tc := range denyCases {
+		ts := baseTime.Add(time.Duration(i+1) * time.Minute)
+		var payload []byte
+		if tc.cli == "agy" {
+			payload, _ = json.Marshal(map[string]any{
+				"toolCall": map[string]any{
+					"name": "run_command",
+					"args": map[string]any{"CommandLine": tc.cmd},
+				},
+				"cwd": tc.cwd,
+			})
+		} else {
+			payload, _ = json.Marshal(map[string]any{
+				"tool_name":  "Bash",
+				"tool_input": map[string]any{"command": tc.cmd},
+				"cwd":        tc.cwd,
+			})
+		}
+		code, _, _ := runHookCLI(t, home, tc.cli, "pre-tool", string(payload), ts)
+		if code != 0 {
+			t.Fatalf("case %s exited %d", tc.wantRule, code)
+		}
+	}
+
+	// Trigger PostToolUse stamp + manual stamp.
+	postTS := baseTime.Add(20 * time.Minute)
+	postPayload, _ := json.Marshal(map[string]any{
+		"toolCall": map[string]any{
+			"name": "call_mcp_tool",
+			"args": map[string]any{
+				"ServerName": "slack",
+				"ToolName":   "slack_read_channel",
+				"Arguments":  map[string]any{"channel_id": "C01234567", "note": secretToken},
+			},
+		},
+		"cwd": repo,
+	})
+	code, _, _ = runHookCLI(t, home, "agy", "post-tool", string(postPayload), postTS)
+	if code != 0 {
+		t.Fatalf("post-tool failed: code=%d", code)
+	}
+
+	manualTS := baseTime.Add(25 * time.Minute)
+	var stdout, stderr bytes.Buffer
+	code = run([]string{"stamp", "merge-blocks", "--ttl", "10m"}, strings.NewReader(""), &stdout, &stderr, home, func() time.Time { return manualTS })
+	if code != 0 {
+		t.Fatalf("manual stamp failed: code=%d err=%s", code, stderr.String())
+	}
+
+	// Verify 0600 file permissions.
+	info, err := os.Stat(statsPath)
+	if err != nil {
+		t.Fatalf("stat stats.jsonl: %v", err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("stats.jsonl perm=%04o, want 0600", perm)
+	}
+
+	// Verify zero secret / command / credential leakage anywhere in stats.jsonl.
+	rawBytes, err := os.ReadFile(statsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawText := string(rawBytes)
+	for _, forbidden := range []string{secretToken, secretCommit, "ghp_CREDENTIAL_SECRET", "pkill -f", "reset --hard", "git commit", "gh pr merge", "rm -rf", "C01234567", "API_KEY"} {
+		if strings.Contains(rawText, forbidden) {
+			t.Fatalf("stats.jsonl leaked forbidden string %q:\n%s", forbidden, rawText)
+		}
+	}
+
+	// Verify exact 6-field schema and expected rule IDs.
+	lines := strings.Split(strings.TrimSpace(rawText), "\n")
+	if len(lines) != len(denyCases)+2 {
+		t.Fatalf("got %d JSONL lines, want %d", len(lines), len(denyCases)+2)
+	}
+	allowedKeys := map[string]bool{"ts": true, "cli": true, "event": true, "decision": true, "rule": true, "repo": true}
+	for idx, line := range lines {
+		var obj map[string]any
+		if err := json.Unmarshal([]byte(line), &obj); err != nil {
+			t.Fatalf("line %d invalid json: %v", idx, err)
+		}
+		if len(obj) != len(allowedKeys) {
+			t.Fatalf("line %d has %d fields (%v), want exact 6 fields", idx, len(obj), obj)
+		}
+		for k := range obj {
+			if !allowedKeys[k] {
+				t.Fatalf("line %d unexpected field %q", idx, k)
+			}
+		}
+	}
+
+	records, err := ReadStatsRecords(statsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, tc := range denyCases {
+		rec := records[i]
+		if rec.CLI != tc.cli || rec.Event != EventPreTool || rec.Decision != statsDecisionDeny || rec.Rule != tc.wantRule || rec.Repo != tc.wantRepo {
+			t.Fatalf("record %d mismatch: got %+v, want cli=%s rule=%s repo=%s", i, rec, tc.cli, tc.wantRule, tc.wantRepo)
+		}
+	}
+	postRec := records[len(denyCases)]
+	if postRec.CLI != "agy" || postRec.Event != EventPostTool || postRec.Decision != statsDecisionStamp || postRec.Rule != ruleMergeBlocksStamp || postRec.Repo != "acme-org/service" {
+		t.Fatalf("post-tool stamp record mismatch: %+v", postRec)
+	}
+	manualRec := records[len(denyCases)+1]
+	if manualRec.CLI != statsCLIManual || manualRec.Event != statsEventStamp || manualRec.Decision != statsDecisionStamp || manualRec.Rule != ruleMergeBlocksStamp {
+		t.Fatalf("manual stamp record mismatch: %+v", manualRec)
+	}
+}
+
+func TestStatsCommandFilteringAndOutput(t *testing.T) {
+	home := t.TempDir()
+	stateDir := filepath.Join(t.TempDir(), "state")
+	t.Setenv("AGENT_GUARD_STATE_DIR", stateDir)
+	statsPath := filepath.Join(stateDir, "stats.jsonl")
+
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+
+	// Missing stats file returns clean empty JSON and table with exit 0.
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"stats", "--json"}, strings.NewReader(""), &stdout, &stderr, home, func() time.Time { return now })
+	if code != 0 {
+		t.Fatalf("empty stats --json failed: code=%d err=%s", code, stderr.String())
+	}
+	var emptySummary StatsSummary
+	if err := json.Unmarshal(stdout.Bytes(), &emptySummary); err != nil {
+		t.Fatalf("invalid empty stats json: %v\n%s", err, stdout.String())
+	}
+	if emptySummary.Total != 0 || emptySummary.ByRule == nil || emptySummary.Events == nil {
+		t.Fatalf("unexpected empty summary: %+v", emptySummary)
+	}
+
+	// Seed events across 40d, 10d, 3d, and 2h ago.
+	seed := []StatsRecord{
+		{TS: now.Add(-40 * 24 * time.Hour).Unix(), CLI: "claude", Event: "pre-tool", Decision: "deny", Rule: ruleShellRMVar, Repo: "acme/old"},
+		{TS: now.Add(-10 * 24 * time.Hour).Unix(), CLI: "codex", Event: "pre-tool", Decision: "deny", Rule: ruleTextEmDash, Repo: "acme/app"},
+		{TS: now.Add(-3 * 24 * time.Hour).Unix(), CLI: "agy", Event: "post-tool", Decision: "stamp", Rule: ruleMergeBlocksStamp, Repo: "acme/app"},
+		{TS: now.Add(-2 * time.Hour).Unix(), CLI: "claude", Event: "pre-tool", Decision: "deny", Rule: ruleShellRMVar, Repo: ""},
+	}
+	for _, r := range seed {
+		if err := AppendStatsRecord(statsPath, r); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Verify --since windows via --json.
+	cases := []struct {
+		since      string
+		wantTotal  int
+		wantDenies int
+		wantStamps int
+	}{
+		{"24h", 1, 1, 0},
+		{"7d", 2, 1, 1},
+		{"30d", 3, 2, 1},
+		{"all", 4, 3, 1},
+	}
+	for _, tc := range cases {
+		stdout.Reset()
+		stderr.Reset()
+		code = run([]string{"stats", "--since", tc.since, "--json"}, strings.NewReader(""), &stdout, &stderr, home, func() time.Time { return now })
+		if code != 0 {
+			t.Fatalf("stats --since %s --json failed: code=%d err=%s", tc.since, code, stderr.String())
+		}
+		var sum StatsSummary
+		if err := json.Unmarshal(stdout.Bytes(), &sum); err != nil {
+			t.Fatalf("stats --since %s invalid json: %v", tc.since, err)
+		}
+		if sum.Total != tc.wantTotal || sum.Denies != tc.wantDenies || sum.Stamps != tc.wantStamps {
+			t.Fatalf("since=%s: got total=%d denies=%d stamps=%d, want %d/%d/%d",
+				tc.since, sum.Total, sum.Denies, sum.Stamps, tc.wantTotal, tc.wantDenies, tc.wantStamps)
+		}
+	}
+
+	// Verify table output renders grouped sections.
+	stdout.Reset()
+	stderr.Reset()
+	code = run([]string{"stats", "--since", "all"}, strings.NewReader(""), &stdout, &stderr, home, func() time.Time { return now })
+	if code != 0 {
+		t.Fatalf("stats table failed: code=%d err=%s", code, stderr.String())
+	}
+	table := stdout.String()
+	for _, want := range []string{"BY RULE", "BY CLI", "BY REPO", ruleShellRMVar, ruleMergeBlocksStamp, "acme/app", "(none)"} {
+		if !strings.Contains(table, want) {
+			t.Fatalf("stats table missing %q:\n%s", want, table)
+		}
+	}
+
+	// Invalid --since returns exit 2.
+	stdout.Reset()
+	stderr.Reset()
+	code = run([]string{"stats", "--since", "bogus"}, strings.NewReader(""), &stdout, &stderr, home, func() time.Time { return now })
+	if code != 2 {
+		t.Fatalf("invalid --since: got exit %d, want 2", code)
+	}
+}
+
+func TestStatsFailOpenOnUnwritableStateDir(t *testing.T) {
+	home := t.TempDir()
+	// Point AGENT_GUARD_STATE_DIR to a regular file so MkdirAll/OpenFile fails even as root.
+	blockerFile := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(blockerFile, []byte("block"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AGENT_GUARD_STATE_DIR", blockerFile)
+
+	now := time.Unix(1700000000, 0)
+	code, out, errOut := runHookCLI(t, home, "agy", "pre-tool",
+		`{"toolCall":{"name":"run_command","args":{"CommandLine":"pkill -f demo"}},"cwd":"/tmp"}`, now)
+	if code != 0 {
+		t.Fatalf("unwritable state dir broke hook exit code: got %d, want 0", code)
+	}
+	var resp agyDecisionOutput
+	if err := json.Unmarshal([]byte(out), &resp); err != nil {
+		t.Fatalf("unwritable state dir broke hook stdout JSON %q: %v", out, err)
+	}
+	if resp.Decision != "deny" || resp.Reason != denyReasonPkillFull {
+		t.Fatalf("unexpected deny response under unwritable state dir: %+v", resp)
+	}
+	if !strings.Contains(errOut, "write stats") {
+		t.Fatalf("expected fail-open warning on stderr, got %q", errOut)
+	}
+
+	// Manual stamp must also succeed even when stats dir is unwritable.
+	var stdout, stderr bytes.Buffer
+	code = run([]string{"stamp", "merge-blocks"}, strings.NewReader(""), &stdout, &stderr, home, func() time.Time { return now })
+	if code != 0 {
+		t.Fatalf("manual stamp should fail-open on unwritable stats dir, got code=%d err=%s", code, stderr.String())
+	}
+}

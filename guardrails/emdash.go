@@ -131,7 +131,7 @@ func checkGitCommitEmDash(ctx *EvalContext, gitArgs []*syntax.Word, stmt *syntax
 
 	for _, msg := range messages {
 		if hasAuthoredEmDash(msg, true) {
-			return denyDecision(denyReasonEmDash)
+			return denyDecisionWithRepo(ruleTextEmDash, denyReasonEmDash, resolveRepoFast(effectiveDir))
 		}
 	}
 	return allowDecision()
@@ -223,7 +223,16 @@ func checkGHEmDash(ctx *EvalContext, ghArgs []*syntax.Word, stmt *syntax.Stmt) D
 
 	for _, t := range texts {
 		if hasAuthoredEmDash(t, false) {
-			return denyDecision(denyReasonEmDash)
+			repo := ""
+			if repoArg := extractGHRepoFlag(subArgs); repoArg != "" {
+				if o, r := parseOwnerRepo(repoArg); o != "" && r != "" {
+					repo = o + "/" + r
+				}
+			}
+			if repo == "" {
+				repo = resolveRepoFast(baseDir)
+			}
+			return denyDecisionWithRepo(ruleTextEmDash, denyReasonEmDash, repo)
 		}
 	}
 	return allowDecision()

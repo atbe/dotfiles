@@ -1,0 +1,27 @@
+# Generic systemd user template timer for fresh-session AGY cron jobs.
+#
+# Install:
+#   mkdir -p ~/.config/systemd/user
+#   command cp -f scripts/agy-cron-template.timer ~/.config/systemd/user/agy-cron@.timer
+#   systemctl --user daemon-reload
+#
+# Per-job schedule override (recommended):
+#   mkdir -p ~/.config/systemd/user/agy-cron@<job>.timer.d
+#   Create schedule.conf containing:
+#     [Timer]
+#     OnCalendar=
+#     OnCalendar=*:00:00
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now agy-cron@<job>.timer
+
+[Unit]
+Description=Timer for fresh-session AGY cron job (%i)
+
+[Timer]
+OnCalendar=hourly
+RandomizedDelaySec=60
+Persistent=false
+Unit=agy-cron@%i.service
+
+[Install]
+WantedBy=timers.target
