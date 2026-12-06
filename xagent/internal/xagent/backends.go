@@ -279,17 +279,25 @@ func CheckBackendHealthWithAuth(home string, deep bool, explicitAuthMode string,
 	if agySubOK {
 		agySubNote = "Google OAuth (~/.gemini/antigravity-cli/antigravity-oauth-token)"
 	}
-	if deep && agyFound && agySubOK {
+	// Newer agy builds keep the OAuth token in the OS keyring (macOS Keychain), not in the
+	// token file, so a missing file proves nothing. Ask agy itself: `agy models` lists
+	// Gemini models only when signed in, and prints a sign-in error otherwise.
+	if agyFound && (deep || !agySubOK) {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		cmd := exec.CommandContext(ctx, agyPath, "models")
 		cmd.Env, _ = PrepareChildEnv(os.Environ(), home, 0, 1, "", BackendAgy, AuthSourceSubscription)
 		out, err := cmd.CombinedOutput()
 		cancel()
-		if err == nil && strings.Contains(string(out), "gemini-4-") {
+		switch {
+		case err == nil && strings.Contains(string(out), "gemini-4-"):
+			agySubOK = true
 			agySubNote = "verified (Google OAuth, agy models reachable)"
-		} else if err != nil {
+		case err != nil:
 			agySubOK = false
-			agySubNote = fmt.Sprintf("agy models failed: %v", err)
+			agySubNote = fmt.Sprintf("agy models failed: %v (run: agy)", err)
+		default:
+			agySubOK = false
+			agySubNote = "not signed in to Antigravity (run: agy)"
 		}
 	}
 	agyKeyVars := PresentEnvNames(APIKeyEnvVars(BackendAgy), getenv)
