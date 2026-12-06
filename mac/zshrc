@@ -196,11 +196,6 @@ esac
 # asdf version manager (0.16+ Go rewrite: no asdf.sh, add shims to PATH)
 export PATH="${ASDF_DATA_DIR:-$HOME/.asdf}/shims:$PATH"
 
-# >>> grok installer >>>
-export PATH="$HOME/.grok/bin:$PATH"
-fpath=(~/.grok/completions/zsh $fpath)
-autoload -Uz compinit && compinit -i -C
-# <<< grok installer <<<
 
 # Added by Antigravity
 export PATH="/Users/ibrahimahmed/.antigravity/antigravity/bin:$PATH"
@@ -220,3 +215,9 @@ export PATH="$HOME/.raindrop/bin:$PATH"
 # Terminals we use all support 24-bit color, but COLORTERM is not
 # forwarded over ssh/mosh; advertise it unless the terminal already did.
 export COLORTERM=${COLORTERM:-truecolor}
+
+# >>> grok installer >>>
+export PATH="$HOME/.grok/bin:$PATH"
+fpath=(~/.grok/completions/zsh $fpath)
+autoload -Uz compinit && compinit -i -C
+# <<< grok installer <<<

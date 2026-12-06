@@ -500,6 +500,7 @@ func cmdSetup(args []string) int {
 	installXagent(home, dryRun, col)
 	loadLaunchAgents(repo, home, dryRun, col)
 	buildAgentGuard(repo, home, dryRun, col)
+	reloadRex(dryRun, col)
 
 	if hookRes, err := InstallPreCommitHook(repo, dryRun); err != nil {
 		fmt.Printf("%s(pre-commit hook failed: %v)%s\n", col.warn, err, col.reset)

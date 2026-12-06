@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
@@ -36,6 +37,7 @@ func baseMappings(repo, platform string) []linkMapping {
 		{"global/llm.sh", ".llm.sh"},
 		{"global/k9s/config.yaml", ".config/k9s/config.yaml"},
 		{"global/k9s/views.yaml", ".config/k9s/views.yaml"},
+		{"global/rex/init.lua", ".config/rex/init.lua"},
 	}
 
 	if platform == "mac" {
@@ -317,4 +319,31 @@ func buildAgentGuard(repo, home string, dryRun bool, col colors) {
 		}
 	}
 	fmt.Printf("%s  built agent-guard (+ linux amd64/arm64)%s\n", col.ok, col.reset)
+}
+
+// reloadRex makes a running Rex server re-read ~/.config/rex/init.lua. The
+// server reads its config at startup, so a link created after Rex launched
+// (e.g. a first setup on a new machine) otherwise leaves no custom bindings
+// until Rex restarts. It never starts a server.
+func reloadRex(dryRun bool, col colors) {
+	rexBin, err := exec.LookPath("rex")
+	if err != nil {
+		app := "/Applications/Rex.app/Contents/MacOS/rex"
+		if !fileExists(app) {
+			return
+		}
+		rexBin = app
+	}
+	if dryRun {
+		fmt.Printf("%s plan rex: reload config%s\n", col.ok, col.reset)
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, rexBin, "config", "reload", "--autostart=false", "--timeout", "5s")
+	if err := cmd.Run(); err == nil {
+		fmt.Printf("%s reload rex config%s\n", col.ok, col.reset)
+	} else {
+		fmt.Printf("%s(rex config not reloaded - no running server; it loads on next start)%s\n", col.skip, col.reset)
+	}
 }
