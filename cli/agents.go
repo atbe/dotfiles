@@ -42,6 +42,10 @@ func ProfileAiDocsDir(repo, profile string) string {
 	return filepath.Join(repo, "agents", profile, "ai-docs")
 }
 
+func ProfileGuardrailsFile(repo, profile string) string {
+	return filepath.Join(repo, "agents", profile, "guardrails.json")
+}
+
 func EncryptedPath(repo, profile string) string {
 	return filepath.Join(repo, "agents", profile+".enc")
 }
