@@ -709,75 +709,83 @@ func FormatStatsCard(r StatsReport, share bool, color bool) string {
 
 // RenderStatsSVG generates a crisp, shareable dark-mode SVG scorecard with zero PII.
 func RenderStatsSVG(r StatsReport) string {
+	const (
+		sansFont = "-apple-system, BlinkMacSystemFont, 'Inter', 'Helvetica Neue', 'Liberation Sans', Arial, sans-serif"
+		monoFont = "'SFMono-Regular', ui-monospace, Menlo, 'Liberation Mono', 'DejaVu Sans Mono', monospace"
+	)
 	var b bytes.Buffer
 	b.WriteString(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 360" width="760" height="360" role="img" aria-label="xagent local delegation stats scorecard">`)
 	b.WriteString("\n")
-	b.WriteString(`  <defs>
-    <linearGradient id="st-bg" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#0b1020"/>
-      <stop offset="100%" stop-color="#0f172a"/>
-    </linearGradient>
-    <linearGradient id="st-bar" x1="0%" y1="0%" x2="100%" y2="0%">
-      <stop offset="0%" stop-color="#f59e0b"/>
-      <stop offset="50%" stop-color="#10b981"/>
-      <stop offset="100%" stop-color="#38bdf8"/>
-    </linearGradient>
-  </defs>
-  <rect width="760" height="360" rx="18" fill="url(#st-bg)" stroke="#1e293b" stroke-width="2"/>
+	b.WriteString(`  <rect x="0.5" y="0.5" width="759" height="359" rx="12" fill="#09090b" stroke="#27272a" stroke-width="1"/>
+  <line x1="28" y1="56" x2="732" y2="56" stroke="#1f1f23" stroke-width="1"/>
 `)
-	fmt.Fprintf(&b, `  <text x="28" y="42" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="22" font-weight="800">xagent</text>
-  <text x="122" y="42" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="16" font-weight="500">Cross-Model Delegation Scorecard</text>
-  <rect x="614" y="22" width="118" height="26" rx="13" fill="#131c2e" stroke="#334155"/>
-  <text x="673" y="39" text-anchor="middle" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">%s</text>
-  <rect x="28" y="54" width="704" height="3" rx="1.5" fill="url(#st-bar)"/>
-`, html.EscapeString(r.Window))
+	fmt.Fprintf(&b, `  <!-- Minimal routed-X mark -->
+  <line x1="28" y1="26" x2="40" y2="38" stroke="#fafafa" stroke-width="2" stroke-linecap="square"/>
+  <line x1="28" y1="38" x2="32.2" y2="33.8" stroke="#a1a1aa" stroke-width="2" stroke-linecap="square"/>
+  <line x1="35.8" y1="30.2" x2="40" y2="26" stroke="#a1a1aa" stroke-width="2" stroke-linecap="square"/>
+  <text x="52" y="38" fill="#fafafa" font-family="%s" font-size="18" font-weight="700" letter-spacing="-0.5">xagent</text>
+  <text x="128" y="38" fill="#3f3f46" font-family="%s" font-size="14">/</text>
+  <text x="142" y="38" fill="#a1a1aa" font-family="%s" font-size="13.5" font-weight="500">Delegation Scorecard</text>
+  <rect x="618" y="21" width="114" height="24" rx="5" fill="#111114" stroke="#27272a" stroke-width="1"/>
+  <text x="675" y="37" text-anchor="middle" fill="#a1a1aa" font-family="%s" font-size="10.5" font-weight="500">%s</text>
+`, monoFont, monoFont, sansFont, monoFont, html.EscapeString(r.Window))
 
-	// 4 KPI tiles
+	// 4 KPI tiles (monochrome hierarchy + single restrained emerald dot on subscription auth)
 	type tile struct {
-		label, val, sub, color string
+		label, val, sub string
+		verifiedDot     bool
 	}
 	tiles := []tile{
-		{"DELEGATIONS", strconv.Itoa(r.TotalRuns), fmt.Sprintf("%.1f%% passed", r.SuccessRatePct), "#38bdf8"},
-		{"SUBSCRIPTION", fmt.Sprintf("%.0f%%", r.SubscriptionSharePct), fmt.Sprintf("%d API keys stripped", r.TotalEnvVarsStripped), "#10b981"},
-		{"CROSS-FAMILY", fmt.Sprintf("%.0f%%", r.CrossFamilySharePct), fmt.Sprintf("%d fanout · %d WT", r.FanoutRuns, r.WorktreeRuns), "#f59e0b"},
-		{"P50 / P90", formatDurationMS(r.P50DurationMS), fmt.Sprintf("p90 %s · %s tok", formatDurationMS(r.P90DurationMS), formatCompactInt(r.EstimatedTotalTokens)), "#a78bfa"},
+		{"DELEGATIONS", strconv.Itoa(r.TotalRuns), fmt.Sprintf("%.1f%% passed", r.SuccessRatePct), false},
+		{"SUBSCRIPTION", fmt.Sprintf("%.0f%%", r.SubscriptionSharePct), fmt.Sprintf("%d API keys stripped", r.TotalEnvVarsStripped), true},
+		{"CROSS-FAMILY", fmt.Sprintf("%.0f%%", r.CrossFamilySharePct), fmt.Sprintf("%d fanout · %d WT", r.FanoutRuns, r.WorktreeRuns), false},
+		{"P50 / P90", formatDurationMS(r.P50DurationMS), fmt.Sprintf("p90 %s · %s tok", formatDurationMS(r.P90DurationMS), formatCompactInt(r.EstimatedTotalTokens)), false},
 	}
 	for i, t := range tiles {
 		x := 28 + i*180
-		fmt.Fprintf(&b, `  <rect x="%d" y="72" width="166" height="78" rx="12" fill="#131c2e" stroke="#293548"/>
-  <text x="%d" y="93" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="10" font-weight="700" letter-spacing="0.8">%s</text>
-  <text x="%d" y="122" fill="%s" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="22" font-weight="800">%s</text>
-  <text x="%d" y="140" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10">%s</text>
-`, x, x+14, t.label, x+14, t.color, html.EscapeString(t.val), x+14, html.EscapeString(t.sub))
+		fmt.Fprintf(&b, `  <rect x="%d" y="72" width="166" height="78" rx="8" fill="#111114" stroke="#27272a" stroke-width="1"/>
+`, x)
+		if t.verifiedDot {
+			fmt.Fprintf(&b, `  <circle cx="%d" cy="89.5" r="3" fill="#10b981"/>
+  <text x="%d" y="93" fill="#71717a" font-family="%s" font-size="9.5" font-weight="600" letter-spacing="0.8">%s</text>
+`, x+17, x+25, monoFont, t.label)
+		} else {
+			fmt.Fprintf(&b, `  <text x="%d" y="93" fill="#71717a" font-family="%s" font-size="9.5" font-weight="600" letter-spacing="0.8">%s</text>
+`, x+14, monoFont, t.label)
+		}
+		fmt.Fprintf(&b, `  <text x="%d" y="121" fill="#fafafa" font-family="%s" font-size="22" font-weight="700" letter-spacing="-0.5">%s</text>
+  <text x="%d" y="139" fill="#a1a1aa" font-family="%s" font-size="9.8">%s</text>
+`, x+14, monoFont, html.EscapeString(t.val), x+14, monoFont, html.EscapeString(t.sub))
 	}
 
 	// Left panel: Top Models bars
-	b.WriteString(`  <rect x="28" y="166" width="344" height="150" rx="12" fill="#131c2e" stroke="#293548"/>
-  <text x="44" y="188" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" letter-spacing="0.8">TOP MODELS</text>
-`)
+	fmt.Fprintf(&b, `  <rect x="28" y="166" width="344" height="150" rx="8" fill="#111114" stroke="#27272a" stroke-width="1"/>
+  <text x="44" y="188" fill="#71717a" font-family="%s" font-size="9.5" font-weight="600" letter-spacing="0.8">TOP MODELS</text>
+`, monoFont)
 	maxMod := 1
 	if len(r.ByModel) > 0 && r.ByModel[0].Runs > 0 {
 		maxMod = r.ByModel[0].Runs
 	}
+	modelShades := []string{"#f4f4f5", "#a1a1aa", "#71717a", "#52525b"}
 	for i := 0; i < len(r.ByModel) && i < 4; i++ {
 		g := r.ByModel[i]
-		y := 212 + i*26
+		y := 213 + i*26
 		barW := int(math.Round(120.0 * float64(g.Runs) / float64(maxMod)))
 		if barW < 6 {
 			barW = 6
 		}
-		fill := familyHex(g.Family)
-		fmt.Fprintf(&b, `  <text x="44" y="%d" fill="#e2e8f0" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">%s</text>
-  <rect x="196" y="%d" width="120" height="10" rx="5" fill="#1e293b"/>
-  <rect x="196" y="%d" width="%d" height="10" rx="5" fill="%s"/>
-  <text x="356" y="%d" text-anchor="end" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">%d</text>
-`, y, html.EscapeString(truncateRunes(g.Name, 18)), y-9, y-9, barW, fill, y, g.Runs)
+		fill := modelShades[i]
+		fmt.Fprintf(&b, `  <text x="44" y="%d" fill="#e4e4e7" font-family="%s" font-size="11">%s</text>
+  <rect x="196" y="%d" width="120" height="8" rx="2" fill="#1c1c21"/>
+  <rect x="196" y="%d" width="%d" height="8" rx="2" fill="%s"/>
+  <text x="356" y="%d" text-anchor="end" fill="#a1a1aa" font-family="%s" font-size="11">%d</text>
+`, y, monoFont, html.EscapeString(truncateRunes(g.Name, 18)), y-8, y-8, barW, fill, y, monoFont, g.Runs)
 	}
 
 	// Right panel: 14-day activity bar chart
-	b.WriteString(`  <rect x="388" y="166" width="344" height="150" rx="12" fill="#131c2e" stroke="#293548"/>
-  <text x="404" y="188" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" letter-spacing="0.8">14-DAY ACTIVITY</text>
-`)
+	fmt.Fprintf(&b, `  <rect x="388" y="166" width="344" height="150" rx="8" fill="#111114" stroke="#27272a" stroke-width="1"/>
+  <text x="404" y="188" fill="#71717a" font-family="%s" font-size="9.5" font-weight="600" letter-spacing="0.8">14-DAY ACTIVITY</text>
+`, monoFont)
 	maxDay := 1
 	for _, d := range r.DailyActivity {
 		if d.Runs > maxDay {
@@ -785,27 +793,27 @@ func RenderStatsSVG(r StatsReport) string {
 		}
 	}
 	for i, d := range r.DailyActivity {
-		x := 406 + i*22
-		h := 4
-		fill := "#1e293b"
+		x := 410 + i*22
+		h := 3
+		fill := "#1c1c21"
 		if d.Runs > 0 {
 			h = int(math.Round(76.0 * float64(d.Runs) / float64(maxDay)))
 			if h < 10 {
 				h = 10
 			}
-			fill = "#38bdf8"
+			fill = "#e4e4e7"
 		}
 		y := 286 - h
-		fmt.Fprintf(&b, `  <rect x="%d" y="%d" width="14" height="%d" rx="4" fill="%s"/>
+		fmt.Fprintf(&b, `  <rect x="%d" y="%d" width="14" height="%d" rx="2" fill="%s"/>
 `, x, y, h, fill)
 	}
-	fmt.Fprintf(&b, `  <text x="406" y="304" fill="#64748b" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10">streak: %dd (best %dd) · active days: %d</text>
-`, r.CurrentStreakDays, r.LongestStreakDays, r.ActiveDays)
+	fmt.Fprintf(&b, `  <text x="410" y="304" fill="#71717a" font-family="%s" font-size="10">streak: %dd (best %dd) · active days: %d</text>
+`, monoFont, r.CurrentStreakDays, r.LongestStreakDays, r.ActiveDays)
 
 	// Footer
-	b.WriteString(`  <text x="28" y="340" fill="#64748b" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">github.com/atbe/xagent  ·  100% local analytics  ·  zero telemetry</text>
+	fmt.Fprintf(&b, `  <text x="28" y="340" fill="#71717a" font-family="%s" font-size="10">github.com/atbe/xagent&#160;&#160;·&#160;&#160;100%% local analytics&#160;&#160;·&#160;&#160;zero telemetry</text>
 </svg>
-`)
+`, monoFont)
 	return b.String()
 }
 
@@ -903,19 +911,6 @@ func familyANSI(f Family, amber, green, cyan string) string {
 		return cyan
 	default:
 		return cyan
-	}
-}
-
-func familyHex(f Family) string {
-	switch f {
-	case FamilyAnthropic:
-		return "#f59e0b"
-	case FamilyOpenAI:
-		return "#10b981"
-	case FamilyGoogle:
-		return "#38bdf8"
-	default:
-		return "#a78bfa"
 	}
 }
 
