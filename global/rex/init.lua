@@ -1,4 +1,4 @@
--- Rex config, migrated from ~/.tmux.conf (prefix ctrl+a) and Ghostty config.ghostty.
+-- Rex config, migrated from ~/.tmux.conf (prefix ctrl+a), Ghostty config.ghostty, and iTerm2.
 -- Canonical copy: ~/dotfiles/global/rex/init.lua (symlinked to ~/.config/rex/init.lua).
 
 -- tmux: prefix ctrl+a
@@ -13,3 +13,10 @@ rex.bind("ctrl+a>a", "pane.send_key", { key = "ctrl+a" })
 
 -- Ghostty
 rex.bind("cmd+r", "client.config.reload")
+
+-- iTerm2
+rex.bind("shift+enter", "pane.send_key", { key = "ctrl+j" })
+rex.bind("cmd+left", "pane.send_key", { key = "ctrl+a" })
+rex.bind("cmd+right", "pane.send_key", { key = "ctrl+e" })
+rex.bind("delete", "pane.send_key", { key = "ctrl+d" })
+rex.bind("cmd+backspace", "pane.send_key", { key = "ctrl+u" })
