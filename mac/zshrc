@@ -20,6 +20,8 @@ autoload predict-on
 # without it they tee to /completions/_docker and error on every shell start
 export ZSH_CACHE_DIR="${ZSH_CACHE_DIR:-$HOME/.cache/oh-my-zsh}"
 mkdir -p "$ZSH_CACHE_DIR/completions"
+# compinit must run before antidote loads oh-my-zsh plugins (they call compdef)
+autoload -Uz compinit && compinit -i  # -i: shared-admin Homebrew completion dirs are group-writable (trusted)
 [ -f /opt/homebrew/opt/antidote/share/antidote/antidote.zsh ] && {
     source /opt/homebrew/opt/antidote/share/antidote/antidote.zsh
     antidote load ${ZDOTDIR:-$HOME}/.zsh_plugins
@@ -162,7 +164,7 @@ fi
 # The following lines have been added by Docker Desktop to enable Docker CLI completions.
 fpath=("$HOME/.docker/completions" $fpath)
 autoload -Uz compinit
-compinit
+compinit -i
 # End of Docker CLI completions
 export PATH="$PATH:$HOME/.cache/lm-studio/bin"
 
@@ -197,7 +199,7 @@ export PATH="${ASDF_DATA_DIR:-$HOME/.asdf}/shims:$PATH"
 # >>> grok installer >>>
 export PATH="$HOME/.grok/bin:$PATH"
 fpath=(~/.grok/completions/zsh $fpath)
-autoload -Uz compinit && compinit -C
+autoload -Uz compinit && compinit -i -C
 # <<< grok installer <<<
 
 # Added by Antigravity
