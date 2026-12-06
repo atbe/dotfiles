@@ -36,6 +36,7 @@ func baseMappings(repo, platform string) []linkMapping {
 		{"global/llm.sh", ".llm.sh"},
 		{"global/k9s/config.yaml", ".config/k9s/config.yaml"},
 		{"global/k9s/views.yaml", ".config/k9s/views.yaml"},
+		{"global/rex/init.lua", ".config/rex/init.lua"},
 	}
 
 	if platform == "mac" {
