@@ -374,11 +374,27 @@ func buildRexResume(repo, home string, dryRun bool, col colors) {
 	fmt.Printf("%s  built rex-resume (+ linux amd64/arm64)%s\n", col.ok, col.reset)
 }
 
-func installRexResume(home string, dryRun bool, col colors) {
-	if _, err := exec.LookPath("rex"); err != nil {
-		if !fileExists("/Applications/Rex.app/Contents/MacOS/rex") {
-			return
+func findRexCLI(home string) string {
+	if p, err := exec.LookPath("rex"); err == nil {
+		return p
+	}
+	// On macOS, /Applications/Rex.app/Contents/MacOS/Rex is the GUI app (case-insensitive APFS
+	// would match "rex" to it and launch duplicate GUI windows). Use the CLI binary inside
+	// Rex Server.app / Rex Server.rex instead.
+	for _, cand := range []string{
+		filepath.Join(home, "Library", "Application Support", "com.superlogical.rex", "RexServer", "Versions", "Current", "Rex Server.app", "Contents", "MacOS", "rex"),
+		"/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex",
+	} {
+		if fileExists(cand) {
+			return cand
 		}
+	}
+	return ""
+}
+
+func installRexResume(home string, dryRun bool, col colors) {
+	if findRexCLI(home) == "" {
+		return
 	}
 	bin := filepath.Join(home, ".local", "bin", "rex-resume")
 	if dryRun {
@@ -402,14 +418,10 @@ func installRexResume(home string, dryRun bool, col colors) {
 // server reads its config at startup, so a link created after Rex launched
 // (e.g. a first setup on a new machine) otherwise leaves no custom bindings
 // until Rex restarts. It never starts a server.
-func reloadRex(dryRun bool, col colors) {
-	rexBin, err := exec.LookPath("rex")
-	if err != nil {
-		app := "/Applications/Rex.app/Contents/MacOS/rex"
-		if !fileExists(app) {
-			return
-		}
-		rexBin = app
+func reloadRex(home string, dryRun bool, col colors) {
+	rexBin := findRexCLI(home)
+	if rexBin == "" {
+		return
 	}
 	if dryRun {
 		fmt.Printf("%s plan rex: reload config%s\n", col.ok, col.reset)

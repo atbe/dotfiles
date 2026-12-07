@@ -34,13 +34,15 @@ func findRexBinary() string {
 	if p, err := exec.LookPath("rex"); err == nil {
 		return p
 	}
+	home := homeDir()
 	for _, cand := range []string{
 		"/usr/bin/rex",
 		"/usr/local/bin/rex",
 		"/opt/homebrew/bin/rex",
 		"/home/linuxbrew/.linuxbrew/bin/rex",
-		"/Applications/Rex.app/Contents/MacOS/rex",
-		filepath.Join(homeDir(), ".local", "bin", "rex"),
+		filepath.Join(home, "Library", "Application Support", "com.superlogical.rex", "RexServer", "Versions", "Current", "Rex Server.app", "Contents", "MacOS", "rex"),
+		"/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex",
+		filepath.Join(home, ".local", "bin", "rex"),
 	} {
 		if info, err := os.Stat(cand); err == nil && !info.IsDir() {
 			return cand

@@ -17,8 +17,8 @@ import (
 // TestIsolatedRexRebootE2E proves end-to-end crash/reboot restoration against a real
 // isolated Rex server (separate unix socket + state dir, never touching live user Rex).
 func TestIsolatedRexRebootE2E(t *testing.T) {
-	if runtime.GOOS != "linux" {
-		t.Skip("isolated rex e2e test runs on linux")
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("isolated rex e2e test runs on linux and darwin")
 	}
 	rexBin := findRexBinary()
 	if rexBin == "" {
