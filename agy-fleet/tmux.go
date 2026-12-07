@@ -258,7 +258,7 @@ func agyPanes() []pane {
 // paneRootPID dynamically resolves the current root PID of a tmux pane or rex block.
 func paneRootPID(p pane) int {
 	if p.source == muxRex {
-		_, root := rexBlockAgyPID(p.id, snapshotProc())
+		_, root := rexBlockAgyPID(p.sessionID, p.id, snapshotProc())
 		return root
 	}
 	return tmuxPanePID(p.id)
@@ -268,7 +268,7 @@ func paneRootPID(p pane) int {
 func paneAgyPID(p pane) int {
 	pt := snapshotProc()
 	if p.source == muxRex {
-		pid, _ := rexBlockAgyPID(p.id, pt)
+		pid, _ := rexBlockAgyPID(p.sessionID, p.id, pt)
 		return pid
 	}
 	return findAgyInTree(tmuxPanePID(p.id), pt)
@@ -277,7 +277,7 @@ func paneAgyPID(p pane) int {
 // capturePane returns the captured terminal screen for p.
 func capturePane(p pane) string {
 	if p.source == muxRex {
-		out, err := rexRunner(rexCaptureArgs(p.id)...)
+		out, err := rexRunner(rexCaptureArgs(p.sessionID, p.id)...)
 		if err != nil {
 			return ""
 		}
@@ -289,7 +289,7 @@ func capturePane(p pane) string {
 // sendText sends literal text to p without pressing Enter.
 func sendText(p pane, text string) error {
 	if p.source == muxRex {
-		_, err := rexRunner(rexSendArgs(p.id, text)...)
+		_, err := rexRunner(rexSendArgs(p.sessionID, p.id, text)...)
 		return err
 	}
 	return exec.Command("tmux", tmuxSendTextArgs(p.id, text)...).Run()
@@ -298,7 +298,7 @@ func sendText(p pane, text string) error {
 // sendKey sends a single key name (e.g. "Enter", "C-c") to p.
 func sendKey(p pane, key string) error {
 	if p.source == muxRex {
-		_, err := rexRunner(rexSendKeyArgs(p.id, normalizeRexKey(key))...)
+		_, err := rexRunner(rexSendKeyArgs(p.sessionID, p.id, normalizeRexKey(key))...)
 		return err
 	}
 	return exec.Command("tmux", tmuxSendKeyArgs(p.id, key)...).Run()
@@ -306,8 +306,13 @@ func sendKey(p pane, key string) error {
 
 // sendLine types text into p and presses Enter.
 func sendLine(p pane, text string) {
-	_ = sendText(p, text)
-	_ = sendKey(p, "Enter")
+	if err := sendText(p, text); err != nil {
+		say("warn  %s: send failed: %v", p.name, err)
+		return
+	}
+	if err := sendKey(p, "Enter"); err != nil {
+		say("warn  %s: enter failed: %v", p.name, err)
+	}
 }
 
 // strayAgyFrom lists this user's agy PIDs from pt that are not in trackedPIDs.

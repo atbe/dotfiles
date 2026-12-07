@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -307,7 +308,7 @@ func TestRexAgyPanesMockRunnerAndGracefulFallback(t *testing.T) {
 				{"block_id":"block:01a2-c33679","creator_name":"com.superlogical.terminal","flavor":"com.superlogical.terminal.shell","window_id":"window:01a2-d973cc"},
 				{"block_id":"block:01a2-fs0001","creator_name":"com.superlogical.fs","flavor":"com.superlogical.fs","window_id":""}
 			]}`), nil
-		case "block call -b block:01a2-c33679 process":
+		case "block call -b block:01a2-c33679 -s session:01a2-ab977c process":
 			return []byte(`{"child":{"pid":700,"name":"zsh"},"foreground":{"pid":701,"name":"antigravity"}}`), nil
 		default:
 			return nil, fmt.Errorf("unexpected rex args: %s", joined)
@@ -440,14 +441,18 @@ func TestParityRexStaleSessionAttribution(t *testing.T) {
 }
 
 func TestRexCaptureSendAndSendKeyCommands(t *testing.T) {
-	if got := rexCaptureArgs("block:abc"); !reflect.DeepEqual(got, []string{"--autostart=false", "capture", "-b", "block:abc", "--unwrap", "--trim"}) {
+	// Rex resolves -b only in the default session: every block call must carry -s.
+	if got := rexCaptureArgs("session:s1", "block:abc"); !reflect.DeepEqual(got, []string{"--autostart=false", "capture", "-b", "block:abc", "-s", "session:s1", "--unwrap", "--trim"}) {
 		t.Fatalf("rexCaptureArgs = %q", got)
 	}
-	if got := rexSendArgs("block:abc", "-dash-prefixed text"); !reflect.DeepEqual(got, []string{"--autostart=false", "send", "-b", "block:abc", "--", "-dash-prefixed text"}) {
+	if got := rexSendArgs("session:s1", "block:abc", "-dash-prefixed text"); !reflect.DeepEqual(got, []string{"--autostart=false", "send", "-b", "block:abc", "-s", "session:s1", "--", "-dash-prefixed text"}) {
 		t.Fatalf("rexSendArgs = %q", got)
 	}
-	if got := rexSendKeyArgs("block:abc", "enter"); !reflect.DeepEqual(got, []string{"--autostart=false", "send-key", "-b", "block:abc", "enter"}) {
+	if got := rexSendKeyArgs("session:s1", "block:abc", "enter"); !reflect.DeepEqual(got, []string{"--autostart=false", "send-key", "-b", "block:abc", "-s", "session:s1", "enter"}) {
 		t.Fatalf("rexSendKeyArgs = %q", got)
+	}
+	if got := rexSendArgs("", "block:abc", "x"); !reflect.DeepEqual(got, []string{"--autostart=false", "send", "-b", "block:abc", "--", "x"}) {
+		t.Fatalf("rexSendArgs without session = %q", got)
 	}
 
 	for _, tc := range []struct{ in, want string }{
@@ -538,5 +543,8 @@ func TestRexLoginAndRootReplaceHelpers(t *testing.T) {
 	}
 	if recorded[1][1] != "new" || recorded[2][1] != "block" || recorded[3][1] != "split" {
 		t.Fatalf("unexpected call sequence: %q", recorded)
+	}
+	if !slices.Contains(recorded[3], "session:s1") || !slices.Contains(recorded[2], "agy-fleet-login") {
+		t.Fatalf("split/resize must be session-scoped: %q", recorded)
 	}
 }

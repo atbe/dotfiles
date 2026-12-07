@@ -25,7 +25,11 @@ func writeLoginTarget(p pane) {
 func readLoginTarget() (pane, bool) {
 	raw := readTrim(filepath.Join(loginHome, loginTargetFile))
 	if src, id, ok := strings.Cut(raw, ":"); ok && id != "" {
-		return pane{source: src, id: id}, true
+		p := pane{source: src, id: id}
+		if src == muxRex {
+			p.sessionID = loginSession
+		}
+		return p, true
 	}
 	return pane{source: muxTmux, id: loginSession}, false
 }
@@ -86,7 +90,7 @@ func hostLoginStart() int {
 			fmt.Println("ERROR cannot start rex login session:", err)
 			return 1
 		}
-		target = pane{source: muxRex, id: blockID}
+		target = pane{source: muxRex, id: blockID, sessionID: loginSession}
 	} else {
 		if err := exec.Command("tmux", "new-session", "-d", "-s", loginSession, "-x", "500", "-y", "60", "-c", loginHome,
 			"env HOME="+shellQuote(loginHome)+" "+shellQuote(agy)).Run(); err != nil {

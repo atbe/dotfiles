@@ -233,7 +233,7 @@ func stopPane(s *session) {
 			newID := rexReplaceRootBlock(s.id, s.sessionID, s.cwd)
 			oldID := s.id
 			syscall.Kill(s.pid, syscall.SIGTERM)
-			rexCloseBlock(oldID)
+			rexCloseBlock(s.sessionID, oldID)
 			if newID != "" {
 				s.id = newID
 				s.rootIsAgy = false

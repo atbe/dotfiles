@@ -34,18 +34,27 @@ func rexArgs(args ...string) []string {
 	return out
 }
 
-func rexCaptureArgs(blockID string) []string {
-	return rexArgs("capture", "-b", blockID, "--unwrap", "--trim")
-}
-
-func rexSendArgs(blockID, text string) []string {
-	return rexArgs("send", "-b", blockID, "--", text)
-}
-
-func rexSendKeyArgs(blockID string, keys ...string) []string {
-	out := rexArgs("send-key", "-b", blockID)
-	out = append(out, keys...)
+// rexBlockArgs builds `rex <cmd...> -b BLOCK [-s SESSION]`. Rex resolves -b only
+// inside the default session, so a block in any other session is "not found"
+// unless its session is passed too.
+func rexBlockArgs(sessionID, blockID string, cmd ...string) []string {
+	out := append(rexArgs(cmd...), "-b", blockID)
+	if sessionID != "" {
+		out = append(out, "-s", sessionID)
+	}
 	return out
+}
+
+func rexCaptureArgs(sessionID, blockID string) []string {
+	return append(rexBlockArgs(sessionID, blockID, "capture"), "--unwrap", "--trim")
+}
+
+func rexSendArgs(sessionID, blockID, text string) []string {
+	return append(rexBlockArgs(sessionID, blockID, "send"), "--", text)
+}
+
+func rexSendKeyArgs(sessionID, blockID string, keys ...string) []string {
+	return append(rexBlockArgs(sessionID, blockID, "send-key"), keys...)
 }
 
 // normalizeRexKey maps common tmux-style key names to Rex's key syntax.
@@ -423,7 +432,7 @@ func rexAgyPanes(pt procTable, excludePIDs map[int]bool) []pane {
 		go func(idx int) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			rawProc, err := rexRunner(rexArgs("block", "call", "-b", cands[idx].blockID, "process")...)
+			rawProc, err := rexRunner(append(rexBlockArgs(cands[idx].sessionID, cands[idx].blockID, "block", "call"), "process")...)
 			if err != nil {
 				return
 			}
@@ -439,11 +448,11 @@ func rexAgyPanes(pt procTable, excludePIDs map[int]bool) []pane {
 }
 
 // rexBlockAgyPID resolves the current agy PID and root PID for one Rex block.
-func rexBlockAgyPID(blockID string, pt procTable) (int, int) {
+func rexBlockAgyPID(sessionID, blockID string, pt procTable) (int, int) {
 	if _, err := rexLookPath("rex"); err != nil {
 		return 0, 0
 	}
-	rawProc, err := rexRunner(rexArgs("block", "call", "-b", blockID, "process")...)
+	rawProc, err := rexRunner(append(rexBlockArgs(sessionID, blockID, "block", "call"), "process")...)
 	if err == nil {
 		if proc, err := parseRexBlockProcessJSON(rawProc); err == nil {
 			agyPID, rootPID := rexBlockAgyPIDFromProc(proc, pt)
@@ -472,7 +481,7 @@ func rexBlockAgyPID(blockID string, pt procTable) (int, int) {
 // rexReplaceRootBlock creates a replacement shell block beside a rootIsAgy Rex block
 // before closing the old block, returning the new block ID (or "" on failure).
 func rexReplaceRootBlock(oldBlockID, sessionID, cwd string) string {
-	args := rexArgs("split", "--split=right", "--focus=false", "-b", oldBlockID, "--json")
+	args := append(rexBlockArgs(sessionID, oldBlockID, "split"), "--split=right", "--focus=false", "--json")
 	if cwd != "" {
 		args = append(args, "-c", cwd)
 	}
@@ -495,8 +504,12 @@ func rexReplaceRootBlock(oldBlockID, sessionID, cwd string) string {
 	return ""
 }
 
-func rexCloseBlock(blockID string) {
-	_, _ = rexRunner(rexArgs("block", "close", blockID)...)
+func rexCloseBlock(sessionID, blockID string) {
+	args := rexArgs("block", "close", blockID)
+	if sessionID != "" {
+		args = append(args, "-s", sessionID)
+	}
+	_, _ = rexRunner(args...)
 }
 
 func rexHasSession(label string) bool {
@@ -546,6 +559,6 @@ func rexStartLoginSession(label, dir, agyPath string) (string, error) {
 		return "", fmt.Errorf("rex new %s returned no block id", label)
 	}
 	// Best-effort wide terminal so OAuth URLs stay unwrapped.
-	_, _ = rexRunner(rexArgs("block", "call", "-b", blockID, "resize", `{"cols":500,"rows":60}`)...)
+	_, _ = rexRunner(append(rexBlockArgs(label, blockID, "block", "call"), "resize", `{"cols":500,"rows":60}`)...)
 	return blockID, nil
 }
