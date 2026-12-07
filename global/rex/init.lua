@@ -20,3 +20,9 @@ rex.bind("cmd+left", "pane.send_key", { key = "ctrl+a" })
 rex.bind("cmd+right", "pane.send_key", { key = "ctrl+e" })
 rex.bind("delete", "pane.send_key", { key = "ctrl+d" })
 rex.bind("cmd+backspace", "pane.send_key", { key = "ctrl+u" })
+
+-- Agent resume is handled by rex-resume (covers agy, claude, and codex uniformly,
+-- preserves interactive flags, and notifies resumed sessions after a machine reboot).
+-- Disable Rex's built-in Claude/Codex trust rules so they never race rex-resume.
+rex.set("resume.trust.claude", false)
+rex.set("resume.trust.codex", false)
