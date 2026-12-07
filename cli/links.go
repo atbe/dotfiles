@@ -321,6 +321,83 @@ func buildAgentGuard(repo, home string, dryRun bool, col colors) {
 	fmt.Printf("%s  built agent-guard (+ linux amd64/arm64)%s\n", col.ok, col.reset)
 }
 
+func buildRexResume(repo, home string, dryRun bool, col colors) {
+	resumeDir := filepath.Join(repo, "rex-resume")
+	if !fileExists(filepath.Join(resumeDir, "go.mod")) {
+		return
+	}
+	goBin, err := exec.LookPath("go")
+	if err != nil {
+		fmt.Printf("%s(rex-resume not built: no go)%s\n", col.skip, col.reset)
+		return
+	}
+	binDir := filepath.Join(home, ".local", "bin")
+	if dryRun {
+		fmt.Printf("%s plan build rex-resume -> %s%s\n", col.ok, binDir, col.reset)
+		return
+	}
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		fmt.Printf("%s(rex-resume build failed: %v)%s\n", col.warn, err, col.reset)
+		return
+	}
+	nativeBin := filepath.Join(binDir, "rex-resume")
+	_ = os.Remove(nativeBin)
+
+	build := func(goos, goarch, outPath string) error {
+		cmd := exec.Command(goBin, "build", "-ldflags=-s -w", "-o", outPath, ".")
+		cmd.Dir = resumeDir
+		env := append(os.Environ(), "CGO_ENABLED=0")
+		if goos != "" {
+			env = append(env, "GOOS="+goos)
+		}
+		if goarch != "" {
+			env = append(env, "GOARCH="+goarch)
+		}
+		cmd.Env = env
+		if out, err := cmd.CombinedOutput(); err != nil {
+			return fmt.Errorf("%v: %s", err, strings.TrimSpace(string(out)))
+		}
+		return nil
+	}
+
+	if err := build("", "", nativeBin); err != nil {
+		fmt.Printf("%s(rex-resume build failed: %v)%s\n", col.warn, err, col.reset)
+		return
+	}
+	for _, arch := range []string{"amd64", "arm64"} {
+		outPath := filepath.Join(binDir, "rex-resume-linux-"+arch)
+		if err := build("linux", arch, outPath); err != nil {
+			fmt.Printf("%s(rex-resume linux/%s build failed: %v)%s\n", col.warn, arch, err, col.reset)
+			return
+		}
+	}
+	fmt.Printf("%s  built rex-resume (+ linux amd64/arm64)%s\n", col.ok, col.reset)
+}
+
+func installRexResume(home string, dryRun bool, col colors) {
+	if _, err := exec.LookPath("rex"); err != nil {
+		if !fileExists("/Applications/Rex.app/Contents/MacOS/rex") {
+			return
+		}
+	}
+	bin := filepath.Join(home, ".local", "bin", "rex-resume")
+	if dryRun {
+		fmt.Printf("%s plan rex-resume: install systemd/launchd services & SessionStart hooks%s\n", col.ok, col.reset)
+		return
+	}
+	if !fileExists(bin) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, "install")
+	if out, err := cmd.CombinedOutput(); err == nil {
+		fmt.Printf("%s install rex-resume services & hooks%s\n", col.ok, col.reset)
+	} else {
+		fmt.Printf("%s(rex-resume install skipped: %v: %s)%s\n", col.warn, err, strings.TrimSpace(string(out)), col.reset)
+	}
+}
+
 // reloadRex makes a running Rex server re-read ~/.config/rex/init.lua. The
 // server reads its config at startup, so a link created after Rex launched
 // (e.g. a first setup on a new machine) otherwise leaves no custom bindings

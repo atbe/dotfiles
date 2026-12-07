@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Snapshots live Rex AI agent sessions (agy, claude, codex) every 20s and,
+  immediately on login/boot after a restart, wakes the Rex server to restore
+  all Rex sessions and resumes each agent with a reboot notice.
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.abeabe.rex-resume</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/bash</string>
+    <string>-c</string>
+    <string>[ -x "$HOME/.local/bin/rex-resume" ] &amp;&amp; exec "$HOME/.local/bin/rex-resume" tick --wait-server=45s</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>StartInterval</key>
+  <integer>20</integer>
+  <key>StandardOutPath</key>
+  <string>/tmp/rex-resume.log</string>
+  <key>StandardErrorPath</key>
+  <string>/tmp/rex-resume.log</string>
+</dict>
+</plist>
