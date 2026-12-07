@@ -35,13 +35,13 @@ func isBlockIdleShell(proc rexBlockProcess) bool {
 	if proc.Child == nil || proc.Child.PID <= 0 {
 		return false
 	}
-	if !isShellName(proc.Child.Name) && !isShellName(proc.Child.Argv0) {
-		return false
+	// On macOS, Rex launches terminals through /usr/bin/login, so proc.Child is "login"
+	// while proc.Foreground is the interactive shell (e.g. zsh / -zsh). Checking
+	// proc.Foreground directly handles both Linux (child=shell) and macOS (child=login).
+	if proc.Foreground != nil && proc.Foreground.PID > 0 {
+		return isShellName(proc.Foreground.Name) || isShellName(proc.Foreground.Argv0)
 	}
-	if proc.Foreground == nil || proc.Foreground.PID <= 0 {
-		return true
-	}
-	return proc.Foreground.PID == proc.Child.PID
+	return isShellName(proc.Child.Name) || isShellName(proc.Child.Argv0)
 }
 
 // classifyAgent determines whether a process is agy, claude, or codex.
