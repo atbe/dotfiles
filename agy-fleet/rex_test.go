@@ -548,3 +548,48 @@ func TestRexLoginAndRootReplaceHelpers(t *testing.T) {
 		t.Fatalf("split/resize must be session-scoped: %q", recorded)
 	}
 }
+
+// Restart types its relaunch line and resume note through sendLine and reads the
+// screen through capturePane. With more than one Rex session, every one of those
+// calls must name the block's session, or rex answers "block target not found"
+// and the relaunch is silently never typed (13/13 WRONG on 2026-12-06).
+func TestRexPaneIOIsSessionScoped(t *testing.T) {
+	origRunner := rexRunner
+	t.Cleanup(func() { rexRunner = origRunner })
+
+	const sess, blk = "session:other", "block:01a2-c33679"
+	var calls [][]string
+	rexRunner = func(args ...string) ([]byte, error) {
+		calls = append(calls, append([]string(nil), args...))
+		i := slices.Index(args, "-s")
+		if i < 0 || i+1 >= len(args) || args[i+1] != sess {
+			return nil, fmt.Errorf("block target %q not found", blk)
+		}
+		return []byte("screen"), nil
+	}
+
+	p := pane{source: muxRex, id: blk, name: "work:2/x.c33679", sessionID: sess}
+	sendLine(p, "cd /w && agy --conversation=c1")
+	if got := capturePane(p); got != "screen" {
+		t.Fatalf("capturePane = %q", got)
+	}
+	if len(calls) != 3 {
+		t.Fatalf("expected send, send-key, capture; got %q", calls)
+	}
+	for _, c := range calls {
+		if !slices.Contains(c, sess) || !slices.Contains(c, blk) {
+			t.Fatalf("rex call not scoped to its session and block: %q", c)
+		}
+	}
+	if calls[0][1] != "send" || calls[1][1] != "send-key" || calls[1][len(calls[1])-1] != "enter" {
+		t.Fatalf("unexpected call sequence: %q", calls)
+	}
+
+	// A failed send must not press Enter on whatever is in the block.
+	calls = nil
+	p.sessionID = ""
+	sendLine(p, "text")
+	if len(calls) != 1 || calls[0][1] != "send" {
+		t.Fatalf("sendLine pressed Enter after a failed send: %q", calls)
+	}
+}
