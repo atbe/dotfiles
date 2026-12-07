@@ -38,7 +38,13 @@ func TestIsolatedRexRebootE2E(t *testing.T) {
 	rexStateDir := filepath.Join(tmp, "rex-state")
 	mockBinDir := filepath.Join(tmp, "bin")
 	mockLogDir := filepath.Join(tmp, "logs")
-	sockPath := filepath.Join(tmp, "rex.sock")
+	// Keep unix socket path well below macOS's 104-byte sun_path limit.
+	sockDir, err := os.MkdirTemp("/tmp", "rr-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "r.sock")
 	serverURL := "unix://" + sockPath
 	rexConfigPath := filepath.Join(tmp, "init.lua")
 
