@@ -140,6 +140,13 @@ func PackDirDeterministic(dir string) ([]byte, error) {
 // 0600 files), replacing any existing contents atomically so deleted files do
 // not linger.
 func UnpackDirAtomic(archive []byte, destDir string) error {
+	return UnpackDirAtomicVerified(archive, destDir, nil)
+}
+
+// UnpackDirAtomicVerified unpacks archive into a staging directory, runs verifyFn
+// (if non-nil) before touching destDir, and only swaps staging into destDir if
+// verification succeeds.
+func UnpackDirAtomicVerified(archive []byte, destDir string, verifyFn func(tmpDir string) error) error {
 	parent := filepath.Dir(destDir)
 	if err := os.MkdirAll(parent, 0o755); err != nil {
 		return err
@@ -213,6 +220,12 @@ func UnpackDirAtomic(archive []byte, destDir string) error {
 			}
 		default:
 			return fmt.Errorf("unsupported tar entry type %v for %q", hdr.Typeflag, hdr.Name)
+		}
+	}
+
+	if verifyFn != nil {
+		if err := verifyFn(tmpDir); err != nil {
+			return err
 		}
 	}
 

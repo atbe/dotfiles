@@ -109,7 +109,7 @@ Example:
 		},
 		{
 			name:  "encrypt",
-			args:  "[personal|work|all] [--force] [--no-verify]",
+			args:  "[personal|work|all] [--force] [--no-verify] [--prompt] [--no-save-key]",
 			short: "verify, pack, and encrypt agents/<profile>/ into agents/<profile>.enc",
 			long: `Verifies tree integrity, creates a deterministic tar.gz bundle of
 agents/<profile>/, and encrypts it with Argon2id + AES-256-GCM.
@@ -117,11 +117,15 @@ Each profile (personal, work) has its own independent encryption password.
 
 Unchanged bundles (where existing .enc decrypts to identical canonical archive
 bytes with the given password) are left untouched to keep git diffs clean.
+On success, caches the verified password at ~/.config/dotfiles/keys/<profile>.key (0600)
+so future encrypt/decrypt/sync calls run automatically without re-prompting.
 
 Flags:
-  -f, --force       re-encrypt even if bundle matches existing .enc
-      --no-verify   skip deterministic index/reference verification before encrypting
-      --repo PATH   dotfiles repository path
+  -f, --force        re-encrypt even if bundle matches existing .enc
+      --no-verify    skip deterministic index/reference verification before encrypting
+      --prompt       ignore cached key and prompt for a new password
+      --no-save-key  do not persist the verified password to ~/.config/dotfiles/keys/
+      --repo PATH    dotfiles repository path
 
 Environment:
   DOTFILES_PASSWORD_PERSONAL  password for personal profile (optional)
@@ -131,22 +135,62 @@ Environment:
 		},
 		{
 			name:  "decrypt",
-			args:  "[personal|work|all] [--no-link]",
+			args:  "[personal|work|all] [--no-link] [--no-save-key]",
 			short: "decrypt agents/<profile>.enc -> agents/<profile>/ (0600) and link",
 			long: `Decrypts agents/<profile>.enc into agents/<profile>/ (0700 dirs, 0600 files),
-runs verification proofs, and links ~/.claude/CLAUDE.md, ~/.codex/AGENTS.md,
-~/.gemini/AGENTS.md, and ~/.ai-docs for the active profile.
+runs verification proofs, caches the verified password under
+~/.config/dotfiles/keys/<profile>.key (0600) for automatic future pulls,
+and links ~/.claude/CLAUDE.md, ~/.codex/AGENTS.md, ~/.gemini/AGENTS.md,
+~/.ai-docs, and ~/.config/agent-guardrails/policy.json for the active profile.
 
 Flags:
-      --no-link     do not create/update CLI & ~/.ai-docs symlinks
-      --link        force linking the decrypted profile
-      --repo PATH   dotfiles repository path
+      --no-link      do not create/update CLI & ~/.ai-docs symlinks
+      --link         force linking the decrypted profile
+      --no-save-key  do not persist the verified password to ~/.config/dotfiles/keys/
+      --repo PATH    dotfiles repository path
 
 Environment:
   DOTFILES_PASSWORD_PERSONAL  password for personal profile (optional)
   DOTFILES_PASSWORD_WORK      password for work profile (optional)
   DOTFILES_PASSWORD           fallback password (optional)`,
 			run: cmdDecrypt,
+		},
+		{
+			name:  "sync",
+			args:  "[--profile personal|work] [--no-pull] [--no-harnesses] [--force-decrypt] [--dry-run] [--quiet] [--json]",
+			short: "fetch origin/main, auto-decrypt updated rules with cached key, and heal symlinks",
+			long: `Safely syncs ~/dotfiles and agent rules for unattended background updates:
+  1. Acquires an exclusive non-blocking flock (~/.cache/dotfiles/sync.lock).
+  2. Runs 'git fetch origin main'; fast-forwards only when on clean 'main'.
+  3. On feature branches, reads origin/main:agents/<profile>.enc without touching git state.
+  4. Uses the cached key (~/.config/dotfiles/keys/<profile>.key) to decrypt when .enc changed.
+  5. Refuses to clobber un-encrypted local edits in agents/<profile>/ unless --force-decrypt.
+  6. Runs full verification BEFORE swapping agents/<profile>/ atomically.
+  7. Ensures symlinks (CLAUDE.md, AGENTS.md, ~/.ai-docs, guardrails policy) and ponytail guard.
+
+Flags:
+      --profile P      override ~/whoami profile (personal|work)
+      --no-pull        skip git fetch/merge and sync from local agents/<profile>.enc
+      --no-harnesses   skip sync-harnesses and patch-ponytail checks
+      --force-decrypt  overwrite local un-encrypted edits in agents/<profile>/
+  -n, --dry-run        show planned sync actions without modifying files
+  -q, --quiet          suppress output when already up to date
+      --json           emit machine-readable JSON result
+      --repo PATH      dotfiles repository path`,
+			run: cmdSync,
+		},
+		{
+			name:  "sync-daemon",
+			args:  "install|uninstall|status [--interval 2m] [--dry-run] [--json]",
+			short: "manage the durable background auto-sync timer (systemd --user / launchd)",
+			long: `Installs, inspects, or removes a persistent background timer that runs
+'dotfiles sync --quiet' automatically and survives reboots.
+
+Subcommands:
+  dotfiles sync-daemon install [--interval 2m] [--dry-run]
+  dotfiles sync-daemon uninstall
+  dotfiles sync-daemon status [--json]`,
+			run: cmdSyncDaemon,
 		},
 		{
 			name:  "edit",
@@ -181,14 +225,15 @@ Flags:
 		},
 		{
 			name:  "lock",
-			args:  "[personal|work|all|--inactive]",
+			args:  "[personal|work|all|--inactive] [--purge-keys]",
 			short: "remove decrypted plaintext agents/<profile>/ dirs (keeps .enc safe)",
 			long: `Deletes decrypted plaintext agents/<profile>/ directories after confirming
 the corresponding .enc bundle exists.
 
-  dotfiles lock              remove all decrypted profile directories
-  dotfiles lock --inactive   keep only the active ~/whoami profile directory
-  dotfiles lock personal     remove agents/personal/`,
+  dotfiles lock                 remove all decrypted profile directories
+  dotfiles lock --inactive      keep only the active ~/whoami profile directory
+  dotfiles lock personal        remove agents/personal/
+  dotfiles lock --purge-keys    also remove cached keys from ~/.config/dotfiles/keys/`,
 			run: cmdLock,
 		},
 		{
@@ -493,18 +538,17 @@ func cmdSetup(args []string) int {
 				if dryRun {
 					fmt.Printf("%s plan decrypt agents/%s.enc -> agents/%s/ (0700/0600)%s\n", col.ok, id.Device, id.Device, col.reset)
 				} else {
-					pw, err := ReadPassword(id.Device, fmt.Sprintf("Password to decrypt %s agent rules: ", id.Device))
+					pw, src, err := decryptWithSelfHealingCache(repo, home, id.Device, col)
 					if err != nil {
 						fmt.Fprintf(os.Stderr, "%serror: %v%s\n", col.err, err, col.reset)
 						return 1
 					}
-					err = DecryptProfile(repo, id.Device, pw)
+					if err := SaveCachedPassword(home, id.Device, pw); err != nil {
+						fmt.Fprintf(os.Stderr, "%swarn: failed to cache key: %v%s\n", col.warn, err, col.reset)
+					}
 					zeroBytes(pw)
-					if err != nil {
-						fmt.Fprintf(os.Stderr, "%serror: %v%s\n", col.err, err, col.reset)
-						return 1
-					}
-					fmt.Printf("%s  dec agents/%s.enc -> agents/%s/ (0700/0600)%s\n", col.ok, id.Device, id.Device, col.reset)
+					_ = RecordSyncStateFromDir(home, repo, id.Device, "setup-"+src)
+					fmt.Printf("%s  dec agents/%s.enc -> agents/%s/ (0700/0600, key cached)%s\n", col.ok, id.Device, id.Device, col.reset)
 				}
 			}
 			if !dryRun && dirExists(profDir) {
@@ -539,6 +583,11 @@ func cmdSetup(args []string) int {
 	buildAgentGuard(repo, home, dryRun, col)
 	reloadRex(dryRun, col)
 	patchPonytail(home, dryRun, col)
+	if syncRes, err := InstallSyncDaemon(home, repo, "2m", dryRun); err != nil {
+		fmt.Printf("%s(sync-daemon skipped: %v)%s\n", col.warn, err, col.reset)
+	} else {
+		fmt.Printf("%s sync daemon: %s%s\n", col.ok, syncRes, col.reset)
+	}
 
 	if hookRes, err := InstallPreCommitHook(repo, dryRun); err != nil {
 		fmt.Printf("%s(pre-commit hook failed: %v)%s\n", col.warn, err, col.reset)
@@ -728,7 +777,7 @@ func cmdEncrypt(args []string) int {
 		return 2
 	}
 
-	var force, noVerify bool
+	var force, noVerify, forcePrompt, noSaveKey bool
 	var target string
 	for _, a := range args {
 		switch a {
@@ -736,6 +785,10 @@ func cmdEncrypt(args []string) int {
 			force = true
 		case "--no-verify":
 			noVerify = true
+		case "--prompt":
+			forcePrompt = true
+		case "--no-save-key":
+			noSaveKey = true
 		default:
 			if strings.HasPrefix(a, "-") {
 				fmt.Fprintf(os.Stderr, "unknown flag: %s\n", a)
@@ -750,6 +803,7 @@ func cmdEncrypt(args []string) int {
 	}
 
 	col := getColors()
+	home := homeDir()
 	repo, err := findRepoDir(repoFlag)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
@@ -779,24 +833,84 @@ func cmdEncrypt(args []string) int {
 			}
 		}
 
-		pw, err := ReadConfirmedPassword(p, fmt.Sprintf("Encryption password for %s: ", p))
+		pw, usedCache, err := resolveEncryptPassword(repo, home, p, forcePrompt)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "%serror: %v%s\n", col.err, err, col.reset)
 			return 1
 		}
 		changed, err := EncryptProfile(repo, p, pw, force, true) // already verified above
-		zeroBytes(pw)
 		if err != nil {
+			zeroBytes(pw)
 			fmt.Fprintf(os.Stderr, "%serror encrypting %s: %v%s\n", col.err, p, err, col.reset)
 			return 1
 		}
+		cachedNote := ""
+		if !noSaveKey {
+			if saveErr := SaveCachedPassword(home, p, pw); saveErr != nil {
+				fmt.Fprintf(os.Stderr, "%swarn: failed to cache key for %s: %v%s\n", col.warn, p, saveErr, col.reset)
+			} else if !usedCache {
+				cachedNote = " (key cached)"
+			}
+		}
+		zeroBytes(pw)
+		_ = RecordSyncStateFromDir(home, repo, p, "encrypt")
 		if changed {
-			fmt.Printf("%s  enc agents/%s/ -> agents/%s.enc%s\n", col.ok, p, p, col.reset)
+			fmt.Printf("%s  enc agents/%s/ -> agents/%s.enc%s%s\n", col.ok, p, p, cachedNote, col.reset)
 		} else {
-			fmt.Printf("%s  ok  agents/%s.enc (unchanged)%s\n", col.skip, p, col.reset)
+			fmt.Printf("%s  ok  agents/%s.enc (unchanged)%s%s\n", col.skip, p, cachedNote, col.reset)
 		}
 	}
 	return 0
+}
+
+func resolveEncryptPassword(repo, home, profile string, forcePrompt bool) (pw []byte, usedCache bool, err error) {
+	if env := passwordFromEnv(profile); env != nil {
+		return env, false, nil
+	}
+	if !forcePrompt {
+		cached, ok, cacheErr := LoadCachedPassword(home, profile)
+		if cacheErr == nil && ok {
+			encPath := EncryptedPath(repo, profile)
+			if !fileExists(encPath) {
+				return cached, true, nil
+			}
+			if existingEnc, rErr := os.ReadFile(encPath); rErr == nil {
+				if _, dErr := Decrypt(existingEnc, cached); dErr == nil {
+					return cached, true, nil
+				}
+			}
+			zeroBytes(cached)
+		}
+	}
+	pw, err = ReadConfirmedPassword(profile, fmt.Sprintf("Encryption password for %s: ", profile))
+	return pw, false, err
+}
+
+func decryptWithSelfHealingCache(repo, home, profile string, col colors) (pw []byte, source string, err error) {
+	prompt := fmt.Sprintf("Password to decrypt %s agent rules: ", profile)
+	pw, source, err = ReadPasswordWithCache(home, profile, prompt, true)
+	if err != nil {
+		return nil, "", err
+	}
+	err = DecryptProfile(repo, profile, pw)
+	if err == nil {
+		return pw, source, nil
+	}
+	if source == "cache" && errors.Is(err, ErrWrongPassword) && isInteractive() {
+		zeroBytes(pw)
+		fmt.Fprintf(os.Stderr, "%swarn: cached key for %s failed; prompting for updated password%s\n", col.warn, profile, col.reset)
+		pw, err = ReadPasswordInteractive(prompt)
+		if err != nil {
+			return nil, "", err
+		}
+		if err = DecryptProfile(repo, profile, pw); err != nil {
+			zeroBytes(pw)
+			return nil, "", err
+		}
+		return pw, "prompt", nil
+	}
+	zeroBytes(pw)
+	return nil, "", err
 }
 
 func cmdDecrypt(args []string) int {
@@ -806,7 +920,7 @@ func cmdDecrypt(args []string) int {
 		return 2
 	}
 
-	var noLink, forceLink bool
+	var noLink, forceLink, noSaveKey bool
 	var target string
 	for _, a := range args {
 		switch a {
@@ -814,6 +928,8 @@ func cmdDecrypt(args []string) int {
 			noLink = true
 		case "--link":
 			forceLink = true
+		case "--no-save-key":
+			noSaveKey = true
 		default:
 			if strings.HasPrefix(a, "-") {
 				fmt.Fprintf(os.Stderr, "unknown flag: %s\n", a)
@@ -866,18 +982,22 @@ func cmdDecrypt(args []string) int {
 	}
 
 	for _, p := range profiles {
-		pw, err := ReadPassword(p, fmt.Sprintf("Password to decrypt %s agent rules: ", p))
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "%serror: %v%s\n", col.err, err, col.reset)
-			return 1
-		}
-		err = DecryptProfile(repo, p, pw)
-		zeroBytes(pw)
+		pw, src, err := decryptWithSelfHealingCache(repo, home, p, col)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "%serror decrypting %s: %v%s\n", col.err, p, err, col.reset)
 			return 1
 		}
-		fmt.Printf("%s  dec agents/%s.enc -> agents/%s/ (0700/0600)%s\n", col.ok, p, p, col.reset)
+		cachedNote := ""
+		if !noSaveKey {
+			if saveErr := SaveCachedPassword(home, p, pw); saveErr != nil {
+				fmt.Fprintf(os.Stderr, "%swarn: failed to cache key for %s: %v%s\n", col.warn, p, saveErr, col.reset)
+			} else if src != "cache" {
+				cachedNote = ", key cached"
+			}
+		}
+		zeroBytes(pw)
+		_ = RecordSyncStateFromDir(home, repo, p, "decrypt")
+		fmt.Printf("%s  dec agents/%s.enc -> agents/%s/ (0700/0600%s)%s\n", col.ok, p, p, cachedNote, col.reset)
 		rep := VerifyProfileTree(ProfileDir(repo, p))
 		printVerifyReport(p, rep, col)
 		if !rep.OK() {
@@ -938,15 +1058,13 @@ func cmdEdit(args []string) int {
 	defer func() { zeroBytes(pw) }()
 
 	if !dirExists(profDir) && fileExists(encPath) {
-		pw, err = ReadPassword(profile, fmt.Sprintf("Password to decrypt %s agent rules: ", profile))
+		pw, _, err = decryptWithSelfHealingCache(repo, home, profile, col)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "%serror: %v%s\n", col.err, err, col.reset)
 			return 1
 		}
-		if err := DecryptProfile(repo, profile, pw); err != nil {
-			fmt.Fprintf(os.Stderr, "%serror: %v%s\n", col.err, err, col.reset)
-			return 1
-		}
+		_ = SaveCachedPassword(home, profile, pw)
+		_ = RecordSyncStateFromDir(home, repo, profile, "edit-decrypt")
 	}
 
 	targetPath := ProfileAgentsFile(repo, profile)
@@ -997,7 +1115,7 @@ func cmdEdit(args []string) int {
 	}
 
 	if len(pw) == 0 {
-		pw, err = ReadConfirmedPassword(profile, fmt.Sprintf("Encryption password for %s: ", profile))
+		pw, _, err = resolveEncryptPassword(repo, home, profile, false)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "%serror: %v%s\n", col.err, err, col.reset)
 			return 1
@@ -1009,6 +1127,8 @@ func cmdEdit(args []string) int {
 		fmt.Fprintf(os.Stderr, "%serror encrypting %s: %v%s\n", col.err, profile, err, col.reset)
 		return 1
 	}
+	_ = SaveCachedPassword(home, profile, pw)
+	_ = RecordSyncStateFromDir(home, repo, profile, "edit")
 	if changed {
 		fmt.Printf("%s  enc agents/%s/ -> agents/%s.enc%s\n", col.ok, profile, profile, col.reset)
 	} else {
@@ -1111,6 +1231,9 @@ type StatusJSON struct {
 	SymlinksOK        bool     `json:"symlinks_ok"`
 	AgentsMDMtimeUnix int64    `json:"agents_md_mtime_unix"`
 	RolloutTsUnix     int64    `json:"rollout_ts_unix"`
+	CachedKeyPresent  bool     `json:"cached_key_present"`
+	SyncDaemonActive  bool     `json:"sync_daemon_active"`
+	LastSyncedAt      string   `json:"last_synced_at,omitempty"`
 }
 
 func gitOutput(repo string, args ...string) (string, error) {
@@ -1193,6 +1316,13 @@ func collectStatusJSON(repo, home string) StatusJSON {
 		if ts, parseErr := strconv.ParseInt(strings.TrimSpace(out), 10, 64); parseErr == nil {
 			st.RolloutTsUnix = ts
 		}
+	}
+
+	daemonSt := QuerySyncDaemonStatus(home)
+	st.CachedKeyPresent = daemonSt.CachedKey
+	st.SyncDaemonActive = daemonSt.Active
+	if daemonSt.LastSync != nil {
+		st.LastSyncedAt = daemonSt.LastSync.SyncedAt
 	}
 
 	return st
@@ -1292,7 +1422,213 @@ func cmdStatus(args []string) int {
 	} else {
 		fmt.Printf("\n%sGit hook:%s %snot installed%s (run 'task git:setup-hooks' or './setup.sh')\n", col.bold, col.reset, col.warn, col.reset)
 	}
+
+	daemonSt := QuerySyncDaemonStatus(home)
+	keyState := col.warn + "absent" + col.reset
+	if daemonSt.CachedKey {
+		keyState = col.ok + "present (0600)" + col.reset
+	}
+	daemonState := col.warn + "inactive" + col.reset
+	if daemonSt.Active {
+		daemonState = col.ok + "active" + col.reset
+	} else if daemonSt.Installed {
+		daemonState = col.warn + "installed (stopped)" + col.reset
+	}
+	fmt.Printf("%sAuto-sync:%s daemon=%s  cached-key(%s)=%s", col.bold, col.reset, daemonState, daemonSt.Profile, keyState)
+	if daemonSt.LastSync != nil && daemonSt.LastSync.SyncedAt != "" {
+		fmt.Printf("  last=%s", daemonSt.LastSync.SyncedAt)
+	}
+	fmt.Println()
 	return 0
+}
+
+func cmdSync(args []string) int {
+	repoFlag, args, err := parseRepoFlag(args)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 2
+	}
+
+	var opts SyncOptions
+	var asJSON bool
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "--profile":
+			if i+1 >= len(args) {
+				fmt.Fprintf(os.Stderr, "error: --profile requires 'personal' or 'work'\n")
+				return 2
+			}
+			opts.Profile = args[i+1]
+			i++
+		case "--no-pull":
+			opts.NoPull = true
+		case "--no-harnesses":
+			opts.NoHarnesses = true
+		case "--force-decrypt":
+			opts.ForceDecrypt = true
+		case "-n", "--dry-run":
+			opts.DryRun = true
+		case "-q", "--quiet":
+			opts.Quiet = true
+		case "--json":
+			asJSON = true
+		default:
+			fmt.Fprintf(os.Stderr, "unknown flag: %s\n", args[i])
+			return 2
+		}
+	}
+
+	col := getColors()
+	home := homeDir()
+	repo, err := findRepoDir(repoFlag)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+	opts.Home = home
+	opts.Repo = repo
+
+	res, err := RunSync(opts)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%serror: %v%s\n", col.err, err, col.reset)
+		return 1
+	}
+
+	if asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(res)
+		return 0
+	}
+
+	if res.SkippedLock {
+		if !opts.Quiet {
+			fmt.Printf("%s skip sync lock held by another process%s\n", col.skip, col.reset)
+		}
+		return 0
+	}
+	if res.Warning != "" {
+		fmt.Fprintf(os.Stderr, "%swarn: %s%s\n", col.warn, res.Warning, col.reset)
+	}
+	if opts.Quiet && !res.GitUpdated && !res.Decrypted && res.SymlinksUpdated == 0 && res.HarnessesChanged == 0 && res.PonytailPatched == 0 && res.Warning == "" {
+		return 0
+	}
+
+	shortHash := res.ManifestSHA256
+	if len(shortHash) > 10 {
+		shortHash = shortHash[:10]
+	}
+	action := "ok"
+	if res.Decrypted {
+		action = "synced"
+	} else if res.GitUpdated {
+		action = "pulled"
+	} else if res.SkippedLocalEdits {
+		action = "held"
+	}
+	fmt.Printf("%s %s%s profile=%s branch=%s source=%s manifest=%s git_updated=%v decrypted=%v links=%d harnesses=%d ponytail=%d\n",
+		col.ok, action, col.reset, res.Profile, res.Branch, res.BundleSource, shortHash,
+		res.GitUpdated, res.Decrypted, res.SymlinksUpdated, res.HarnessesChanged, res.PonytailPatched)
+	return 0
+}
+
+func cmdSyncDaemon(args []string) int {
+	repoFlag, args, err := parseRepoFlag(args)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 2
+	}
+	if len(args) == 0 {
+		fmt.Fprintf(os.Stderr, "usage: dotfiles sync-daemon <install|uninstall|status> [--interval 2m] [--dry-run] [--json]\n")
+		return 2
+	}
+
+	col := getColors()
+	home := homeDir()
+	sub := args[0]
+	rest := args[1:]
+
+	switch sub {
+	case "install":
+		interval := "2m"
+		dryRun := false
+		for i := 0; i < len(rest); i++ {
+			switch rest[i] {
+			case "--interval":
+				if i+1 >= len(rest) {
+					fmt.Fprintf(os.Stderr, "error: --interval requires a duration (e.g. 2m)\n")
+					return 2
+				}
+				interval = rest[i+1]
+				i++
+			case "-n", "--dry-run":
+				dryRun = true
+			default:
+				fmt.Fprintf(os.Stderr, "unknown flag: %s\n", rest[i])
+				return 2
+			}
+		}
+		repo, err := findRepoDir(repoFlag)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			return 1
+		}
+		msg, err := InstallSyncDaemon(home, repo, interval, dryRun)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "%serror: %v%s\n", col.err, err, col.reset)
+			return 1
+		}
+		fmt.Printf("%s sync-daemon: %s%s\n", col.ok, msg, col.reset)
+		return 0
+
+	case "uninstall":
+		msg, err := UninstallSyncDaemon(home)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "%serror: %v%s\n", col.err, err, col.reset)
+			return 1
+		}
+		fmt.Printf("%s sync-daemon: %s%s\n", col.ok, msg, col.reset)
+		return 0
+
+	case "status":
+		asJSON := false
+		for _, a := range rest {
+			if a == "--json" {
+				asJSON = true
+			} else {
+				fmt.Fprintf(os.Stderr, "unknown flag: %s\n", a)
+				return 2
+			}
+		}
+		st := QuerySyncDaemonStatus(home)
+		if asJSON {
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			_ = enc.Encode(st)
+			return 0
+		}
+		fmt.Printf("Platform:    %s\n", st.Platform)
+		fmt.Printf("Unit:        %s (installed=%v enabled=%v active=%v)\n", st.UnitPath, st.Installed, st.Enabled, st.Active)
+		if st.Linger != "" {
+			fmt.Printf("Linger:      %s\n", st.Linger)
+		}
+		if st.NextTrigger != "" {
+			fmt.Printf("Next:        %s\n", st.NextTrigger)
+		}
+		fmt.Printf("Cached key:  profile=%s present=%v\n", st.Profile, st.CachedKey)
+		if st.LastSync != nil {
+			shortHash := st.LastSync.ManifestSHA256
+			if len(shortHash) > 10 {
+				shortHash = shortHash[:10]
+			}
+			fmt.Printf("Last sync:   %s (source=%s manifest=%s)\n", st.LastSync.SyncedAt, st.LastSync.Source, shortHash)
+		}
+		return 0
+
+	default:
+		fmt.Fprintf(os.Stderr, "unknown subcommand: %s (expected install, uninstall, or status)\n", sub)
+		return 2
+	}
 }
 
 func cmdLock(args []string) int {
@@ -1309,38 +1645,63 @@ func cmdLock(args []string) int {
 		return 1
 	}
 
+	var purgeKeys, inactive bool
+	var pos []string
+	for _, a := range args {
+		switch a {
+		case "--purge-keys":
+			purgeKeys = true
+		case "--inactive":
+			inactive = true
+		default:
+			if strings.HasPrefix(a, "-") {
+				fmt.Fprintf(os.Stderr, "unknown flag: %s\n", a)
+				return 2
+			}
+			pos = append(pos, a)
+		}
+	}
+
 	var targets []string
-	if len(args) == 0 || (len(args) == 1 && args[0] == "all") {
-		targets = ValidProfiles
-	} else if len(args) == 1 && args[0] == "--inactive" {
+	if inactive {
 		active := activeProfileFromWhoami(home)
 		for _, p := range ValidProfiles {
 			if p != active {
 				targets = append(targets, p)
 			}
 		}
-	} else if len(args) == 1 {
-		p, err := NormalizeProfile(args[0])
+	} else if len(pos) == 0 || (len(pos) == 1 && pos[0] == "all") {
+		targets = ValidProfiles
+	} else if len(pos) == 1 {
+		p, err := NormalizeProfile(pos[0])
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "error: %v\n", err)
 			return 2
 		}
 		targets = []string{p}
 	} else {
-		fmt.Fprintf(os.Stderr, "usage: dotfiles lock [personal|work|all|--inactive]\n")
+		fmt.Fprintf(os.Stderr, "usage: dotfiles lock [personal|work|all|--inactive] [--purge-keys]\n")
 		return 2
 	}
 
 	for _, p := range targets {
 		if !dirExists(ProfileDir(repo, p)) {
 			fmt.Printf("%s  ok  agents/%s/ already absent%s\n", col.skip, p, col.reset)
-			continue
+		} else {
+			if err := removePlaintextProfile(repo, p); err != nil {
+				fmt.Fprintf(os.Stderr, "%serror: %v%s\n", col.err, err, col.reset)
+				return 1
+			}
+			fmt.Printf("%s lock removed agents/%s/ (kept agents/%s.enc)%s\n", col.ok, p, p, col.reset)
 		}
-		if err := removePlaintextProfile(repo, p); err != nil {
-			fmt.Fprintf(os.Stderr, "%serror: %v%s\n", col.err, err, col.reset)
-			return 1
+		if purgeKeys {
+			if removed, err := RemoveCachedPassword(home, p); err != nil {
+				fmt.Fprintf(os.Stderr, "%serror removing cached key for %s: %v%s\n", col.err, p, err, col.reset)
+				return 1
+			} else if removed {
+				fmt.Printf("%s lock removed cached key for %s%s\n", col.ok, p, col.reset)
+			}
 		}
-		fmt.Printf("%s lock removed agents/%s/ (kept agents/%s.enc)%s\n", col.ok, p, p, col.reset)
 	}
 	return 0
 }

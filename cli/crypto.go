@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"golang.org/x/crypto/argon2"
@@ -199,7 +200,12 @@ func ReadPassword(profile, prompt string) ([]byte, error) {
 	if env := passwordFromEnv(profile); env != nil {
 		return env, nil
 	}
+	return ReadPasswordInteractive(prompt)
+}
 
+// ReadPasswordInteractive prompts directly for a password without checking env
+// or cached key files.
+func ReadPasswordInteractive(prompt string) ([]byte, error) {
 	if tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0); err == nil {
 		defer tty.Close()
 		fmt.Fprint(tty, prompt)
@@ -239,17 +245,155 @@ func ReadPassword(profile, prompt string) ([]byte, error) {
 	return pw, nil
 }
 
+// ConfigDirForHome returns the dotfiles config directory (<home>/.config/dotfiles,
+// honoring $XDG_CONFIG_HOME when home matches the current user's $HOME).
+func ConfigDirForHome(home string) string {
+	if home == "" {
+		home = homeDir()
+	}
+	if xdg := os.Getenv("XDG_CONFIG_HOME"); xdg != "" && home == homeDir() {
+		return filepath.Join(xdg, "dotfiles")
+	}
+	return filepath.Join(home, ".config", "dotfiles")
+}
+
+// CacheDirForHome returns the dotfiles cache directory (<home>/.cache/dotfiles,
+// honoring $XDG_CACHE_HOME when home matches the current user's $HOME).
+func CacheDirForHome(home string) string {
+	if home == "" {
+		home = homeDir()
+	}
+	if xdg := os.Getenv("XDG_CACHE_HOME"); xdg != "" && home == homeDir() {
+		return filepath.Join(xdg, "dotfiles")
+	}
+	return filepath.Join(home, ".cache", "dotfiles")
+}
+
+// KeyCachePath returns the path to the locally cached passphrase for profile
+// (outside the git repo, stored under ~/.config/dotfiles/keys/<profile>.key).
+func KeyCachePath(home, profile string) string {
+	return filepath.Join(ConfigDirForHome(home), "keys", profile+".key")
+}
+
+// LoadCachedPassword loads a locally cached passphrase for profile if present
+// and strictly 0600-scoped (no group/world permissions, not a symlink).
+func LoadCachedPassword(home, profile string) ([]byte, bool, error) {
+	if _, err := NormalizeProfile(profile); err != nil {
+		return nil, false, err
+	}
+	path := KeyCachePath(home, profile)
+	info, err := os.Lstat(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, false, fmt.Errorf("refusing to read non-regular cached key file: %s", path)
+	}
+	if info.Mode().Perm()&0o077 != 0 {
+		return nil, false, fmt.Errorf("refusing to read cached key %s with mode %04o (expected 0600; run 'chmod 600 %s')", path, info.Mode().Perm(), path)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, false, err
+	}
+	pw := bytes.TrimRight(raw, "\r\n")
+	if len(pw) == 0 {
+		return nil, false, nil
+	}
+	out := make([]byte, len(pw))
+	copy(out, pw)
+	zeroBytes(raw)
+	return out, true, nil
+}
+
+// SaveCachedPassword atomically persists a verified profile passphrase under
+// ~/.config/dotfiles/keys/<profile>.key (0700 dir, 0600 file).
+func SaveCachedPassword(home, profile string, password []byte) error {
+	if _, err := NormalizeProfile(profile); err != nil {
+		return err
+	}
+	if len(password) == 0 {
+		return ErrEmptyPassword
+	}
+	path := KeyCachePath(home, profile)
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("create key cache dir: %w", err)
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		return fmt.Errorf("chmod key cache dir: %w", err)
+	}
+	payload := make([]byte, len(password)+1)
+	copy(payload, password)
+	payload[len(password)] = '\n'
+	defer zeroBytes(payload)
+	return writeFileAtomic(path, payload, 0o600)
+}
+
+// RemoveCachedPassword deletes the locally cached passphrase for profile if present.
+func RemoveCachedPassword(home, profile string) (bool, error) {
+	if _, err := NormalizeProfile(profile); err != nil {
+		return false, err
+	}
+	path := KeyCachePath(home, profile)
+	err := os.Remove(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
+
+// HasCachedPassword reports whether a readable cached key file exists for profile.
+func HasCachedPassword(home, profile string) bool {
+	pw, ok, err := LoadCachedPassword(home, profile)
+	if pw != nil {
+		zeroBytes(pw)
+	}
+	return err == nil && ok
+}
+
+// ReadPasswordWithCache resolves a profile password in order:
+// 1. DOTFILES_PASSWORD_<PROFILE> / DOTFILES_PASSWORD env vars ("env")
+// 2. Cached local key file ~/.config/dotfiles/keys/<profile>.key ("cache")
+// 3. Interactive prompt ("prompt") if allowPrompt is true.
+func ReadPasswordWithCache(home, profile, prompt string, allowPrompt bool) (pw []byte, source string, err error) {
+	if env := passwordFromEnv(profile); env != nil {
+		return env, "env", nil
+	}
+	cached, ok, cacheErr := LoadCachedPassword(home, profile)
+	if cacheErr != nil {
+		return nil, "", cacheErr
+	}
+	if ok {
+		return cached, "cache", nil
+	}
+	if !allowPrompt {
+		return nil, "", fmt.Errorf("no cached password for %s (run 'dotfiles decrypt %s' once interactively to cache it)", profile, profile)
+	}
+	pw, err = ReadPasswordInteractive(prompt)
+	if err != nil {
+		return nil, "", err
+	}
+	return pw, "prompt", nil
+}
+
 // ReadConfirmedPassword prompts twice for a password (unless set via env).
 func ReadConfirmedPassword(profile, prompt string) ([]byte, error) {
 	if env := passwordFromEnv(profile); env != nil {
 		return env, nil
 	}
 
-	first, err := ReadPassword("", prompt)
+	first, err := ReadPasswordInteractive(prompt)
 	if err != nil {
 		return nil, err
 	}
-	second, err := ReadPassword("", fmt.Sprintf("Confirm %s password: ", profile))
+	second, err := ReadPasswordInteractive(fmt.Sprintf("Confirm %s password: ", profile))
 	if err != nil {
 		zeroBytes(first)
 		return nil, err

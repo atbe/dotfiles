@@ -145,11 +145,33 @@ func DecryptProfile(repo, profile string, password []byte) error {
 	if err != nil {
 		return fmt.Errorf("read %s: %w", encPath, err)
 	}
+	_, err = DecryptProfileBytes(armored, password, ProfileDir(repo, profile), false)
+	return err
+}
+
+// DecryptProfileBytes decrypts armored bundle bytes and atomically unpacks them
+// into destDir. When verifyBeforeSwap is true, VerifyProfileTree runs on the
+// staging directory before replacing destDir so a corrupt bundle never touches
+// live rules.
+func DecryptProfileBytes(armored, password []byte, destDir string, verifyBeforeSwap bool) ([]byte, error) {
 	bundle, err := Decrypt(armored, password)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return UnpackDirAtomic(bundle, ProfileDir(repo, profile))
+	var verifyFn func(string) error
+	if verifyBeforeSwap {
+		verifyFn = func(tmpDir string) error {
+			rep := VerifyProfileTree(tmpDir)
+			if !rep.OK() {
+				return fmt.Errorf("pre-swap verification failed (%d error(s)): %s", len(rep.Errors), strings.Join(rep.Errors, "; "))
+			}
+			return nil
+		}
+	}
+	if err := UnpackDirAtomicVerified(bundle, destDir, verifyFn); err != nil {
+		return nil, err
+	}
+	return bundle, nil
 }
 
 const preCommitMarker = "# dotfiles-agent-guard-v2"

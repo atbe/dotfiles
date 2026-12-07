@@ -1,0 +1,312 @@
+package main
+
+import (
+	"bytes"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func runSyncGitTest(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	cmd.Env = append(os.Environ(),
+		"GIT_AUTHOR_NAME=test",
+		"GIT_AUTHOR_EMAIL=test@example.com",
+		"GIT_COMMITTER_NAME=test",
+		"GIT_COMMITTER_EMAIL=test@example.com",
+		"GIT_TERMINAL_PROMPT=0",
+	)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v in %s failed: %v\n%s", args, dir, err, string(out))
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func seedValidWorkProfile(t *testing.T, dir, ruleLine string) {
+	t.Helper()
+	aiDocs := filepath.Join(dir, "ai-docs", "work")
+	if err := os.MkdirAll(aiDocs, 0o700); err != nil {
+		t.Fatalf("mkdir ai-docs: %v", err)
+	}
+	meta := "title: Work\nsummary: Work docs.\nwhen: Before work tasks.\n"
+	if err := os.WriteFile(filepath.Join(aiDocs, "_meta.yaml"), []byte(meta), 0o600); err != nil {
+		t.Fatalf("write _meta.yaml: %v", err)
+	}
+	doc := "---\ntitle: Ops\nsummary: Ops rules.\nwhen: Before prod changes.\ntags: ops\n---\n\n# Ops\n\n- " + ruleLine + "\n"
+	if err := os.WriteFile(filepath.Join(aiDocs, "ops.md"), []byte(doc), 0o600); err != nil {
+		t.Fatalf("write ops.md: %v", err)
+	}
+	agentsMD := "# Rules\n\n- " + ruleLine + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "AGENTS.md"), []byte(agentsMD), 0o600); err != nil {
+		t.Fatalf("write AGENTS.md: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "guardrails.json"), []byte(`{"version":1}`+"\n"), 0o600); err != nil {
+		t.Fatalf("write guardrails.json: %v", err)
+	}
+	rep, err := GenerateProfileIndexes(dir)
+	if err != nil || !rep.OK() {
+		t.Fatalf("GenerateProfileIndexes failed: err=%v errors=%v", err, rep.Errors)
+	}
+}
+
+func setupGitSyncFixture(t *testing.T, pw []byte) (bareDir, upstreamRepo, localRepo, home string) {
+	t.Helper()
+	root := t.TempDir()
+	bareDir = filepath.Join(root, "origin.git")
+	upstreamRepo = filepath.Join(root, "upstream")
+	localRepo = filepath.Join(root, "local")
+	home = filepath.Join(root, "home")
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatalf("mkdir home: %v", err)
+	}
+	if _, err := SeedIdentity(WhoamiPath(home), ProfileWork); err != nil {
+		t.Fatalf("seed whoami: %v", err)
+	}
+
+	if err := os.MkdirAll(bareDir, 0o755); err != nil {
+		t.Fatalf("mkdir bare: %v", err)
+	}
+	runSyncGitTest(t, bareDir, "init", "--bare", "--initial-branch=main")
+
+	if err := os.MkdirAll(upstreamRepo, 0o755); err != nil {
+		t.Fatalf("mkdir upstream: %v", err)
+	}
+	runSyncGitTest(t, upstreamRepo, "init", "--initial-branch=main")
+	runSyncGitTest(t, upstreamRepo, "remote", "add", "origin", bareDir)
+
+	seedValidWorkProfile(t, ProfileDir(upstreamRepo, ProfileWork), "Rule v1")
+	if _, err := EncryptProfile(upstreamRepo, ProfileWork, pw, true, false); err != nil {
+		t.Fatalf("encrypt v1: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(upstreamRepo, ".gitignore"), []byte("agents/work/\nagents/personal/\n"), 0o644); err != nil {
+		t.Fatalf("write gitignore: %v", err)
+	}
+	runSyncGitTest(t, upstreamRepo, "add", ".gitignore", "agents/work.enc")
+	runSyncGitTest(t, upstreamRepo, "commit", "-m", "v1")
+	runSyncGitTest(t, upstreamRepo, "push", "-u", "origin", "main")
+
+	cmd := exec.Command("git", "clone", bareDir, localRepo)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git clone failed: %v\n%s", err, string(out))
+	}
+	return bareDir, upstreamRepo, localRepo, home
+}
+
+func TestCachedPasswordPermissionsAndRoundTrip(t *testing.T) {
+	home := t.TempDir()
+	pw := []byte("correct-horse-battery-staple")
+
+	if err := SaveCachedPassword(home, ProfileWork, pw); err != nil {
+		t.Fatalf("SaveCachedPassword: %v", err)
+	}
+	keyPath := KeyCachePath(home, ProfileWork)
+	info, err := os.Stat(keyPath)
+	if err != nil {
+		t.Fatalf("stat key: %v", err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("expected 0600 key mode, got %04o", info.Mode().Perm())
+	}
+	dirInfo, err := os.Stat(filepath.Dir(keyPath))
+	if err != nil {
+		t.Fatalf("stat key dir: %v", err)
+	}
+	if dirInfo.Mode().Perm() != 0o700 {
+		t.Fatalf("expected 0700 key dir mode, got %04o", dirInfo.Mode().Perm())
+	}
+
+	got, ok, err := LoadCachedPassword(home, ProfileWork)
+	if err != nil || !ok || !bytes.Equal(got, pw) {
+		t.Fatalf("LoadCachedPassword mismatch: ok=%v err=%v", ok, err)
+	}
+
+	// Refuse overly broad permissions (0644).
+	if err := os.Chmod(keyPath, 0o644); err != nil {
+		t.Fatalf("chmod: %v", err)
+	}
+	if _, _, err := LoadCachedPassword(home, ProfileWork); err == nil {
+		t.Fatalf("expected error on 0644 cached key")
+	}
+
+	// Remove cached key cleanly.
+	if removed, err := RemoveCachedPassword(home, ProfileWork); err != nil || !removed {
+		t.Fatalf("RemoveCachedPassword: removed=%v err=%v", removed, err)
+	}
+	if HasCachedPassword(home, ProfileWork) {
+		t.Fatalf("expected HasCachedPassword=false after removal")
+	}
+}
+
+func TestRunSyncPullDecryptAntiClobberFeatureBranchAndLock(t *testing.T) {
+	pw := []byte("sync-test-secret-pw")
+	_, upstreamRepo, localRepo, home := setupGitSyncFixture(t, pw)
+
+	// Without cached key, RunSync must fail cleanly instead of hanging on stdin.
+	if _, err := RunSync(SyncOptions{Repo: localRepo, Home: home, Profile: ProfileWork, NoHarnesses: true}); err == nil {
+		t.Fatalf("expected error when no cached key exists")
+	}
+
+	if err := SaveCachedPassword(home, ProfileWork, pw); err != nil {
+		t.Fatalf("SaveCachedPassword: %v", err)
+	}
+
+	// 1. Initial sync decrypts v1 and creates symlinks.
+	res, err := RunSync(SyncOptions{Repo: localRepo, Home: home, Profile: ProfileWork, NoHarnesses: true})
+	if err != nil {
+		t.Fatalf("initial RunSync: %v", err)
+	}
+	if !res.Decrypted || res.ManifestSHA256 == "" {
+		t.Fatalf("expected Decrypted=true with manifest, got %+v", res)
+	}
+	gotAgents, err := os.ReadFile(filepath.Join(home, ".gemini", "AGENTS.md"))
+	if err != nil || !strings.Contains(string(gotAgents), "Rule v1") {
+		t.Fatalf("expected symlinked AGENTS.md with Rule v1, err=%v content=%q", err, string(gotAgents))
+	}
+	if !fileExists(filepath.Join(home, ".config", "agent-guardrails", "policy.json")) {
+		t.Fatalf("expected guardrails policy symlink to be created")
+	}
+
+	// 2. Second sync with no upstream change is a fast no-op.
+	res2, err := RunSync(SyncOptions{Repo: localRepo, Home: home, Profile: ProfileWork, NoHarnesses: true})
+	if err != nil {
+		t.Fatalf("noop RunSync: %v", err)
+	}
+	if res2.Decrypted || !res2.UpToDate {
+		t.Fatalf("expected UpToDate no-op, got %+v", res2)
+	}
+
+	// 3. Push v2 upstream -> RunSync pulls and atomically swaps v2.
+	seedValidWorkProfile(t, ProfileDir(upstreamRepo, ProfileWork), "Rule v2")
+	if _, err := EncryptProfile(upstreamRepo, ProfileWork, pw, true, false); err != nil {
+		t.Fatalf("encrypt v2: %v", err)
+	}
+	runSyncGitTest(t, upstreamRepo, "add", "agents/work.enc")
+	runSyncGitTest(t, upstreamRepo, "commit", "-m", "v2")
+	runSyncGitTest(t, upstreamRepo, "push", "origin", "main")
+
+	res3, err := RunSync(SyncOptions{Repo: localRepo, Home: home, Profile: ProfileWork, NoHarnesses: true})
+	if err != nil {
+		t.Fatalf("v2 RunSync: %v", err)
+	}
+	if !res3.GitUpdated || !res3.Decrypted {
+		t.Fatalf("expected GitUpdated=true and Decrypted=true, got %+v", res3)
+	}
+	gotAgents, _ = os.ReadFile(filepath.Join(home, ".gemini", "AGENTS.md"))
+	if !strings.Contains(string(gotAgents), "Rule v2") {
+		t.Fatalf("expected Rule v2 after sync, got %q", string(gotAgents))
+	}
+
+	// 4. Local un-encrypted edit + upstream v3 -> must NOT clobber local edit.
+	localAgentsPath := ProfileAgentsFile(localRepo, ProfileWork)
+	origV2, _ := os.ReadFile(localAgentsPath)
+	edited := string(origV2) + "\n- Unencrypted local draft\n"
+	if err := os.WriteFile(localAgentsPath, []byte(edited), 0o600); err != nil {
+		t.Fatalf("write local edit: %v", err)
+	}
+
+	seedValidWorkProfile(t, ProfileDir(upstreamRepo, ProfileWork), "Rule v3")
+	if _, err := EncryptProfile(upstreamRepo, ProfileWork, pw, true, false); err != nil {
+		t.Fatalf("encrypt v3: %v", err)
+	}
+	runSyncGitTest(t, upstreamRepo, "add", "agents/work.enc")
+	runSyncGitTest(t, upstreamRepo, "commit", "-m", "v3")
+	runSyncGitTest(t, upstreamRepo, "push", "origin", "main")
+
+	res4, err := RunSync(SyncOptions{Repo: localRepo, Home: home, Profile: ProfileWork, NoHarnesses: true})
+	if err != nil {
+		t.Fatalf("anti-clobber RunSync: %v", err)
+	}
+	if !res4.SkippedLocalEdits || res4.Decrypted {
+		t.Fatalf("expected SkippedLocalEdits=true and Decrypted=false, got %+v", res4)
+	}
+	afterGuard, _ := os.ReadFile(localAgentsPath)
+	if !strings.Contains(string(afterGuard), "Unencrypted local draft") {
+		t.Fatalf("local un-encrypted edit was clobbered!")
+	}
+
+	// ForceDecrypt overrides local draft cleanly.
+	resForce, err := RunSync(SyncOptions{Repo: localRepo, Home: home, Profile: ProfileWork, NoHarnesses: true, ForceDecrypt: true})
+	if err != nil || !resForce.Decrypted {
+		t.Fatalf("force-decrypt failed: res=%+v err=%v", resForce, err)
+	}
+	gotAgents, _ = os.ReadFile(localAgentsPath)
+	if !strings.Contains(string(gotAgents), "Rule v3") {
+		t.Fatalf("expected Rule v3 after force-decrypt, got %q", string(gotAgents))
+	}
+
+	// 5. Feature branch test: checkout feat/other, push v4 to origin/main ->
+	// branch stays feat/other while agents/work/ updates from origin/main!
+	runSyncGitTest(t, localRepo, "checkout", "-b", "feat/other")
+	seedValidWorkProfile(t, ProfileDir(upstreamRepo, ProfileWork), "Rule v4 feature branch")
+	if _, err := EncryptProfile(upstreamRepo, ProfileWork, pw, true, false); err != nil {
+		t.Fatalf("encrypt v4: %v", err)
+	}
+	runSyncGitTest(t, upstreamRepo, "add", "agents/work.enc")
+	runSyncGitTest(t, upstreamRepo, "commit", "-m", "v4")
+	runSyncGitTest(t, upstreamRepo, "push", "origin", "main")
+
+	resFeat, err := RunSync(SyncOptions{Repo: localRepo, Home: home, Profile: ProfileWork, NoHarnesses: true})
+	if err != nil {
+		t.Fatalf("feature branch RunSync: %v", err)
+	}
+	if resFeat.GitUpdated || !resFeat.Decrypted || resFeat.BundleSource != "origin/main" {
+		t.Fatalf("expected origin/main decrypt without git merge, got %+v", resFeat)
+	}
+	if br := runSyncGitTest(t, localRepo, "rev-parse", "--abbrev-ref", "HEAD"); br != "feat/other" {
+		t.Fatalf("branch unexpectedly changed to %q", br)
+	}
+	gotAgents, _ = os.ReadFile(localAgentsPath)
+	if !strings.Contains(string(gotAgents), "Rule v4 feature branch") {
+		t.Fatalf("expected Rule v4 on feature branch host, got %q", string(gotAgents))
+	}
+
+	// 6. Pre-swap verification: corrupt upstream bundle must fail and leave v4 untouched.
+	corruptAgents := filepath.Join(ProfileDir(upstreamRepo, ProfileWork), "AGENTS.md")
+	if err := os.WriteFile(corruptAgents, []byte("# Broken without index block\n"), 0o600); err != nil {
+		t.Fatalf("write corrupt AGENTS.md: %v", err)
+	}
+	if _, err := EncryptProfile(upstreamRepo, ProfileWork, pw, true, true); err != nil {
+		t.Fatalf("encrypt corrupt bundle: %v", err)
+	}
+	runSyncGitTest(t, upstreamRepo, "add", "agents/work.enc")
+	runSyncGitTest(t, upstreamRepo, "commit", "-m", "corrupt")
+	runSyncGitTest(t, upstreamRepo, "push", "origin", "main")
+
+	if _, err := RunSync(SyncOptions{Repo: localRepo, Home: home, Profile: ProfileWork, NoHarnesses: true}); err == nil {
+		t.Fatalf("expected pre-swap verification failure on corrupt bundle")
+	}
+	stillV4, _ := os.ReadFile(localAgentsPath)
+	if !strings.Contains(string(stillV4), "Rule v4 feature branch") {
+		t.Fatalf("corrupt bundle touched live agents/work/!")
+	}
+
+	// 7. Concurrent lock test: holding sync.lock skips cleanly.
+	unlock, busy, err := acquireSyncLock(home)
+	if err != nil || busy {
+		t.Fatalf("acquireSyncLock: busy=%v err=%v", busy, err)
+	}
+	defer unlock()
+	resLocked, err := RunSync(SyncOptions{Repo: localRepo, Home: home, Profile: ProfileWork, NoHarnesses: true})
+	if err != nil || !resLocked.SkippedLock {
+		t.Fatalf("expected SkippedLock=true while lock held, got res=%+v err=%v", resLocked, err)
+	}
+}
+
+func TestRenderDaemonTemplates(t *testing.T) {
+	svc := renderSystemdService("/home/abe/.local/bin/dotfiles", "/home/abe/dotfiles")
+	if !strings.Contains(svc, "ExecStart=/home/abe/.local/bin/dotfiles sync --quiet --repo /home/abe/dotfiles") {
+		t.Fatalf("unexpected service unit:\n%s", svc)
+	}
+	tmr := renderSystemdTimer("2m")
+	if !strings.Contains(tmr, "OnUnitActiveSec=2m") || !strings.Contains(tmr, "Persistent=true") {
+		t.Fatalf("unexpected timer unit:\n%s", tmr)
+	}
+	plist := renderLaunchdPlist("/usr/local/bin/dotfiles", "/Users/abe/dotfiles", "/Users/abe", 120)
+	if !strings.Contains(plist, syncLaunchLabel) || !strings.Contains(plist, "<integer>120</integer>") {
+		t.Fatalf("unexpected launchd plist:\n%s", plist)
+	}
+}
