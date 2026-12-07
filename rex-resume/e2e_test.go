@@ -60,11 +60,11 @@ func TestIsolatedRexRebootE2E(t *testing.T) {
 		}
 	}
 
-	// Ensure login shells inside the isolated Rex server keep mockBinDir first in PATH
-	// (including macOS where /etc/zprofile runs path_helper before ~/.zprofile and ~/.zshrc).
-	pathLine := fmt.Sprintf("export PATH=%s:\"$PATH\"\n", shellQuote(mockBinDir))
+	// Ensure login shells inside the isolated Rex server keep HOME=fakeHome and mockBinDir first in PATH
+	// (macOS /usr/bin/login resets HOME before launching zsh, and /etc/zprofile runs path_helper).
+	rcContent := fmt.Sprintf("export HOME=%s\nexport PATH=%s:\"$PATH\"\n", shellQuote(fakeHome), shellQuote(mockBinDir))
 	for _, rc := range []string{".profile", ".bashrc", ".zshenv", ".zprofile", ".zshrc"} {
-		if err := os.WriteFile(filepath.Join(fakeHome, rc), []byte(pathLine), 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(fakeHome, rc), []byte(rcContent), 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}
