@@ -22,6 +22,18 @@ var (
 	agyDBRe   = regexp.MustCompile(`conversations/([0-9a-fA-F-]{36})\.db$`)
 )
 
+func darwinCmd(name, fallbackAbs string, args ...string) *exec.Cmd {
+	if p, err := exec.LookPath(name); err == nil {
+		return exec.Command(p, args...)
+	}
+	if fallbackAbs != "" {
+		if _, err := os.Stat(fallbackAbs); err == nil {
+			return exec.Command(fallbackAbs, args...)
+		}
+	}
+	return exec.Command(name, args...)
+}
+
 // currentBootID returns the OS kernel's boot session UUID (changes on every reboot).
 func currentBootID() (string, error) {
 	if override := strings.TrimSpace(os.Getenv("REX_RESUME_BOOT_ID")); override != "" {
@@ -36,7 +48,7 @@ func currentBootID() (string, error) {
 		}
 	}
 	if runtime.GOOS == "darwin" {
-		out, err := exec.Command("sysctl", "-n", "kern.bootsessionuuid").Output()
+		out, err := darwinCmd("sysctl", "/usr/sbin/sysctl", "-n", "kern.bootsessionuuid").Output()
 		if err == nil {
 			if id := strings.TrimSpace(string(out)); id != "" {
 				return id, nil
@@ -130,7 +142,7 @@ func readProcCmdline(pid int) []string {
 		return parts
 	}
 	// macOS fallback: ps -o args= -p <pid>
-	out, err := exec.Command("ps", "-o", "args=", "-p", strconv.Itoa(pid)).Output()
+	out, err := darwinCmd("ps", "/bin/ps", "-o", "args=", "-p", strconv.Itoa(pid)).Output()
 	if err != nil {
 		return nil
 	}
@@ -146,7 +158,7 @@ func readProcCWD(pid int) string {
 		return ""
 	}
 	// macOS fallback via lsof
-	out, err := exec.Command("lsof", "-a", "-d", "cwd", "-Fn", "-p", strconv.Itoa(pid)).Output()
+	out, err := darwinCmd("lsof", "/usr/sbin/lsof", "-a", "-d", "cwd", "-Fn", "-p", strconv.Itoa(pid)).Output()
 	if err != nil {
 		return ""
 	}
@@ -167,7 +179,7 @@ func readProcEnvVars(pid int, keys ...string) map[string]string {
 		return parseEnvironMap(raw, keys...)
 	}
 	// macOS: ps eww -o command= -p <pid> (best-effort; only extracts named keys).
-	out, err := exec.Command("ps", "eww", "-o", "command=", "-p", strconv.Itoa(pid)).Output()
+	out, err := darwinCmd("ps", "/bin/ps", "eww", "-o", "command=", "-p", strconv.Itoa(pid)).Output()
 	if err != nil {
 		return nil
 	}
@@ -227,7 +239,7 @@ func snapshotProcLinux() procTable {
 
 func snapshotProcDarwin() procTable {
 	uid := os.Getuid()
-	out, err := exec.Command("ps", "-u", strconv.Itoa(uid), "-o", "pid=,ppid=,comm=,args=").Output()
+	out, err := darwinCmd("ps", "/bin/ps", "-u", strconv.Itoa(uid), "-o", "pid=,ppid=,comm=,args=").Output()
 	if err != nil {
 		return newProcTable(nil)
 	}
@@ -280,7 +292,7 @@ func agyHeldConvs(pid int) []string {
 			}
 		}
 	} else {
-		out, err := exec.Command("lsof", "-Fn", "-p", strconv.Itoa(pid)).Output()
+		out, err := darwinCmd("lsof", "/usr/sbin/lsof", "-Fn", "-p", strconv.Itoa(pid)).Output()
 		if err == nil {
 			for _, line := range strings.Split(string(out), "\n") {
 				if strings.HasPrefix(line, "n") {
