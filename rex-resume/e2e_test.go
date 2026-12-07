@@ -30,6 +30,9 @@ func TestIsolatedRexRebootE2E(t *testing.T) {
 	}
 
 	tmp := t.TempDir()
+	if resolved, err := filepath.EvalSymlinks(tmp); err == nil {
+		tmp = resolved
+	}
 	fakeHome := filepath.Join(tmp, "home")
 	stateDirPath := filepath.Join(tmp, "rex-resume-state")
 	rexStateDir := filepath.Join(tmp, "rex-state")
@@ -51,9 +54,10 @@ func TestIsolatedRexRebootE2E(t *testing.T) {
 		}
 	}
 
-	// Ensure login shells inside the isolated Rex server keep mockBinDir first in PATH.
+	// Ensure login shells inside the isolated Rex server keep mockBinDir first in PATH
+	// (including macOS where /etc/zprofile runs path_helper before ~/.zprofile and ~/.zshrc).
 	pathLine := fmt.Sprintf("export PATH=%s:\"$PATH\"\n", shellQuote(mockBinDir))
-	for _, rc := range []string{".profile", ".bashrc", ".zshenv", ".zshrc"} {
+	for _, rc := range []string{".profile", ".bashrc", ".zshenv", ".zprofile", ".zshrc"} {
 		if err := os.WriteFile(filepath.Join(fakeHome, rc), []byte(pathLine), 0o644); err != nil {
 			t.Fatal(err)
 		}
@@ -146,7 +150,15 @@ rex.set("resume.trust.codex", false)
 	}()
 
 	// Create session with 1st window (block 1 = agy) + split (block 2 = claude) + 2nd window (block 3 = codex) + split (block 4 = busy test).
-	runRex("new", "work", "--cwd", filepath.Join(tmp, "work-agy"))
+	// Pass --env HOME and ZDOTDIR so macOS /usr/bin/login terminals still load fakeHome/.zprofile and isolate HOME.
+	envFlags := []string{
+		"--env", "HOME=" + fakeHome,
+		"--env", "ZDOTDIR=" + fakeHome,
+		"--env", "REX_RESUME_STATE_DIR=" + stateDirPath,
+		"--env", "MOCK_LOG_DIR=" + mockLogDir,
+		"--env", "MOCK_REX_RESUME_BIN=" + rexResumeBin,
+	}
+	runRex(append([]string{"new", "work", "--cwd", filepath.Join(tmp, "work-agy")}, envFlags...)...)
 	sessRaw := runRex("ls", "--json")
 	var sessResp struct {
 		Sessions []struct {
@@ -158,9 +170,9 @@ rex.set("resume.trust.codex", false)
 	}
 	sessID := sessResp.Sessions[0].SessionID
 
-	runRex("split", "-s", sessID, "--cwd", filepath.Join(tmp, "work-claude"))
-	runRex("window", "new", "-s", sessID, "win2", "--cwd", filepath.Join(tmp, "work-codex"))
-	runRex("split", "-s", sessID, "--cwd", filepath.Join(tmp, "work-busy"))
+	runRex(append([]string{"split", "-s", sessID, "--cwd", filepath.Join(tmp, "work-claude")}, envFlags...)...)
+	runRex(append([]string{"window", "new", "-s", sessID, "win2", "--cwd", filepath.Join(tmp, "work-codex")}, envFlags...)...)
+	runRex(append([]string{"split", "-s", sessID, "--cwd", filepath.Join(tmp, "work-busy")}, envFlags...)...)
 
 	blocksRaw := runRex("block", "ls", "-s", sessID, "--json")
 	var blocksResp struct {
@@ -208,7 +220,6 @@ rex.set("resume.trust.codex", false)
 	if len(snap.Agents) != 4 {
 		for _, bid := range []string{bAgy, bClaude, bCodex, bBusy} {
 			t.Logf("block %s process: %s", bid, runRex("block", "call", "-b", bid, "process"))
-			t.Logf("block %s screen:\n%s", bid, runRex("screen", "-b", bid))
 		}
 		t.Fatalf("expected 4 agents captured in boot-1 snapshot, got %d: %+v", len(snap.Agents), snap.Agents)
 	}

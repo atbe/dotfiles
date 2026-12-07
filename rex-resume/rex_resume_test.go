@@ -288,3 +288,27 @@ func TestExtractCodexResumeUUID(t *testing.T) {
 		t.Fatalf("exec should return empty, got %q", got)
 	}
 }
+
+func TestIsBlockIdleShellLinuxAndDarwinLogin(t *testing.T) {
+	// Linux idle zsh
+	if !isBlockIdleShell(rexBlockProcess{
+		Child:      &rexProcessEntry{PID: 100, Name: "zsh", Argv0: "-zsh"},
+		Foreground: &rexProcessEntry{PID: 100, Name: "zsh", Argv0: "-zsh"},
+	}) {
+		t.Fatalf("linux idle zsh should be idle")
+	}
+	// macOS idle zsh spawned under /usr/bin/login
+	if !isBlockIdleShell(rexBlockProcess{
+		Child:      &rexProcessEntry{PID: 100, Name: "login", Path: "/usr/bin/login"},
+		Foreground: &rexProcessEntry{PID: 105, Name: "zsh", Argv0: "-zsh"},
+	}) {
+		t.Fatalf("darwin login->zsh should be idle")
+	}
+	// macOS busy with sleep under login->zsh
+	if isBlockIdleShell(rexBlockProcess{
+		Child:      &rexProcessEntry{PID: 100, Name: "login", Path: "/usr/bin/login"},
+		Foreground: &rexProcessEntry{PID: 200, Name: "sleep", Argv0: "sleep"},
+	}) {
+		t.Fatalf("darwin login->sleep must not be idle")
+	}
+}
