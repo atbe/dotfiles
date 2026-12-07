@@ -45,15 +45,23 @@ runs it as a gate before encrypting):
 6. Every `INDEX.md` matches the deterministic generator byte-for-byte
 7. Every embedded `manifest-sha256` matches the canonical tree content hash
 
+## Local password cache & automatic background sync
+
+- On successful `dotfiles decrypt`, `dotfiles encrypt`, or `./setup.sh`, the verified passphrase is saved at `~/.config/dotfiles/keys/<profile>.key` (`0700` dir, `0600` file, outside the git repo). Pass `--no-save-key` to skip caching, `--prompt` on `encrypt` to rotate, or `dotfiles lock --purge-keys` to delete cached keys.
+- `dotfiles sync` safely fetches `origin/main`, fast-forwards clean `main` (or reads `origin/main:agents/<profile>.enc` on feature branches without touching git state), verifies the decrypted bundle BEFORE atomically swapping `agents/<profile>/`, and refuses to clobber un-encrypted local edits unless `--force-decrypt` is passed.
+- `dotfiles sync-daemon install` installs a reboot-durable `2m` background timer (`systemd --user` `dotfiles-sync.timer` + `Linger=yes` on Linux; `~/Library/LaunchAgents/dev.atbe.dotfiles-sync.plist` on macOS).
+
 ## Common commands
 
 ```sh
 dotfiles new engineering/code-review --profile work   # scaffold doc & reindex
 dotfiles index [personal|work|all]                    # regenerate indexes & verify
 dotfiles verify [personal|work|all]                   # run correctness proofs
-dotfiles encrypt [personal|work|all]                  # verify, pack, & encrypt (per-profile key)
-dotfiles decrypt [personal|work|all]                  # decrypt, verify, & link
+dotfiles encrypt [personal|work|all] [--prompt]       # verify, pack, & encrypt (reuses cached key)
+dotfiles decrypt [personal|work|all] [--no-save-key]  # decrypt, verify, cache key, & link
+dotfiles sync [--dry-run] [--force-decrypt] [--json]  # fetch, auto-decrypt, & heal symlinks
+dotfiles sync-daemon install|status|uninstall         # manage reboot-durable 2m sync timer
 dotfiles edit [personal|work] [ai-docs-relpath]       # edit, reindex, & re-encrypt
-dotfiles status                                       # identity, proofs, symlinks, hook
-dotfiles lock [personal|work|all|--inactive]          # remove decrypted plaintext dirs
+dotfiles status                                       # identity, proofs, symlinks, hook, auto-sync
+dotfiles lock [personal|work|all|--inactive] [--purge-keys] # remove plaintext dirs (& optional keys)
 ```

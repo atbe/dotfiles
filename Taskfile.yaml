@@ -275,10 +275,23 @@ tasks:
 
   agents:status:
     aliases: [status]
-    desc: Show ~/whoami, bundles, verification proof, CLI/~/.ai-docs symlinks, hooks
+    desc: Show ~/whoami, bundles, verification proof, CLI/~/.ai-docs symlinks, hooks, auto-sync
     deps: [cli:build]
     cmds:
       - '"$HOME/.local/bin/dotfiles" status'
+
+  agents:sync:
+    aliases: [sync]
+    desc: Fetch origin/main, auto-decrypt updated rules with cached key, and heal symlinks
+    deps: [cli:build]
+    cmds:
+      - '"$HOME/.local/bin/dotfiles" sync {{.CLI_ARGS}}'
+
+  agents:sync-daemon:
+    desc: Manage the durable background auto-sync timer (install|status|uninstall)
+    deps: [cli:build]
+    cmds:
+      - '"$HOME/.local/bin/dotfiles" sync-daemon {{.CLI_ARGS}}'
 
   whoami:
     desc: Show, initialize, or update ~/whoami (e.g. task whoami -- set personal)

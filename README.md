@@ -30,14 +30,17 @@ two profiles, each with its own independent encryption password:
 
 When `./setup.sh` runs, it reads `~/whoami` (seeding it with your name,
 hostname, OS, arch, and device profile if missing), prompts for that profile's
-password to decrypt `agents/<profile>.enc` into `agents/<profile>/` (`0700`
-dirs, `0600` files, gitignored and guarded by a `pre-commit` hook), verifies
-all progressive-disclosure index & link proofs, and symlinks:
+password once to decrypt `agents/<profile>.enc` into `agents/<profile>/` (`0700`
+dirs, `0600` files, gitignored and guarded by a `pre-commit` hook), caches the
+verified password locally at `~/.config/dotfiles/keys/<profile>.key` (`0700`
+dir, `0600` file, outside git), verifies all progressive-disclosure index & link
+proofs, installs the background auto-sync daemon, and symlinks:
 
 - `~/.claude/CLAUDE.md` -> `agents/<profile>/AGENTS.md` (`claude`)
 - `~/.codex/AGENTS.md` -> `agents/<profile>/AGENTS.md` (`codex`)
 - `~/.gemini/AGENTS.md` -> `agents/<profile>/AGENTS.md` (`agy`)
 - `~/.ai-docs` -> `agents/<profile>/ai-docs` (deterministic progressive-disclosure tree)
+- `~/.config/agent-guardrails/policy.json` -> `agents/<profile>/guardrails.json` (when present)
 
 See `agents/README.md` for the leaf doc frontmatter contract and the 7
 deterministic correctness invariants checked by `dotfiles verify`.
@@ -51,10 +54,18 @@ dotfiles verify                         # or: task agents:verify   (prove schema
 dotfiles encrypt                        # or: task agents:encrypt  (verify, pack, encrypt per profile)
 dotfiles decrypt [all]                  # or: task agents:decrypt  (decrypt, verify, & link)
 dotfiles edit [profile] [doc]           # or: task agents:edit     (decrypt, edit, reindex, re-encrypt)
-dotfiles status                         # or: task agents:status   (identity, proofs, symlinks, hook)
+dotfiles status                         # or: task agents:status   (identity, proofs, symlinks, hook, auto-sync)
+dotfiles sync [--dry-run] [--json]      # or: task agents:sync     (fetch origin/main, auto-decrypt, heal links)
+dotfiles sync-daemon install|status     # or: task agents:sync-daemon -- status (persistent 2m timer)
 dotfiles whoami [set personal|work]     # or: task whoami
-dotfiles lock [--inactive]              # or: task agents:lock     (remove decrypted plaintext dirs)
+dotfiles lock [--inactive] [--purge-keys] # or: task agents:lock   (remove plaintext dirs and optional cached keys)
 ```
+
+### Auto-sync, local password cache, & durable daemon
+
+- **Password cache**: Successful `dotfiles decrypt`, `dotfiles encrypt`, and `./setup.sh` runs cache the verified key at `~/.config/dotfiles/keys/<profile>.key` (`0700` dir, `0600` file, never inside the git repo; pass `--no-save-key` to opt out, `--prompt` on `encrypt` to rotate, or `dotfiles lock --purge-keys` to remove). Key files with group/world permissions are refused.
+- **Safe background sync (`dotfiles sync`)**: Acquires an exclusive non-blocking flock (`~/.cache/dotfiles/sync.lock`), runs `git fetch origin main`, fast-forwards only on a clean `main` checkout, reads `origin/main:agents/<profile>.enc` on feature branches without touching git state, refuses to clobber un-encrypted local edits in `agents/<profile>/` (unless `--force-decrypt`), runs `dotfiles verify` BEFORE swapping `agents/<profile>/` atomically, and heals symlinks + harness guards.
+- **Reboot-durable daemon (`dotfiles sync-daemon install`)**: Installs a persistent `2m` `systemd --user` timer (`dotfiles-sync.timer` with `Persistent=true` and `Linger=yes` on Linux) or `launchd` LaunchAgent (`dev.atbe.dotfiles-sync` on macOS). Check status anytime with `dotfiles sync-daemon status` or `dotfiles status`.
 
 ## xagent (cross-model subagent delegation)
 
