@@ -1,0 +1,301 @@
+#!/usr/bin/env python3
+"""Fast, disk-safe workspace bootstrap helper for Worktrunk (wt) hooks.
+
+Subcommands:
+  env <src_worktree> <dst_worktree>   Copy small gitignored env files (<50ms).
+  deps <worktree>                     Warm package dependencies (e.g. bun).
+
+Safety guards:
+  - Exits immediately if <dst_worktree>/.git does not exist (prevents races
+    with `ws rm` recreating removed worktree directories).
+  - Rejects symlinks on source, destination, and destination parent dirs.
+  - Copies only files confirmed gitignored in the destination worktree.
+  - Checks free disk space (WS_MIN_FREE_GB, default 20) and free inodes
+    (WS_MIN_FREE_INODES, default 500000) before installing dependencies.
+  - On Linux, verifies Bun cache and worktree share st_dev (hardlinks work);
+    skips with a warning rather than silently deep-copying multi-GB deps.
+  - Passes `--ignore-scripts` to `bun install` unless WS_ALLOW_SCRIPTS=1.
+
+Opt-out env vars:
+  WS_SKIP_ENV=1       Skip copying local env files.
+  WS_SKIP_DEPS=1      Skip background dependency warming.
+  WS_ALLOW_SCRIPTS=1  Allow lifecycle scripts during `bun install`.
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+ENV_FILENAMES = frozenset({
+    ".env",
+    ".env.local",
+    ".env.development",
+    ".env.development.local",
+    ".dev.vars",
+    ".integration.env",
+})
+
+SKIP_DIRS = frozenset({
+    ".git",
+    "node_modules",
+    ".turbo",
+    ".next",
+    ".nuxt",
+    ".output",
+    ".cache",
+    ".venv",
+    "venv",
+    "dist",
+    "build",
+    "target",
+    "_build",
+    "deps",
+    "vendor",
+    "__pycache__",
+})
+
+MAX_ENV_DEPTH = 4
+MAX_ENV_BYTES = 1 * 1024 * 1024  # 1 MiB safety cap per env file
+DEFAULT_MIN_FREE_GB = 20.0
+DEFAULT_MIN_FREE_INODES = 500_000
+
+
+def should_skip_dir(name: str) -> bool:
+    return name in SKIP_DIRS or name.startswith(".venv") or name.endswith(".wt")
+
+
+def is_live_worktree(path: Path) -> bool:
+    return path.is_dir() and (path / ".git").exists()
+
+
+def has_symlink_component(root: Path, rel_path: Path) -> bool:
+    """True if any path component from root down to root/rel_path is a symlink."""
+    cur = root
+    for part in rel_path.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return True
+    return False
+
+
+def filter_gitignored(dst_root: Path, rel_paths: list[Path]) -> set[Path]:
+    """Return the subset of rel_paths that git considers ignored in dst_root."""
+    if not rel_paths:
+        return set()
+    stdin_payload = "\0".join(p.as_posix() for p in rel_paths) + "\0"
+    res = subprocess.run(
+        ["git", "-C", str(dst_root), "check-ignore", "-z", "--stdin"],
+        input=stdin_payload.encode("utf-8"),
+        capture_output=True,
+        check=False,
+    )
+    if res.returncode not in (0, 1):
+        return set()
+    ignored: set[Path] = set()
+    for raw in res.stdout.split(b"\0"):
+        if raw:
+            ignored.add(Path(raw.decode("utf-8", errors="surrogateescape")))
+    return ignored
+
+
+def copy_env_files(src_root: Path, dst_root: Path) -> int:
+    """Copy small gitignored local env files from src_root to dst_root safely."""
+    if os.environ.get("WS_SKIP_ENV") == "1":
+        return 0
+    if not src_root.is_dir() or not is_live_worktree(dst_root):
+        return 0
+    if src_root.resolve() == dst_root.resolve():
+        return 0
+
+    candidates: list[tuple[Path, Path]] = []
+    src_str = str(src_root)
+    for dirpath, dirnames, filenames in os.walk(src_root, followlinks=False):
+        rel_dir = os.path.relpath(dirpath, src_str)
+        depth = 0 if rel_dir == "." else rel_dir.count(os.sep) + 1
+
+        if depth >= MAX_ENV_DEPTH:
+            dirnames[:] = []
+        else:
+            dirnames[:] = [d for d in dirnames if not should_skip_dir(d)]
+
+        for fname in filenames:
+            if fname not in ENV_FILENAMES:
+                continue
+            src_file = Path(dirpath) / fname
+            if src_file.is_symlink() or not src_file.is_file():
+                continue
+            try:
+                if src_file.stat().st_size > MAX_ENV_BYTES:
+                    continue
+            except OSError:
+                continue
+
+            rel_path = src_file.relative_to(src_root)
+            dst_file = dst_root / rel_path
+            if dst_file.exists() or dst_file.is_symlink():
+                continue
+            if not dst_file.parent.is_dir():
+                continue
+            if has_symlink_component(dst_root, rel_path):
+                continue
+            candidates.append((src_file, rel_path))
+
+    if not candidates:
+        return 0
+
+    ignored_set = filter_gitignored(dst_root, [rel for _, rel in candidates])
+    copied = 0
+    for src_file, rel_path in candidates:
+        if rel_path not in ignored_set:
+            continue
+        dst_file = dst_root / rel_path
+        if dst_file.exists() or dst_file.is_symlink():
+            continue
+        try:
+            shutil.copy2(src_file, dst_file)
+            copied += 1
+        except OSError:
+            continue
+
+    return copied
+
+
+def find_bun_workspaces(root: Path) -> list[Path]:
+    """Return directories (root or depth-1 subdirs) with bun.lock + package.json."""
+    found: list[Path] = []
+    if (root / "bun.lock").is_file() and (root / "package.json").is_file():
+        found.append(root)
+
+    try:
+        entries = sorted(root.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return found
+
+    for entry in entries:
+        if not entry.is_dir() or entry.is_symlink() or should_skip_dir(entry.name):
+            continue
+        if (entry / "bun.lock").is_file() and (entry / "package.json").is_file():
+            found.append(entry)
+    return found
+
+
+def check_disk_headroom(path: Path) -> tuple[bool, str]:
+    """Verify filesystem free bytes and free inodes meet safety floors."""
+    min_gb = float(os.environ.get("WS_MIN_FREE_GB", str(DEFAULT_MIN_FREE_GB)))
+    min_inodes = int(os.environ.get("WS_MIN_FREE_INODES", str(DEFAULT_MIN_FREE_INODES)))
+
+    usage = shutil.disk_usage(path)
+    free_gb = usage.free / (1024**3)
+    if min_gb > 0 and free_gb < min_gb:
+        return (False, f"free disk {free_gb:.1f} GiB < floor {min_gb:.1f} GiB")
+
+    if hasattr(os, "statvfs") and min_inodes > 0:
+        vfs = os.statvfs(path)
+        if vfs.f_files > 0 and vfs.f_favail < min_inodes:
+            return (False, f"free inodes {vfs.f_favail:,} < floor {min_inodes:,}")
+
+    return (True, "")
+
+
+def bun_cache_dir() -> Path:
+    env_dir = os.environ.get("BUN_INSTALL_CACHE_DIR")
+    if env_dir:
+        return Path(env_dir).expanduser()
+    bun_install = os.environ.get("BUN_INSTALL")
+    if bun_install:
+        return Path(bun_install).expanduser() / "install" / "cache"
+    return Path.home() / ".bun" / "install" / "cache"
+
+
+def same_filesystem_for_hardlinks(cache_path: Path, target_path: Path) -> bool:
+    """True when cache_path (or its nearest existing ancestor) shares st_dev with target."""
+    probe = cache_path
+    while not probe.exists() and probe.parent != probe:
+        probe = probe.parent
+    try:
+        return os.stat(probe).st_dev == os.stat(target_path).st_dev
+    except OSError:
+        return False
+
+
+def warm_deps(dst_root: Path) -> int:
+    """Install Bun workspaces safely when hardlinks and disk headroom are verified."""
+    if os.environ.get("WS_SKIP_DEPS") == "1":
+        return 0
+    if not is_live_worktree(dst_root):
+        return 0
+
+    bun_bin = shutil.which("bun")
+    if not bun_bin:
+        return 0
+
+    workspaces = find_bun_workspaces(dst_root)
+    if not workspaces:
+        return 0
+
+    ok, reason = check_disk_headroom(dst_root)
+    if not ok:
+        print(f"ws-bootstrap: skipping deps ({reason})", file=sys.stderr)
+        return 0
+
+    # On Linux, Bun hardlinks from its global cache only when on the same device;
+    # across devices it silently falls back to full multi-GB copies.
+    if sys.platform.startswith("linux"):
+        cache = bun_cache_dir()
+        if not same_filesystem_for_hardlinks(cache, dst_root):
+            print(
+                f"ws-bootstrap: skipping bun install (cache {cache} is on a different "
+                f"filesystem than {dst_root}; would deep-copy instead of hardlinking)",
+                file=sys.stderr,
+            )
+            return 0
+
+    allow_scripts = os.environ.get("WS_ALLOW_SCRIPTS") == "1"
+    installed = 0
+    for ws_dir in workspaces:
+        # Re-verify before every install so a concurrent `ws rm` never gets recreated.
+        if not is_live_worktree(dst_root) or not ws_dir.is_dir():
+            break
+        if (ws_dir / "node_modules").is_dir():
+            continue
+        cmd = [bun_bin, "install", "--frozen-lockfile"]
+        if not allow_scripts:
+            cmd.append("--ignore-scripts")
+        res = subprocess.run(cmd, cwd=ws_dir, check=False)
+        if res.returncode == 0:
+            installed += 1
+    return installed
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) < 2 or argv[1] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0
+
+    cmd = argv[1]
+    if cmd == "env":
+        if len(argv) != 4:
+            print("Usage: ws-bootstrap env <src_worktree> <dst_worktree>", file=sys.stderr)
+            return 2
+        copied = copy_env_files(Path(argv[2]), Path(argv[3]))
+        if copied > 0:
+            print(f"ws-bootstrap: copied {copied} env file(s)")
+        return 0
+
+    if cmd == "deps":
+        if len(argv) != 3:
+            print("Usage: ws-bootstrap deps <worktree>", file=sys.stderr)
+            return 2
+        warm_deps(Path(argv[2]))
+        return 0
+
+    print(f"Unknown subcommand: {cmd}", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

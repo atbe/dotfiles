@@ -67,6 +67,31 @@ dotfiles lock [--inactive] [--purge-keys] # or: task agents:lock   (remove plain
 - **Safe background sync (`dotfiles sync`)**: Acquires an exclusive non-blocking flock (`~/.cache/dotfiles/sync.lock`), runs `git fetch origin main`, fast-forwards only on a clean `main` checkout, reads `origin/main:agents/<profile>.enc` on feature branches without touching git state, refuses to clobber un-encrypted local edits in `agents/<profile>/` (unless `--force-decrypt`), runs `dotfiles verify` BEFORE swapping `agents/<profile>/` atomically, and heals symlinks + harness guards.
 - **Reboot-durable daemon (`dotfiles sync-daemon install`)**: Installs a persistent `2m` `systemd --user` timer (`dotfiles-sync.timer` with `Persistent=true` and `Linger=yes` on Linux) or `launchd` LaunchAgent (`dev.atbe.dotfiles-sync` on macOS). Check status anytime with `dotfiles sync-daemon status` or `dotfiles status`.
 
+## Agent workspaces (wt + ws)
+
+Parallel agent workspaces use [Worktrunk (`wt`)](https://worktrunk.dev) for managed
+Git worktrees paired with `ws`, a thin cross-repo wrapper in `scripts/ws-core`
+and `global/ws/ws.sh`. Worktrees live in `<repo>.wt/<branch>` next to each
+canonical repo, share the `.git` object store, copy small local `.env`/`.dev.vars`
+files in `pre-start` (`scripts/ws-bootstrap`), and warm Bun dependencies in
+`post-start`.
+
+Install or refresh on any machine with `task ws:install` (or `./scripts/install-ws.sh`).
+
+```sh
+ws                              # Pick any active workspace across ~/code and ~/dotfiles
+ws myrepo                       # Spin up fresh slot (ws-1, ws-2, ...) and cd in
+ws myrepo -a                    # Fresh slot + launch Antigravity (agy)
+ws myrepo fix-auth --claude     # Create/switch branch + launch Claude Code
+ws myrepo pr:123 --codex        # Check out PR #123 (hooks off) + launch Codex
+ws owner/repo feat-x            # Clone if missing, then open workspace
+ws ls                           # Fast parallel cross-repo dashboard + disk headroom
+ws disk [myrepo]                # Exclusive disk size (no hardlink inflation), inodes, orphans
+ws gc --all [--apply]           # Preview or reclaim idle build caches, orphans, merged worktrees
+ws rm [-f] [-D]                 # Remove worktree (reaps background procs) and return to main
+ws prune --all --dry-run        # Preview merged/stale worktrees via Worktrunk
+```
+
 ## xagent (cross-model subagent delegation)
 
 [atbe/xagent](https://github.com/atbe/xagent) is a zero-dependency Go CLI and stdio MCP server that lets `claude`,

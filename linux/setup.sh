@@ -198,4 +198,7 @@ if [[ ! -f "$HOME/.config/fish/functions/fundle.fish" ]]; then
 fi
 fish -c 'fundle install'
 
+printf '\n==> Installing Worktrunk (wt) and ws workspace tooling\n'
+"$dotfiles_dir/scripts/install-ws.sh"
+
 printf '\n==> Setup complete. Start a new shell to load the configuration.\n'

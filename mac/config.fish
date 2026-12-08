@@ -38,3 +38,8 @@ brew command command-not-found-init > /dev/null; and . (brew command-not-found-i
 
 # autojump config
  [ -f /usr/local/share/autojump/autojump.fish  ]; and source /usr/local/share/autojump/autojump.fish
+
+# Worktrunk (wt) + cross-repo workspace wrapper (ws)
+if test -r "$HOME/.config/ws/ws.fish"
+    source "$HOME/.config/ws/ws.fish"
+end

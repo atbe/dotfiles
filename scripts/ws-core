@@ -1,0 +1,1512 @@
+#!/usr/bin/env python3
+"""ws - Disk-safe cross-repo workspace manager built on Worktrunk (wt).
+
+Spin up full isolated folders for parallel work and AI coding agents from any
+directory without duplicating multi-GB .git stores or filling up your disk.
+
+Usage:
+  ws                                      Interactive picker across all workspaces
+  ws <repo> [branch|pr:N] [flags]         Create or switch to a workspace in <repo>
+  ws open <repo> [branch] [flags]         Same as above (avoids subcommand collisions)
+  ws ls [repo]                            List live workspaces across all repos
+  ws disk [repo]                          Show exclusive disk usage, inodes, and orphans
+  ws gc [repo|--all] [--apply] [--days N] Preview or reclaim idle build caches/orphans
+  ws rm [repo] [branch] [-f] [-D]         Remove current or chosen workspace safely
+  ws prune [repo|--all] [--dry-run]       Sweep merged/stale worktrees via Worktrunk
+  ws main                                 Jump to the canonical main repo
+  ws repos                                List discovered canonical repositories
+  ws doctor                               Check wt, hooks, config, disk, and plugins
+
+Quick examples:
+  ws myrepo                           Spin up fresh slot (ws-1, ws-2, ...) and cd in
+  ws myrepo -a                        Fresh folder + launch Antigravity (agy)
+  ws myrepo fix-billing --claude      Create/switch branch + launch Claude Code
+  ws myrepo pr:1234 --codex           Check out PR #1234 (hooks off) + launch Codex
+  ws myrepo fix-bug -x nvim           Create/switch + run any command
+  ws owner/repo feat-x                Clone if missing, then open workspace
+  ws ls                               See every active workspace across ~/code
+  ws disk myrepo                      Inspect real exclusive GiB, inodes, and orphans
+  ws gc --all                         Dry-run cleanup of idle build dirs & orphans
+  ws gc --all --apply                 Apply safe cleanup (never deletes dirty/unpushed)
+  ws rm                               Remove current worktree and return to main repo
+
+Flags for opening a workspace:
+  -a, --agy                 Launch Antigravity CLI (agy) after switching
+      --claude              Launch Claude Code (claude) after switching
+      --codex               Launch Codex (codex) after switching
+  -x, --execute <cmd>       Run <cmd> in the workspace (pass extra args after --)
+  -b, --base <ref>          Base branch/ref when creating a new branch
+      --no-hooks            Skip Worktrunk pre-start/post-start bootstrap hooks
+      --trust-hooks         Allow hooks on pr:N / PR-URL checkouts (skipped by default)
+      --force-cap           Bypass WS_MAX_WORKTREES cap for this creation
+      --no-cd               Keep caller shell directory (still runs -x inside target)
+
+Flags for ws rm:
+  -f, --force               Remove even if the worktree has uncommitted changes
+  -D, --delete-unmerged     Also delete an unmerged local branch
+
+Environment:
+  WS_ROOTS                  Colon-separated roots to scan (default: ~/code:~/dotfiles)
+  WS_CLONE_DIR              Where `ws owner/repo` clones new repos (default: ~/code)
+  WS_MIN_FREE_GB            Minimum free disk GiB required to create (default: 20)
+  WS_MIN_FREE_INODES        Minimum free inodes required to create (default: 500000)
+  WS_MAX_WORKTREES          Max live linked worktrees per repo (default: 12; 0=off)
+  WS_SKIP_ENV=1             Skip copying local .env/.dev.vars in pre-start hook
+  WS_SKIP_DEPS=1            Skip background dependency install in post-start hook
+  WS_ALLOW_SCRIPTS=1        Allow lifecycle scripts during background bun install
+"""
+
+from __future__ import annotations
+
+import concurrent.futures
+import contextlib
+import fcntl
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Iterator, Sequence
+
+SKIP_SCAN_DIRS = frozenset({
+    ".git",
+    "node_modules",
+    ".venv",
+    "venv",
+    ".cache",
+    "dist",
+    "build",
+    "target",
+    "_build",
+})
+
+RECLAIMABLE_BUILD_DIRS = frozenset({
+    "node_modules",
+    "dist",
+    ".turbo",
+    ".next",
+    ".nuxt",
+    ".output",
+    "_build",
+    "deps",
+    "target",
+    ".venv",
+})
+
+SUBCOMMANDS = (
+    "ls",
+    "disk",
+    "gc",
+    "rm",
+    "prune",
+    "main",
+    "repos",
+    "doctor",
+    "open",
+    "help",
+)
+
+SLOT_PREFIX = "ws-"
+SLOT_PATTERN = re.compile(r"^ws-(\d+)$")
+GITHUB_SHORTHAND_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+PR_REF_RE = re.compile(r"^(pr:\d+|mr:\d+|https?://.*/(pull|merge_requests)/\d+.*)$")
+
+DEFAULT_MIN_FREE_GB = 20.0
+DEFAULT_MIN_FREE_INODES = 500_000
+DEFAULT_MAX_WORKTREES = 12
+DEFAULT_GC_IDLE_DAYS = 7
+
+
+@dataclass(frozen=True)
+class RepoInfo:
+    name: str
+    path: Path
+    remote_id: str = ""    # host/owner/repo (lowercase)
+    remote_slug: str = ""  # owner/repo (lowercase)
+
+
+@dataclass(frozen=True)
+class WorktreeEntry:
+    repo_name: str
+    repo_path: Path
+    path: Path
+    branch: str
+    is_main: bool
+    is_prunable: bool
+    is_detached: bool
+    dirty_count: int = 0
+
+
+def default_roots() -> list[Path]:
+    raw = os.environ.get("WS_ROOTS")
+    if raw:
+        return [Path(p).expanduser() for p in raw.split(":") if p.strip()]
+    home = Path.home()
+    return [home / "code", home / "dotfiles"]
+
+
+def default_clone_dir() -> Path:
+    raw = os.environ.get("WS_CLONE_DIR")
+    if raw:
+        return Path(raw).expanduser()
+    return Path.home() / "code"
+
+
+def parse_remote_identity(url: str) -> tuple[str, str]:
+    """Return (host/owner/repo, owner/repo) in lowercase from SSH or HTTPS git URLs."""
+    u = url.strip()
+    if not u:
+        return ("", "")
+    if u.endswith(".git"):
+        u = u[:-4]
+    u = u.rstrip("/")
+
+    # SSH scp-like: git@github.com:owner/repo
+    m_scp = re.match(r"^(?:[^@]+@)?([^:/]+):(.+)$", u)
+    if m_scp and "://" not in u:
+        host = m_scp.group(1).lower()
+        slug = m_scp.group(2).strip("/").lower()
+        return (f"{host}/{slug}", slug)
+
+    # URL form: https://github.com/owner/repo or ssh://git@host:2222/owner/repo
+    m_url = re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://(?:[^@/]+@)?([^/]+)/(.+)$", u)
+    if m_url:
+        host = m_url.group(1).lower()
+        slug = m_url.group(2).strip("/").lower()
+        return (f"{host}/{slug}", slug)
+
+    return ("", "")
+
+
+def is_canonical_git_repo(path: Path) -> bool:
+    """True if path is a primary git repo (.git is a directory, not a worktree file)."""
+    git_entry = path / ".git"
+    return git_entry.is_dir() and not git_entry.is_symlink()
+
+
+def git_remote_identity(repo_path: Path) -> tuple[str, str]:
+    res = subprocess.run(
+        ["git", "-C", str(repo_path), "config", "--get", "remote.origin.url"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        return ("", "")
+    return parse_remote_identity(res.stdout)
+
+
+def discover_repos(roots: Sequence[Path], max_depth: int = 2) -> list[RepoInfo]:
+    """Find canonical git repos under roots up to max_depth, skipping *.wt dirs."""
+    seen: set[Path] = set()
+    repos: list[RepoInfo] = []
+
+    def scan(directory: Path, depth: int) -> None:
+        if not directory.is_dir():
+            return
+        try:
+            resolved = directory.resolve()
+        except OSError:
+            return
+        if resolved in seen:
+            return
+
+        if is_canonical_git_repo(resolved):
+            seen.add(resolved)
+            remote_id, remote_slug = git_remote_identity(resolved)
+            repos.append(
+                RepoInfo(
+                    name=resolved.name,
+                    path=resolved,
+                    remote_id=remote_id,
+                    remote_slug=remote_slug,
+                )
+            )
+            return
+
+        if depth >= max_depth:
+            return
+
+        try:
+            children = sorted(resolved.iterdir(), key=lambda p: p.name)
+        except OSError:
+            return
+
+        for child in children:
+            if not child.is_dir() or child.is_symlink():
+                continue
+            cname = child.name
+            if cname in SKIP_SCAN_DIRS or cname.startswith(".") or cname.endswith(".wt"):
+                continue
+            if (child / ".git").is_file():
+                continue
+            scan(child, depth + 1)
+
+    for root in roots:
+        scan(root, 0)
+
+    repos.sort(key=lambda r: (r.name.lower(), len(r.path.parts), str(r.path)))
+    return repos
+
+
+def parse_worktree_porcelain(output: str, repo_name: str, repo_path: Path) -> list[WorktreeEntry]:
+    """Parse `git worktree list --porcelain` into structured entries."""
+    entries: list[WorktreeEntry] = []
+    blocks = [b for b in output.strip().split("\n\n") if b.strip()]
+    canonical = repo_path.resolve()
+
+    for block in blocks:
+        wt_path: Path | None = None
+        branch = ""
+        is_detached = False
+        is_prunable = False
+        is_bare = False
+
+        for line in block.splitlines():
+            if line.startswith("worktree "):
+                wt_path = Path(line[len("worktree "):].strip())
+            elif line.startswith("branch "):
+                ref = line[len("branch "):].strip()
+                branch = ref[len("refs/heads/"):] if ref.startswith("refs/heads/") else ref
+            elif line == "detached":
+                is_detached = True
+            elif line == "bare":
+                is_bare = True
+            elif line == "prunable" or line.startswith("prunable "):
+                is_prunable = True
+
+        if wt_path is None or is_bare:
+            continue
+        if not wt_path.exists():
+            is_prunable = True
+
+        try:
+            is_main = wt_path.resolve() == canonical
+        except OSError:
+            is_main = wt_path == repo_path
+
+        if not branch:
+            branch = "(detached)" if is_detached else "(unknown)"
+
+        entries.append(
+            WorktreeEntry(
+                repo_name=repo_name,
+                repo_path=canonical,
+                path=wt_path,
+                branch=branch,
+                is_main=is_main,
+                is_prunable=is_prunable,
+                is_detached=is_detached,
+            )
+        )
+    return entries
+
+
+def count_dirty_files(wt_path: Path) -> int:
+    res = subprocess.run(
+        ["git", "-C", str(wt_path), "status", "--porcelain"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        return 0
+    return sum(1 for line in res.stdout.splitlines() if line.strip())
+
+
+def list_repo_worktrees(repo: RepoInfo, include_dirty: bool = True) -> tuple[list[WorktreeEntry], int]:
+    """Return (live_worktrees, prunable_count) for a repo."""
+    res = subprocess.run(
+        ["git", "-C", str(repo.path), "worktree", "list", "--porcelain"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        return ([], 0)
+
+    raw = parse_worktree_porcelain(res.stdout, repo.name, repo.path)
+    prunable = sum(1 for e in raw if e.is_prunable)
+    live_raw = [e for e in raw if not e.is_prunable]
+
+    if not include_dirty or not live_raw:
+        return (live_raw, prunable)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(live_raw))) as pool:
+        dirty_counts = list(pool.map(lambda e: count_dirty_files(e.path), live_raw))
+
+    live = [
+        WorktreeEntry(
+            repo_name=e.repo_name,
+            repo_path=e.repo_path,
+            path=e.path,
+            branch=e.branch,
+            is_main=e.is_main,
+            is_prunable=False,
+            is_detached=e.is_detached,
+            dirty_count=dirty,
+        )
+        for e, dirty in zip(live_raw, dirty_counts)
+    ]
+    return (live, prunable)
+
+
+def find_orphan_wt_dirs(repo: RepoInfo, live_entries: Sequence[WorktreeEntry]) -> list[Path]:
+    """Return dirs under <repo>.wt/ that are not registered in git worktree list and lack .git."""
+    wt_parent = repo.path.parent / f"{repo.name}.wt"
+    if not wt_parent.is_dir():
+        return []
+    registered = set()
+    for e in live_entries:
+        try:
+            registered.add(e.path.resolve())
+        except OSError:
+            registered.add(e.path)
+
+    orphans: list[Path] = []
+    try:
+        children = sorted(wt_parent.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return []
+
+    for child in children:
+        if not child.is_dir() or child.is_symlink():
+            continue
+        try:
+            resolved = child.resolve()
+        except OSError:
+            continue
+        if resolved in registered:
+            continue
+        # Only treat as orphan if it does not even have a .git pointer (e.g. leftover
+        # node_modules recreated by a background install, or an aborted checkout).
+        if not (child / ".git").exists():
+            orphans.append(child)
+    return orphans
+
+
+def next_slot_name(existing_branches: Sequence[str], existing_dir_names: Sequence[str]) -> str:
+    """Choose the lowest unused ws-N name across both branches and worktree dirs."""
+    used: set[int] = set()
+    for name in list(existing_branches) + list(existing_dir_names):
+        m = SLOT_PATTERN.match(name.strip())
+        if m:
+            used.add(int(m.group(1)))
+    n = 1
+    while n in used:
+        n += 1
+    return f"{SLOT_PREFIX}{n}"
+
+
+def repo_local_branches(repo_path: Path) -> list[str]:
+    res = subprocess.run(
+        ["git", "-C", str(repo_path), "for-each-ref", "--format=%(refname:short)", "refs/heads"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        return []
+    return [line.strip() for line in res.stdout.splitlines() if line.strip()]
+
+
+def branch_or_remote_exists(repo_path: Path, branch: str) -> bool:
+    for ref in (f"refs/heads/{branch}", f"refs/remotes/origin/{branch}"):
+        res = subprocess.run(
+            ["git", "-C", str(repo_path), "show-ref", "--verify", "--quiet", ref],
+            check=False,
+        )
+        if res.returncode == 0:
+            return True
+    return False
+
+
+def current_canonical_repo(cwd: Path | None = None) -> RepoInfo | None:
+    """Return the canonical main RepoInfo for cwd (even if inside a linked worktree)."""
+    start = cwd or Path.cwd()
+    res = subprocess.run(
+        ["git", "-C", str(start), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        return None
+    common = Path(res.stdout.strip())
+    root = common.parent if common.name == ".git" else common
+    if not root.is_dir():
+        return None
+    remote_id, remote_slug = git_remote_identity(root)
+    return RepoInfo(name=root.name, path=root.resolve(), remote_id=remote_id, remote_slug=remote_slug)
+
+
+def current_worktree_root(cwd: Path | None = None) -> Path | None:
+    start = cwd or Path.cwd()
+    res = subprocess.run(
+        ["git", "-C", str(start), "rev-parse", "--show-toplevel"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        return None
+    return Path(res.stdout.strip()).resolve()
+
+
+def format_disambiguation_hints(matches: Sequence[RepoInfo]) -> str:
+    hints: list[str] = []
+    for r in matches[:6]:
+        parent = r.path.parent.name
+        hints.append(f"{parent}/{r.name} ({r.path})")
+    return ", ".join(hints)
+
+
+def resolve_repo_query(query: str, repos: Sequence[RepoInfo]) -> tuple[RepoInfo | None, str | None]:
+    """Resolve a repo query to a RepoInfo or return (None, clone_spec) if remote."""
+    if query == ".":
+        cur = current_canonical_repo()
+        if cur is None:
+            raise ValueError("Not inside a git repository.")
+        return (cur, None)
+
+    if query.startswith((".", "/", "~")):
+        expanded = Path(query).expanduser()
+        if expanded.exists():
+            cur = current_canonical_repo(expanded)
+            if cur is not None:
+                return (cur, None)
+        raise ValueError(f"Path '{query}' is not a git repository.")
+
+    # Full remote URL: match strictly by host/owner/repo.
+    if query.startswith(("https://", "http://", "git@", "ssh://")):
+        want_id, _ = parse_remote_identity(query)
+        url_matches = [r for r in repos if want_id and r.remote_id == want_id]
+        if len(url_matches) == 1:
+            return (url_matches[0], None)
+        if len(url_matches) > 1:
+            raise ValueError(
+                f"Multiple local clones match '{query}': {format_disambiguation_hints(url_matches)}"
+            )
+        return (None, query)
+
+    q_lower = query.lower().strip("/")
+
+    # Subpath match (e.g. `team/api` or `code/api`)
+    if "/" in q_lower:
+        suffix = "/" + q_lower
+        sub_matches = [r for r in repos if str(r.path).lower().endswith(suffix)]
+        if len(sub_matches) == 1:
+            return (sub_matches[0], None)
+        if len(sub_matches) > 1:
+            raise ValueError(
+                f"Ambiguous repo path '{query}': {format_disambiguation_hints(sub_matches)}"
+            )
+
+        # Exact remote slug match (e.g. `org/project`)
+        slug_matches = [r for r in repos if r.remote_slug == q_lower]
+        if len(slug_matches) == 1:
+            return (slug_matches[0], None)
+        if len(slug_matches) > 1:
+            raise ValueError(
+                f"Multiple local clones match '{query}': {format_disambiguation_hints(slug_matches)}"
+            )
+
+        if GITHUB_SHORTHAND_RE.match(query):
+            return (None, query)
+
+    # Exact directory name match: reject duplicates rather than picking wrong clone.
+    exact = [r for r in repos if r.name.lower() == q_lower]
+    if len(exact) == 1:
+        return (exact[0], None)
+    if len(exact) > 1:
+        raise ValueError(
+            f"Ambiguous repo name '{query}'. Specify parent/name: "
+            f"{format_disambiguation_hints(exact)}"
+        )
+
+    # Unique prefix match
+    prefix = [r for r in repos if r.name.lower().startswith(q_lower)]
+    if len(prefix) == 1:
+        return (prefix[0], None)
+    if len(prefix) > 1:
+        raise ValueError(
+            f"Ambiguous repo prefix '{query}': {format_disambiguation_hints(prefix)}"
+        )
+
+    raise ValueError(
+        f"Repository '{query}' not found in WS_ROOTS. "
+        f"Run 'ws repos' to list local repos or pass 'owner/repo' to clone."
+    )
+
+
+def clone_remote_repo(spec: str, clone_dir: Path) -> RepoInfo:
+    _, slug = parse_remote_identity(spec)
+    repo_name = (slug or spec).rstrip("/").split("/")[-1]
+    dest = clone_dir / repo_name
+    if dest.exists():
+        cur = current_canonical_repo(dest)
+        if cur is not None:
+            return cur
+        raise ValueError(f"Clone target {dest} already exists and is not a git repo.")
+
+    clone_dir.mkdir(parents=True, exist_ok=True)
+    gh_bin = shutil.which("gh")
+    if gh_bin and GITHUB_SHORTHAND_RE.match(spec):
+        cmd = [gh_bin, "repo", "clone", spec, str(dest)]
+    else:
+        url = spec if spec.startswith(("https://", "http://", "git@", "ssh://")) else f"https://github.com/{spec}.git"
+        cmd = ["git", "clone", url, str(dest)]
+
+    print(f"Cloning {spec} -> {dest}", file=sys.stderr)
+    res = subprocess.run(cmd, check=False)
+    if res.returncode != 0:
+        raise RuntimeError(f"Clone failed with exit code {res.returncode}")
+    remote_id, remote_slug = git_remote_identity(dest)
+    return RepoInfo(name=dest.name, path=dest.resolve(), remote_id=remote_id, remote_slug=remote_slug)
+
+
+def filesystem_stats(path: Path) -> tuple[float, float, int, int]:
+    """Return (free_gib, total_gib, free_inodes, total_inodes) for path's mount."""
+    probe = path if path.exists() else path.parent
+    usage = shutil.disk_usage(probe)
+    free_gib = usage.free / (1024**3)
+    total_gib = usage.total / (1024**3)
+    free_inodes = 0
+    total_inodes = 0
+    if hasattr(os, "statvfs"):
+        vfs = os.statvfs(probe)
+        free_inodes = int(vfs.f_favail)
+        total_inodes = int(vfs.f_files)
+    return (free_gib, total_gib, free_inodes, total_inodes)
+
+
+def enforce_creation_guards(repo: RepoInfo, force_cap: bool) -> None:
+    """Block new worktree creation if disk/inodes are below floor or repo hit cap."""
+    free_gib, _, free_inodes, total_inodes = filesystem_stats(repo.path.parent)
+    min_gb = float(os.environ.get("WS_MIN_FREE_GB", str(DEFAULT_MIN_FREE_GB)))
+    min_inodes = int(os.environ.get("WS_MIN_FREE_INODES", str(DEFAULT_MIN_FREE_INODES)))
+    max_wt = int(os.environ.get("WS_MAX_WORKTREES", str(DEFAULT_MAX_WORKTREES)))
+
+    if min_gb > 0 and free_gib < min_gb:
+        raise RuntimeError(
+            f"Refusing to create worktree: only {free_gib:.1f} GiB free "
+            f"(floor WS_MIN_FREE_GB={min_gb:.1f}). Run `ws disk` or `ws gc --all`."
+        )
+    if total_inodes > 0 and min_inodes > 0 and free_inodes < min_inodes:
+        raise RuntimeError(
+            f"Refusing to create worktree: only {free_inodes:,} free inodes "
+            f"(floor WS_MIN_FREE_INODES={min_inodes:,}). Run `ws disk` or `ws gc --all`."
+        )
+
+    if not force_cap and max_wt > 0:
+        live, _ = list_repo_worktrees(repo, include_dirty=False)
+        linked_count = sum(1 for e in live if not e.is_main)
+        if linked_count >= max_wt:
+            raise RuntimeError(
+                f"Refusing to create worktree: '{repo.name}' already has {linked_count} "
+                f"live worktrees (cap WS_MAX_WORKTREES={max_wt}). "
+                f"Run `ws disk {repo.name}`, `ws gc {repo.name}`, or pass --force-cap."
+            )
+
+
+@contextlib.contextmanager
+def repo_slot_lock(repo_path: Path) -> Iterator[None]:
+    """Exclusive flock guarding atomic slot selection + creation per repository."""
+    lock_path = repo_path / ".git" / "ws-slot.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock_path, "a+", encoding="utf-8") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+def emit_cd(path: Path) -> None:
+    cd_file = os.environ.get("WS_CD_FILE")
+    if cd_file:
+        Path(cd_file).write_text(str(path) + "\n", encoding="utf-8")
+    else:
+        print(str(path))
+
+
+def emit_exec(argv: Sequence[str], target_dir: Path) -> int:
+    if not argv:
+        return 0
+    exec_file = os.environ.get("WS_EXEC_FILE")
+    exec_dir_file = os.environ.get("WS_EXEC_DIR_FILE")
+    if exec_file:
+        # NUL-terminate every arg so trailing empty arguments are preserved losslessly.
+        Path(exec_file).write_bytes(b"".join(a.encode("utf-8") + b"\0" for a in argv))
+        if exec_dir_file:
+            Path(exec_dir_file).write_text(str(target_dir) + "\n", encoding="utf-8")
+        return 0
+    res = subprocess.run(list(argv), cwd=target_dir, check=False)
+    return res.returncode
+
+
+def require_wt() -> str:
+    wt_bin = shutil.which("wt")
+    if not wt_bin:
+        raise RuntimeError(
+            "Worktrunk (wt) is not installed. Run ~/dotfiles/scripts/install-worktrunk.sh "
+            "or `brew install worktrunk`."
+        )
+    return wt_bin
+
+
+def interactive_pick(entries: Sequence[WorktreeEntry], prompt: str) -> tuple[WorktreeEntry | None, int]:
+    """Return (chosen_entry, exit_code). Exits non-zero when interactive pick needs a TTY."""
+    if not entries:
+        print("No workspaces found.", file=sys.stderr)
+        return (None, 1)
+
+    if not sys.stdin.isatty():
+        print(f"ws: interactive selection requires a TTY (pass repo/branch explicitly).", file=sys.stderr)
+        return (None, 2)
+
+    fzf_bin = shutil.which("fzf")
+    lines: list[str] = []
+    for idx, e in enumerate(entries):
+        state = f"dirty({e.dirty_count})" if e.dirty_count > 0 else ("main" if e.is_main else "clean")
+        lines.append(f"{idx}\t{e.repo_name:<20}\t{e.branch:<36}\t{state:<10}\t{e.path}")
+
+    if fzf_bin:
+        res = subprocess.run(
+            [
+                fzf_bin,
+                "--height=50%",
+                "--reverse",
+                "--delimiter=\t",
+                "--with-nth=2,3,4,5",
+                f"--prompt={prompt}> ",
+            ],
+            input="\n".join(lines),
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        if res.returncode != 0 or not res.stdout.strip():
+            return (None, 0)
+        chosen_idx = int(res.stdout.split("\t", 1)[0])
+        return (entries[chosen_idx], 0)
+
+    for idx, e in enumerate(entries, start=1):
+        state = f"dirty({e.dirty_count})" if e.dirty_count > 0 else ("main" if e.is_main else "clean")
+        print(f"  {idx:>2}) {e.repo_name:<18}  {e.branch:<34}  {state:<10}  {e.path}", file=sys.stderr)
+
+    try:
+        raw = input(f"{prompt} [1-{len(entries)}, Enter to cancel]: ").strip()
+    except (EOFError, KeyboardInterrupt):
+        return (None, 0)
+    if not raw:
+        return (None, 0)
+    if not raw.isdigit():
+        print(f"Invalid selection: {raw}", file=sys.stderr)
+        return (None, 2)
+    choice = int(raw)
+    if choice < 1 or choice > len(entries):
+        print(f"Selection out of range: {choice}", file=sys.stderr)
+        return (None, 2)
+    return (entries[choice - 1], 0)
+
+
+def parse_open_args(args: Sequence[str]) -> dict[str, object]:
+    """Parse flags and positional args for `ws [open] <repo> [branch] [flags] [-- cmd-args]`."""
+    exec_args: list[str] = []
+    rest = list(args)
+    if "--" in rest:
+        sep = rest.index("--")
+        exec_args = rest[sep + 1:]
+        rest = rest[:sep]
+
+    exec_cmd: str | None = None
+    base_ref: str | None = None
+    no_hooks = False
+    trust_hooks = False
+    force_cap = False
+    no_cd = False
+    positionals: list[str] = []
+
+    i = 0
+    while i < len(rest):
+        tok = rest[i]
+        if tok in ("-h", "--help"):
+            return {"help": True}
+        if tok in ("-a", "--agy"):
+            exec_cmd = "agy"
+        elif tok in ("-c", "--claude"):
+            exec_cmd = "claude"
+        elif tok == "--codex":
+            exec_cmd = "codex"
+        elif tok in ("-x", "--execute"):
+            if i + 1 >= len(rest):
+                raise ValueError(f"{tok} requires a command argument.")
+            i += 1
+            exec_cmd = rest[i]
+        elif tok in ("-b", "--base"):
+            if i + 1 >= len(rest):
+                raise ValueError(f"{tok} requires a base branch argument.")
+            i += 1
+            base_ref = rest[i]
+        elif tok == "--no-hooks":
+            no_hooks = True
+        elif tok == "--trust-hooks":
+            trust_hooks = True
+        elif tok == "--force-cap":
+            force_cap = True
+        elif tok == "--no-cd":
+            no_cd = True
+        elif tok.startswith("-"):
+            raise ValueError(f"Unknown option: {tok}")
+        else:
+            positionals.append(tok)
+        i += 1
+
+    return {
+        "help": False,
+        "positionals": positionals,
+        "exec_cmd": exec_cmd,
+        "exec_args": exec_args,
+        "base_ref": base_ref,
+        "no_hooks": no_hooks,
+        "trust_hooks": trust_hooks,
+        "force_cap": force_cap,
+        "no_cd": no_cd,
+    }
+
+
+def extract_wt_json_path(stdout: str) -> Path | None:
+    """Parse target worktree path from `wt switch --format=json` stdout."""
+    text = stdout.strip()
+    if not text:
+        return None
+    try:
+        payload = json.loads(text)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    for key in ("path", "worktree_path", "target"):
+        val = payload.get(key)
+        if isinstance(val, str) and val:
+            return Path(val)
+    wt_obj = payload.get("worktree")
+    if isinstance(wt_obj, dict):
+        val = wt_obj.get("path")
+        if isinstance(val, str) and val:
+            return Path(val)
+    return None
+
+
+def cmd_open(args: Sequence[str]) -> int:
+    parsed = parse_open_args(args)
+    if parsed.get("help"):
+        print(__doc__.strip())
+        return 0
+
+    positionals: list[str] = parsed["positionals"]  # type: ignore[assignment]
+    exec_cmd: str | None = parsed["exec_cmd"]  # type: ignore[assignment]
+    exec_args: list[str] = parsed["exec_args"]  # type: ignore[assignment]
+    base_ref: str | None = parsed["base_ref"]  # type: ignore[assignment]
+    no_hooks: bool = parsed["no_hooks"]  # type: ignore[assignment]
+    trust_hooks: bool = parsed["trust_hooks"]  # type: ignore[assignment]
+    force_cap: bool = parsed["force_cap"]  # type: ignore[assignment]
+    no_cd: bool = parsed["no_cd"]  # type: ignore[assignment]
+
+    repos = discover_repos(default_roots())
+
+    # No positional args: interactive workspace picker across all repos.
+    if not positionals:
+        all_entries: list[WorktreeEntry] = []
+        for repo in repos:
+            live, _ = list_repo_worktrees(repo, include_dirty=True)
+            all_entries.extend(live)
+        chosen, pick_rc = interactive_pick(all_entries, "ws")
+        if chosen is None:
+            return pick_rc
+        if not no_cd:
+            emit_cd(chosen.path)
+        else:
+            print(chosen.path)
+        if exec_cmd:
+            return emit_exec([exec_cmd, *exec_args], chosen.path)
+        return 0
+
+    wt_bin = require_wt()
+    repo_query = positionals[0]
+    branch_arg = positionals[1] if len(positionals) >= 2 else None
+    if len(positionals) > 2:
+        raise ValueError(f"Unexpected extra arguments: {' '.join(positionals[2:])}")
+
+    repo, clone_spec = resolve_repo_query(repo_query, repos)
+    if repo is None:
+        assert clone_spec is not None
+        repo = clone_remote_repo(clone_spec, default_clone_dir())
+
+    is_pr = branch_arg is not None and bool(PR_REF_RE.match(branch_arg))
+    effective_no_hooks = no_hooks or (is_pr and not trust_hooks)
+    if is_pr and not trust_hooks and not no_hooks:
+        print(
+            "ws: skipping hooks for PR checkout (pass --trust-hooks to enable env/deps hooks).",
+            file=sys.stderr,
+        )
+
+    def run_wt_switch(target_branch: str, create: bool) -> tuple[int, Path | None]:
+        wt_cmd: list[str] = [wt_bin, "-C", str(repo.path), "switch", "--format=json"]
+        if effective_no_hooks:
+            wt_cmd.append("--no-hooks")
+        if base_ref:
+            wt_cmd.extend(["--base", base_ref])
+        if create:
+            wt_cmd.extend(["--create", target_branch])
+        else:
+            wt_cmd.append(target_branch)
+
+        with tempfile.NamedTemporaryFile(prefix="ws-wt-cd-", delete=False) as tf:
+            wt_cd_file = Path(tf.name)
+        try:
+            env = os.environ.copy()
+            env["WORKTRUNK_DIRECTIVE_CD_FILE"] = str(wt_cd_file)
+            res = subprocess.run(wt_cmd, env=env, stdout=subprocess.PIPE, text=True, check=False)
+            if res.returncode != 0:
+                if res.stdout.strip():
+                    print(res.stdout.strip(), file=sys.stderr)
+                return (res.returncode, None)
+
+            # Prefer explicit structured JSON path, then directive file. Never silently
+            # fall back to canonical repo when wt did not report a target path.
+            target = extract_wt_json_path(res.stdout)
+            if target is None and wt_cd_file.exists():
+                raw_cd = wt_cd_file.read_text(encoding="utf-8").strip()
+                if raw_cd:
+                    target = Path(raw_cd)
+            return (0, target)
+        finally:
+            try:
+                wt_cd_file.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    target_path: Path | None = None
+    if branch_arg is None:
+        with repo_slot_lock(repo.path):
+            enforce_creation_guards(repo, force_cap=force_cap)
+            live, _ = list_repo_worktrees(repo, include_dirty=False)
+            existing_branches = repo_local_branches(repo.path) + [e.branch for e in live]
+            wt_parent = repo.path.parent / f"{repo.name}.wt"
+            existing_dirs = [p.name for p in wt_parent.iterdir()] if wt_parent.is_dir() else []
+            slot = next_slot_name(existing_branches, existing_dirs)
+            rc, target_path = run_wt_switch(slot, create=True)
+            if rc != 0:
+                return rc
+    elif is_pr:
+        enforce_creation_guards(repo, force_cap=force_cap)
+        rc, target_path = run_wt_switch(branch_arg, create=False)
+        if rc != 0:
+            return rc
+    else:
+        live, _ = list_repo_worktrees(repo, include_dirty=False)
+        already_checked_out = any(e.branch == branch_arg for e in live)
+        exists = branch_or_remote_exists(repo.path, branch_arg)
+        if not already_checked_out:
+            enforce_creation_guards(repo, force_cap=force_cap)
+        rc, target_path = run_wt_switch(branch_arg, create=not exists)
+        if rc != 0:
+            return rc
+
+    if target_path is None or not target_path.is_dir():
+        raise RuntimeError(
+            "Worktrunk succeeded but did not report a valid target worktree directory; "
+            "refusing to launch in a fallback directory."
+        )
+
+    if not no_cd:
+        emit_cd(target_path)
+    else:
+        print(target_path)
+
+    if exec_cmd:
+        return emit_exec([exec_cmd, *exec_args], target_path)
+    return 0
+
+
+def cmd_ls(args: Sequence[str]) -> int:
+    if any(a in ("-h", "--help") for a in args):
+        print("Usage: ws ls [repo]\nList live worktrees across all discovered repos (or one repo).")
+        return 0
+
+    repos = discover_repos(default_roots())
+    if args:
+        repo, _ = resolve_repo_query(args[0], repos)
+        if repo is None:
+            raise ValueError(f"Local repository '{args[0]}' not found.")
+        repos = [repo]
+
+    rows: list[WorktreeEntry] = []
+    prunable_repos = 0
+    prunable_total = 0
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, max(1, len(repos)))) as pool:
+        results = list(pool.map(lambda r: list_repo_worktrees(r, include_dirty=True), repos))
+
+    for live, prunable in results:
+        if prunable > 0:
+            prunable_repos += 1
+            prunable_total += prunable
+        rows.extend(live)
+
+    if not rows:
+        print("No repositories found.")
+        return 0
+
+    print(f"{'REPO':<20}  {'BRANCH':<36}  {'STATE':<10}  PATH")
+    for e in rows:
+        state = f"dirty({e.dirty_count})" if e.dirty_count > 0 else ("main" if e.is_main else "clean")
+        branch_disp = e.branch if len(e.branch) <= 36 else e.branch[:33] + "..."
+        print(f"{e.repo_name:<20}  {branch_disp:<36}  {state:<10}  {e.path}")
+
+    free_gib, total_gib, free_inodes, total_inodes = filesystem_stats(rows[0].path)
+    inode_note = f", {free_inodes:,}/{total_inodes:,} free inodes" if total_inodes > 0 else ""
+    print(f"\nDisk: {free_gib:.1f}/{total_gib:.1f} GiB free{inode_note}", file=sys.stderr)
+    if prunable_total > 0:
+        print(
+            f"Tip: {prunable_repos} repo(s) have {prunable_total} stale prunable entries "
+            f"(run `ws prune --all --dry-run` or `ws disk` to inspect).",
+            file=sys.stderr,
+        )
+    return 0
+
+
+def exclusive_dir_bytes(root: Path) -> tuple[int, int]:
+    """Return (exclusive_bytes, file_count) counting st_nlink==1 blocks + dirs.
+
+    Hardlinked files (e.g. Bun cache entries with st_nlink > 1) are excluded from
+    exclusive_bytes so disk reporting reflects real space reclaimable by removal.
+    """
+    total_bytes = 0
+    file_count = 0
+    for dirpath, _, filenames in os.walk(root, followlinks=False):
+        try:
+            st_dir = os.lstat(dirpath)
+            total_bytes += getattr(st_dir, "st_blocks", 0) * 512 or st_dir.st_size
+        except OSError:
+            pass
+        for fname in filenames:
+            file_count += 1
+            fpath = os.path.join(dirpath, fname)
+            try:
+                st = os.lstat(fpath)
+            except OSError:
+                continue
+            if st.st_nlink <= 1:
+                blocks = getattr(st, "st_blocks", 0)
+                total_bytes += blocks * 512 if blocks > 0 else st.st_size
+    return (total_bytes, file_count)
+
+
+def worktree_age_days(wt_path: Path) -> float:
+    """Estimate days since last activity in a worktree (HEAD commit or directory mtime)."""
+    newest = 0.0
+    try:
+        newest = max(newest, wt_path.stat().st_mtime)
+    except OSError:
+        pass
+    res = subprocess.run(
+        ["git", "-C", str(wt_path), "log", "-1", "--format=%ct"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res.returncode == 0 and res.stdout.strip().isdigit():
+        newest = max(newest, float(int(res.stdout.strip())))
+    if newest <= 0:
+        return 0.0
+    return max(0.0, (time.time() - newest) / 86400.0)
+
+
+def fmt_bytes(num_bytes: int) -> str:
+    gib = num_bytes / (1024**3)
+    if gib >= 1.0:
+        return f"{gib:.2f} GiB"
+    mib = num_bytes / (1024**2)
+    return f"{mib:.0f} MiB"
+
+
+def cmd_disk(args: Sequence[str]) -> int:
+    if any(a in ("-h", "--help") for a in args):
+        print(
+            "Usage: ws disk [repo]\n"
+            "Show filesystem headroom, exclusive disk size (excluding hardlinks), "
+            "age, and orphan directories in <repo>.wt/."
+        )
+        return 0
+
+    repos = discover_repos(default_roots())
+    if args:
+        repo, _ = resolve_repo_query(args[0], repos)
+        if repo is None:
+            raise ValueError(f"Local repository '{args[0]}' not found.")
+        repos = [repo]
+
+    if not repos:
+        print("No repositories found.")
+        return 0
+
+    free_gib, total_gib, free_inodes, total_inodes = filesystem_stats(repos[0].path)
+    inode_str = f" | Inodes free: {free_inodes:,}/{total_inodes:,}" if total_inodes > 0 else ""
+    print(f"Filesystem free: {free_gib:.1f}/{total_gib:.1f} GiB{inode_str}\n")
+
+    print(f"{'REPO':<18}  {'BRANCH / ORPHAN':<32}  {'EXCL SIZE':>10}  {'AGE':>6}  {'STATE':<10}  PATH")
+    grand_total = 0
+    orphan_count = 0
+
+    for repo in repos:
+        live, _ = list_repo_worktrees(repo, include_dirty=True)
+        linked = [e for e in live if not e.is_main]
+        for e in linked:
+            sz, _ = exclusive_dir_bytes(e.path)
+            grand_total += sz
+            age = worktree_age_days(e.path)
+            state = f"dirty({e.dirty_count})" if e.dirty_count > 0 else "clean"
+            b_disp = e.branch if len(e.branch) <= 32 else e.branch[:29] + "..."
+            print(f"{repo.name:<18}  {b_disp:<32}  {fmt_bytes(sz):>10}  {age:>5.1f}d  {state:<10}  {e.path}")
+
+        for orphan in find_orphan_wt_dirs(repo, live):
+            sz, _ = exclusive_dir_bytes(orphan)
+            grand_total += sz
+            orphan_count += 1
+            age = worktree_age_days(orphan)
+            print(f"{repo.name:<18}  {'[orphan] ' + orphan.name:<32}  {fmt_bytes(sz):>10}  {age:>5.1f}d  {'orphan':<10}  {orphan}")
+
+    print(f"\nTotal linked worktrees + orphans exclusive disk: {fmt_bytes(grand_total)} (orphans: {orphan_count})")
+    return 0
+
+
+def find_reclaimable_build_dirs(wt_path: Path, max_depth: int = 3) -> list[Path]:
+    """Locate regenerable build/dependency directories inside a linked worktree."""
+    found: list[Path] = []
+    root_str = str(wt_path)
+    for dirpath, dirnames, _ in os.walk(wt_path, followlinks=False):
+        rel = os.path.relpath(dirpath, root_str)
+        depth = 0 if rel == "." else rel.count(os.sep) + 1
+        keep: list[str] = []
+        for d in sorted(dirnames):
+            full = Path(dirpath) / d
+            if full.is_symlink() or d == ".git":
+                continue
+            if d in RECLAIMABLE_BUILD_DIRS or d.startswith(".venv"):
+                found.append(full)
+                # Do not recurse inside a directory already scheduled for removal.
+                continue
+            if depth < max_depth:
+                keep.append(d)
+        dirnames[:] = keep
+    return found
+
+
+def cmd_gc(args: Sequence[str]) -> int:
+    if any(a in ("-h", "--help") for a in args):
+        print(
+            "Usage: ws gc [repo|--all] [--apply] [--days N]\n"
+            "Preview (default) or apply safe 2-tier disk reclamation:\n"
+            "  Tier 1: Remove regenerable build/cache dirs in linked worktrees idle >= N days.\n"
+            "  Tier 2: Remove orphan dirs in <repo>.wt/ (no .git) and prune merged worktrees.\n"
+            "Never deletes dirty worktrees or unpushed source code."
+        )
+        return 0
+
+    apply = False
+    gc_all = False
+    idle_days = DEFAULT_GC_IDLE_DAYS
+    repo_arg: str | None = None
+
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        if tok == "--apply":
+            apply = True
+        elif tok in ("-a", "--all"):
+            gc_all = True
+        elif tok == "--days":
+            if i + 1 >= len(args):
+                raise ValueError("--days requires an integer argument.")
+            i += 1
+            idle_days = int(args[i])
+        elif tok.startswith("-"):
+            raise ValueError(f"Unknown option for ws gc: {tok}")
+        else:
+            repo_arg = tok
+        i += 1
+
+    if gc_all:
+        targets = discover_repos(default_roots())
+    elif repo_arg:
+        repos = discover_repos(default_roots())
+        resolved, _ = resolve_repo_query(repo_arg, repos)
+        if resolved is None:
+            raise ValueError(f"Local repository '{repo_arg}' not found.")
+        targets = [resolved]
+    else:
+        cur = current_canonical_repo()
+        if cur is None:
+            raise ValueError("Not inside a repo. Pass `--all` or a repo name: `ws gc --all`.")
+        targets = [cur]
+
+    mode = "APPLY" if apply else "DRY-RUN"
+    print(f"ws gc ({mode}, idle >= {idle_days}d)")
+
+    reclaimed_bytes = 0
+    wt_bin = shutil.which("wt")
+    overall_rc = 0
+
+    for repo in targets:
+        live, _ = list_repo_worktrees(repo, include_dirty=False)
+        orphans = find_orphan_wt_dirs(repo, live)
+        linked = [e for e in live if not e.is_main]
+
+        for orphan in orphans:
+            sz, _ = exclusive_dir_bytes(orphan)
+            reclaimed_bytes += sz
+            print(f"  [orphan]  {fmt_bytes(sz):>10}  {orphan}")
+            if apply:
+                shutil.rmtree(orphan, ignore_errors=False)
+
+        for e in linked:
+            age = worktree_age_days(e.path)
+            if age < idle_days:
+                continue
+            for bdir in find_reclaimable_build_dirs(e.path):
+                sz, _ = exclusive_dir_bytes(bdir)
+                if sz == 0:
+                    continue
+                reclaimed_bytes += sz
+                print(f"  [cache]   {fmt_bytes(sz):>10}  ({age:.0f}d idle)  {bdir}")
+                if apply:
+                    shutil.rmtree(bdir, ignore_errors=False)
+
+        if wt_bin:
+            wt_cmd = [wt_bin, "-C", str(repo.path), "step", "prune", "--foreground"]
+            if not apply:
+                wt_cmd.append("--dry-run")
+            res = subprocess.run(wt_cmd, check=False)
+            if res.returncode != 0:
+                overall_rc = res.returncode
+
+    verb = "Reclaimed" if apply else "Would reclaim"
+    print(f"\n{verb} ~{fmt_bytes(reclaimed_bytes)} from orphans and idle build caches.")
+    if not apply:
+        print("Re-run with --apply to execute.")
+    return overall_rc
+
+
+def cmd_repos(args: Sequence[str]) -> int:
+    if any(a in ("-h", "--help") for a in args):
+        print("Usage: ws repos\nList canonical git repositories discovered in WS_ROOTS.")
+        return 0
+
+    repos = discover_repos(default_roots())
+    if not repos:
+        print("No repositories found in WS_ROOTS.")
+        return 0
+
+    print(f"{'REPO':<22}  {'WORKTREES':<10}  {'PRUNABLE':<9}  PATH")
+    for repo in repos:
+        live, prunable = list_repo_worktrees(repo, include_dirty=False)
+        extra = max(0, len(live) - 1)
+        print(f"{repo.name:<22}  {extra:<10}  {prunable:<9}  {repo.path}")
+    return 0
+
+
+def cmd_main(args: Sequence[str]) -> int:
+    if any(a in ("-h", "--help") for a in args):
+        print("Usage: ws main\nJump to the canonical primary repository of the current worktree.")
+        return 0
+    repo = current_canonical_repo()
+    if repo is None:
+        raise ValueError("Not inside a git repository.")
+    emit_cd(repo.path)
+    return 0
+
+
+def cmd_rm(args: Sequence[str]) -> int:
+    if any(a in ("-h", "--help") for a in args):
+        print(
+            "Usage: ws rm [branch | <repo> <branch>] [-f|--force] [-D|--delete-unmerged]\n"
+            "Safely remove a worktree (reaping background processes first).\n"
+            "  -f, --force            Discard uncommitted changes in the worktree\n"
+            "  -D, --delete-unmerged  Also force-delete an unmerged local branch"
+        )
+        return 0
+
+    wt_bin = require_wt()
+    force_dirty = False
+    force_delete_branch = False
+    positionals: list[str] = []
+    for tok in args:
+        if tok in ("-f", "--force"):
+            force_dirty = True
+        elif tok in ("-D", "--delete-unmerged"):
+            force_delete_branch = True
+        elif tok.startswith("-"):
+            raise ValueError(f"Unknown option for ws rm: {tok}")
+        else:
+            positionals.append(tok)
+
+    repos = discover_repos(default_roots())
+    cur_cwd = Path.cwd().resolve()
+    cur_repo = current_canonical_repo()
+    cur_wt = current_worktree_root()
+
+    target_repo: RepoInfo | None = None
+    target_branch: str | None = None
+    target_path: Path | None = None
+
+    if len(positionals) == 0:
+        if cur_repo is not None and cur_wt is not None and cur_wt != cur_repo.path:
+            target_repo = cur_repo
+            target_branch = None
+            target_path = cur_wt
+        else:
+            linked: list[WorktreeEntry] = []
+            for r in repos:
+                live, _ = list_repo_worktrees(r, include_dirty=True)
+                linked.extend(e for e in live if not e.is_main)
+            chosen, pick_rc = interactive_pick(linked, "ws rm")
+            if chosen is None:
+                return pick_rc
+            target_repo = RepoInfo(name=chosen.repo_name, path=chosen.repo_path)
+            target_branch = chosen.branch
+            target_path = chosen.path.resolve()
+    elif len(positionals) == 1:
+        if cur_repo is None:
+            raise ValueError(
+                "Not inside a repo. Pass `ws rm <repo> <branch>` or run `ws rm` to pick interactively."
+            )
+        target_repo = cur_repo
+        target_branch = positionals[0]
+    elif len(positionals) == 2:
+        resolved, _ = resolve_repo_query(positionals[0], repos)
+        if resolved is None:
+            raise ValueError(f"Local repository '{positionals[0]}' not found.")
+        target_repo = resolved
+        target_branch = positionals[1]
+    else:
+        raise ValueError("Usage: ws rm [branch | <repo> <branch>] [-f] [-D]")
+
+    assert target_repo is not None
+    if target_path is None and target_branch is not None:
+        live, _ = list_repo_worktrees(target_repo, include_dirty=False)
+        for e in live:
+            if e.branch == target_branch or e.path.name == target_branch:
+                target_path = e.path.resolve()
+                break
+
+    caller_inside_target = False
+    if target_path is not None:
+        try:
+            cur_cwd.relative_to(target_path)
+            caller_inside_target = True
+        except ValueError:
+            caller_inside_target = False
+
+    if target_branch is None:
+        wt_cmd = [wt_bin, "remove", "--foreground", "--reap"]
+    else:
+        wt_cmd = [wt_bin, "-C", str(target_repo.path), "remove", "--foreground", "--reap"]
+
+    if force_dirty:
+        wt_cmd.append("--force")
+    if force_delete_branch:
+        wt_cmd.append("-D")
+    if target_branch is not None:
+        wt_cmd.append(target_branch)
+
+    with tempfile.NamedTemporaryFile(prefix="ws-wt-rm-", delete=False) as tf:
+        wt_cd_file = Path(tf.name)
+
+    try:
+        env = os.environ.copy()
+        env["WORKTRUNK_DIRECTIVE_CD_FILE"] = str(wt_cd_file)
+        res = subprocess.run(wt_cmd, env=env, check=False)
+        if res.returncode != 0:
+            return res.returncode
+
+        target_raw = wt_cd_file.read_text(encoding="utf-8").strip() if wt_cd_file.exists() else ""
+        if target_raw:
+            emit_cd(Path(target_raw))
+        elif caller_inside_target or target_branch is None:
+            emit_cd(target_repo.path)
+    finally:
+        try:
+            wt_cd_file.unlink(missing_ok=True)
+        except OSError:
+            pass
+    return 0
+
+
+def cmd_prune(args: Sequence[str]) -> int:
+    if any(a in ("-h", "--help") for a in args):
+        print(
+            "Usage: ws prune [repo|--all] [--dry-run]\n"
+            "Run Worktrunk's safe `wt step prune` (preserves staged index on moved worktrees)."
+        )
+        return 0
+
+    wt_bin = require_wt()
+    dry_run = False
+    prune_all = False
+    repo_arg: str | None = None
+
+    for tok in args:
+        if tok in ("-n", "--dry-run"):
+            dry_run = True
+        elif tok in ("-a", "--all"):
+            prune_all = True
+        elif tok.startswith("-"):
+            raise ValueError(f"Unknown option for ws prune: {tok}")
+        else:
+            repo_arg = tok
+
+    targets: list[RepoInfo] = []
+    if prune_all:
+        targets = discover_repos(default_roots())
+    elif repo_arg:
+        repos = discover_repos(default_roots())
+        resolved, _ = resolve_repo_query(repo_arg, repos)
+        if resolved is None:
+            raise ValueError(f"Local repository '{repo_arg}' not found.")
+        targets = [resolved]
+    else:
+        cur = current_canonical_repo()
+        if cur is None:
+            raise ValueError("Not inside a repo. Pass `--all` or a repo name: `ws prune --all --dry-run`.")
+        targets = [cur]
+
+    overall_rc = 0
+    for repo in targets:
+        print(f"==> {repo.name} ({repo.path})")
+        wt_cmd = [wt_bin, "-C", str(repo.path), "step", "prune", "--foreground"]
+        if dry_run:
+            wt_cmd.append("--dry-run")
+        res = subprocess.run(wt_cmd, check=False)
+        if res.returncode != 0:
+            overall_rc = res.returncode
+
+    return overall_rc
+
+
+def cmd_doctor(args: Sequence[str]) -> int:
+    if any(a in ("-h", "--help") for a in args):
+        print("Usage: ws doctor\nVerify wt, ws-bootstrap, fzf, config, disk headroom, and plugins.")
+        return 0
+
+    wt_bin = shutil.which("wt")
+    print(f"wt binary:      {wt_bin or 'MISSING'}")
+    if wt_bin:
+        ver = subprocess.run([wt_bin, "--version"], capture_output=True, text=True, check=False)
+        print(f"wt version:     {ver.stdout.strip()}")
+
+    print(f"ws binary:      {shutil.which('ws') or 'MISSING'}")
+    print(f"ws-bootstrap:   {shutil.which('ws-bootstrap') or 'MISSING'}")
+    print(f"fzf binary:     {shutil.which('fzf') or 'optional (fallback picker active)'}")
+
+    xdg = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
+    cfg = xdg / "worktrunk" / "config.toml"
+    print(f"wt config:      {cfg} ({'present' if cfg.exists() else 'MISSING'})")
+
+    repos = discover_repos(default_roots())
+    print(f"repos found:    {len(repos)} (roots: {':'.join(str(r) for r in default_roots())})")
+
+    if repos:
+        free_gib, total_gib, free_inodes, total_inodes = filesystem_stats(repos[0].path)
+        print(f"disk free:      {free_gib:.1f}/{total_gib:.1f} GiB (inodes free: {free_inodes:,}/{total_inodes:,})")
+
+    if wt_bin:
+        print("\n--- wt config show ---")
+        subprocess.run([wt_bin, "config", "show"], check=False)
+    return 0
+
+
+def cmd_complete(args: Sequence[str]) -> int:
+    if not args:
+        return 0
+    kind = args[0]
+    repos = discover_repos(default_roots())
+    name_counts: dict[str, int] = {}
+    for r in repos:
+        name_counts[r.name.lower()] = name_counts.get(r.name.lower(), 0) + 1
+
+    repo_tokens = [
+        f"{r.path.parent.name}/{r.name}" if name_counts[r.name.lower()] > 1 else r.name
+        for r in repos
+    ]
+
+    if kind == "first":
+        for tok in list(SUBCOMMANDS) + repo_tokens:
+            print(tok)
+        return 0
+    if kind == "repos":
+        for tok in repo_tokens:
+            print(tok)
+        return 0
+    if kind == "branches" and len(args) >= 2:
+        try:
+            repo, _ = resolve_repo_query(args[1], repos)
+        except ValueError:
+            return 0
+        if repo is None:
+            return 0
+        for br in repo_local_branches(repo.path):
+            print(br)
+        return 0
+    return 0
+
+
+def main(argv: Sequence[str]) -> int:
+    if hasattr(signal, "SIGPIPE"):
+        signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+    args = list(argv[1:])
+    if args and args[0] in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return 0
+
+    try:
+        if not args:
+            return cmd_open([])
+
+        sub = args[0]
+        if sub == "__complete":
+            return cmd_complete(args[1:])
+        if sub in ("ls", "list"):
+            return cmd_ls(args[1:])
+        if sub == "disk":
+            return cmd_disk(args[1:])
+        if sub == "gc":
+            return cmd_gc(args[1:])
+        if sub == "repos":
+            return cmd_repos(args[1:])
+        if sub == "main":
+            return cmd_main(args[1:])
+        if sub in ("rm", "remove"):
+            return cmd_rm(args[1:])
+        if sub == "prune":
+            return cmd_prune(args[1:])
+        if sub == "doctor":
+            return cmd_doctor(args[1:])
+        if sub == "open":
+            return cmd_open(args[1:])
+        return cmd_open(args)
+    except (ValueError, RuntimeError) as exc:
+        print(f"ws: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

@@ -59,3 +59,6 @@ export GOPATH=$HOME/go
 
 # Added by LM Studio CLI (lms)
 export PATH="$PATH:$HOME/.cache/lm-studio/bin"
+
+# Worktrunk (wt) + cross-repo workspace wrapper (ws)
+[[ -r "$HOME/.config/ws/ws.sh" ]] && source "$HOME/.config/ws/ws.sh"

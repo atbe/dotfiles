@@ -13,3 +13,5 @@ agy-fleet/agy-fleet-*
 .DS_Store
 *.swp
 *.swo
+__pycache__/
+*.pyc
