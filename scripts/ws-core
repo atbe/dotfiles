@@ -1192,6 +1192,7 @@ def cmd_gc(args: Sequence[str]) -> int:
                     shutil.rmtree(bdir, ignore_errors=False)
 
         if wt_bin:
+            sys.stdout.flush()
             wt_cmd = [wt_bin, "-C", str(repo.path), "step", "prune", "--foreground"]
             if not apply:
                 wt_cmd.append("--dry-run")
@@ -1391,7 +1392,7 @@ def cmd_prune(args: Sequence[str]) -> int:
 
     overall_rc = 0
     for repo in targets:
-        print(f"==> {repo.name} ({repo.path})")
+        print(f"==> {repo.name} ({repo.path})", flush=True)
         wt_cmd = [wt_bin, "-C", str(repo.path), "step", "prune", "--foreground"]
         if dry_run:
             wt_cmd.append("--dry-run")
@@ -1429,7 +1430,7 @@ def cmd_doctor(args: Sequence[str]) -> int:
         print(f"disk free:      {free_gib:.1f}/{total_gib:.1f} GiB (inodes free: {free_inodes:,}/{total_inodes:,})")
 
     if wt_bin:
-        print("\n--- wt config show ---")
+        print("\n--- wt config show ---", flush=True)
         subprocess.run([wt_bin, "config", "show"], check=False)
     return 0
 
