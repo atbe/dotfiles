@@ -57,10 +57,12 @@ type SyncResult struct {
 	SkippedLocalEdits bool   `json:"skipped_local_edits,omitempty"`
 	SkippedNoBundle   bool   `json:"skipped_no_bundle,omitempty"`
 	ManifestSHA256    string `json:"manifest_sha256,omitempty"`
-	SymlinksUpdated   int    `json:"symlinks_updated,omitempty"`
-	HarnessesChanged  int    `json:"harnesses_changed,omitempty"`
-	PonytailPatched   int    `json:"ponytail_patched,omitempty"`
-	Warning           string `json:"warning,omitempty"`
+	SymlinksUpdated    int    `json:"symlinks_updated,omitempty"`
+	WorkspacesHealed   int    `json:"workspaces_healed,omitempty"`
+	WorktrunkInstalled bool   `json:"worktrunk_installed,omitempty"`
+	HarnessesChanged   int    `json:"harnesses_changed,omitempty"`
+	PonytailPatched    int    `json:"ponytail_patched,omitempty"`
+	Warning            string `json:"warning,omitempty"`
 }
 
 func SyncStatePath(home, profile string) string {
@@ -264,7 +266,9 @@ func RunSync(opts SyncOptions) (SyncResult, error) {
 		res.ManifestSHA256 = state.ManifestSHA256
 		if !opts.DryRun {
 			res.SymlinksUpdated = ensureAgentLinksQuiet(opts.Repo, home, profile)
+			res.WorkspacesHealed = ensureWorkspaceLinksQuiet(opts.Repo, home)
 			if !opts.NoHarnesses {
+				res.WorktrunkInstalled = runWorktrunkSelfHeal(opts.Repo, home)
 				res.PonytailPatched = runPonytailSelfHeal(home)
 			}
 		}
@@ -304,10 +308,12 @@ func RunSync(opts SyncOptions) (SyncResult, error) {
 						Source:         res.BundleSource,
 					})
 					res.SymlinksUpdated = ensureAgentLinksQuiet(opts.Repo, home, profile)
+					res.WorkspacesHealed = ensureWorkspaceLinksQuiet(opts.Repo, home)
 					if !opts.NoHarnesses && res.GitUpdated {
 						res.HarnessesChanged = runHarnessesSelfHeal(home)
 					}
 					if !opts.NoHarnesses {
+						res.WorktrunkInstalled = runWorktrunkSelfHeal(opts.Repo, home)
 						res.PonytailPatched = runPonytailSelfHeal(home)
 					}
 				}
@@ -343,6 +349,7 @@ func RunSync(opts SyncOptions) (SyncResult, error) {
 	res.Decrypted = true
 	res.ManifestSHA256 = verifiedManifest
 	res.SymlinksUpdated = ensureAgentLinksQuiet(opts.Repo, home, profile)
+	res.WorkspacesHealed = ensureWorkspaceLinksQuiet(opts.Repo, home)
 
 	if err := SaveSyncState(home, SyncState{
 		Profile:        profile,
@@ -356,6 +363,7 @@ func RunSync(opts SyncOptions) (SyncResult, error) {
 	}
 
 	if !opts.NoHarnesses {
+		res.WorktrunkInstalled = runWorktrunkSelfHeal(opts.Repo, home)
 		res.HarnessesChanged = runHarnessesSelfHeal(home)
 		res.PonytailPatched = runPonytailSelfHeal(home)
 	}
