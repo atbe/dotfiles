@@ -39,6 +39,7 @@ func baseMappings(repo, platform string) []linkMapping {
 		{"global/k9s/views.yaml", ".config/k9s/views.yaml"},
 		{"global/rex/init.lua", ".config/rex/init.lua"},
 	}
+	mappings = append(mappings, workspaceLinkMappings()...)
 
 	if platform == "mac" {
 		pattern := filepath.Join(repo, "mac", "LaunchAgents", "*.plist")

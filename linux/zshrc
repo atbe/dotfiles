@@ -161,3 +161,6 @@ export PATH="$HOME/.local/bin:$PATH"
 
 # Homebrew on Linux
 [ -x /home/linuxbrew/.linuxbrew/bin/brew ] && eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv zsh)"
+
+# Worktrunk (wt) + cross-repo workspace wrapper (ws)
+[[ -r "$HOME/.config/ws/ws.sh" ]] && source "$HOME/.config/ws/ws.sh"

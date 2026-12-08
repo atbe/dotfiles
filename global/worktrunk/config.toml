@@ -1,0 +1,44 @@
+# Worktrunk (wt) user configuration.
+# Canonical copy: ~/dotfiles/global/worktrunk/config.toml
+# Symlinked to:   ~/.config/worktrunk/config.toml
+
+# Place worktrees cleanly in a sibling `<repo>.wt/<branch>` folder so the
+# canonical repository stays permanent and parent directories stay tidy.
+worktree-path = "{{ repo_path }}/../{{ repo }}.wt/{{ branch | sanitize }}"
+
+[switch]
+cd = true
+
+[switch.picker]
+pager = "delta --paging=never"
+preview = true
+
+[remove]
+delete-branch = true
+
+[step.copy-ignored]
+# Applies when running `wt step copy-ignored` manually: use instant CoW
+# reflinks on APFS/Btrfs/XFS and skip multi-GB deep copies on ext4.
+reflink-only = true
+exclude = [
+  ".cache/",
+  ".turbo/",
+  ".venv/",
+  ".venv-*/",
+  "node_modules/",
+  "dist/",
+  "_build/",
+]
+
+# Copy small gitignored local env files (.env, .dev.vars, .integration.env)
+# synchronously (<50ms) before an agent starts in the new worktree.
+# Worktrunk shell-escapes template path variables automatically (do not wrap
+# them in extra quotes).
+[pre-start]
+env = 'command -v ws-bootstrap >/dev/null 2>&1 && ws-bootstrap env {{ primary_worktree_path }} {{ worktree_path }} || true'
+
+# Warm package dependencies asynchronously in the background (e.g. bun install
+# using same-filesystem hardlinks from the global cache) with disk/inode and
+# cross-filesystem safety guards.
+[post-start]
+deps = 'command -v ws-bootstrap >/dev/null 2>&1 && ws-bootstrap deps {{ worktree_path }} || true'

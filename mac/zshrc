@@ -221,3 +221,6 @@ export PATH="$HOME/.grok/bin:$PATH"
 fpath=(~/.grok/completions/zsh $fpath)
 autoload -Uz compinit && compinit -i -C
 # <<< grok installer <<<
+
+# Worktrunk (wt) + cross-repo workspace wrapper (ws)
+[[ -r "$HOME/.config/ws/ws.sh" ]] && source "$HOME/.config/ws/ws.sh"
