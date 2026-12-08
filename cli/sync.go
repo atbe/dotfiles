@@ -60,6 +60,7 @@ type SyncResult struct {
 	SymlinksUpdated    int    `json:"symlinks_updated,omitempty"`
 	WorkspacesHealed   int    `json:"workspaces_healed,omitempty"`
 	WorktrunkInstalled bool   `json:"worktrunk_installed,omitempty"`
+	WtPluginsInstalled int    `json:"wt_plugins_installed,omitempty"`
 	HarnessesChanged   int    `json:"harnesses_changed,omitempty"`
 	PonytailPatched    int    `json:"ponytail_patched,omitempty"`
 	Warning            string `json:"warning,omitempty"`
@@ -268,7 +269,7 @@ func RunSync(opts SyncOptions) (SyncResult, error) {
 			res.SymlinksUpdated = ensureAgentLinksQuiet(opts.Repo, home, profile)
 			res.WorkspacesHealed = ensureWorkspaceLinksQuiet(opts.Repo, home)
 			if !opts.NoHarnesses {
-				res.WorktrunkInstalled = runWorktrunkSelfHeal(opts.Repo, home)
+				res.WorktrunkInstalled, res.WtPluginsInstalled = runWorktrunkSelfHeal(opts.Repo, home)
 				res.PonytailPatched = runPonytailSelfHeal(home)
 			}
 		}
@@ -313,7 +314,7 @@ func RunSync(opts SyncOptions) (SyncResult, error) {
 						res.HarnessesChanged = runHarnessesSelfHeal(home)
 					}
 					if !opts.NoHarnesses {
-						res.WorktrunkInstalled = runWorktrunkSelfHeal(opts.Repo, home)
+						res.WorktrunkInstalled, res.WtPluginsInstalled = runWorktrunkSelfHeal(opts.Repo, home)
 						res.PonytailPatched = runPonytailSelfHeal(home)
 					}
 				}
@@ -363,7 +364,7 @@ func RunSync(opts SyncOptions) (SyncResult, error) {
 	}
 
 	if !opts.NoHarnesses {
-		res.WorktrunkInstalled = runWorktrunkSelfHeal(opts.Repo, home)
+		res.WorktrunkInstalled, res.WtPluginsInstalled = runWorktrunkSelfHeal(opts.Repo, home)
 		res.HarnessesChanged = runHarnessesSelfHeal(home)
 		res.PonytailPatched = runPonytailSelfHeal(home)
 	}

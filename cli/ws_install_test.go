@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -14,6 +15,15 @@ func TestEnsureWorkspaceLinksQuiet_CreatesBacksUpAndIsIdempotent(t *testing.T) {
 
 	for _, m := range workspaceLinkMappings() {
 		src := filepath.Join(repo, m.Src)
+		if strings.HasSuffix(m.Src, "/skills/ws") {
+			if err := os.MkdirAll(src, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(src, "SKILL.md"), []byte("# ws\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			continue
+		}
 		if err := os.MkdirAll(filepath.Dir(src), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -34,6 +44,13 @@ func TestEnsureWorkspaceLinksQuiet_CreatesBacksUpAndIsIdempotent(t *testing.T) {
 	changed := ensureWorkspaceLinksQuiet(repo, home)
 	if changed != len(workspaceLinkMappings()) {
 		t.Fatalf("expected %d symlinks created, got %d", len(workspaceLinkMappings()), changed)
+	}
+
+	// Verify skill symlinks exist for all 3 harnesses (agy, claude, codex).
+	for _, rel := range []string{".agents/skills/ws/SKILL.md", ".claude/skills/ws/SKILL.md", ".codex/skills/ws/SKILL.md"} {
+		if !fileExists(filepath.Join(home, rel)) {
+			t.Fatalf("expected ws skill linked at %s", rel)
+		}
 	}
 
 	// Conflicting file must be backed up.
@@ -91,5 +108,71 @@ func TestEnsureWorktrunkInstalled_NoOpWhenPinnedVersionPresentAndRunsScriptWhenM
 	installed2, _, err := ensureWorktrunkInstalled(repo, home, false)
 	if err != nil || installed2 {
 		t.Fatalf("expected fast no-op on second run, got installed=%v err=%v", installed2, err)
+	}
+}
+
+func TestEnsureWorktrunkPlugins_FindsNvmBunCLIsAndIsIdempotent(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell script test")
+	}
+
+	home := t.TempDir()
+	t.Setenv("PATH", "/usr/bin:/bin")
+
+	// Place agy in ~/.local/bin, claude in ~/.nvm/versions/node/v24.19.0/bin, codex in ~/.bun/bin.
+	localBin := filepath.Join(home, ".local", "bin")
+	nvmBin := filepath.Join(home, ".nvm", "versions", "node", "v24.19.0", "bin")
+	bunBin := filepath.Join(home, ".bun", "bin")
+	for _, d := range []string{localBin, nvmBin, bunBin} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, p := range []string{
+		filepath.Join(localBin, "agy"),
+		filepath.Join(nvmBin, "claude"),
+		filepath.Join(bunBin, "codex"),
+	} {
+		if err := os.WriteFile(p, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Fake wt binary that creates the expected marker files for each plugin.
+	wtPath := filepath.Join(localBin, "wt")
+	fakeWT := `#!/usr/bin/env bash
+set -e
+case "$3" in
+  antigravity)
+    mkdir -p "$HOME/.gemini/config/plugins/worktrunk"
+    ;;
+  claude)
+    command -v claude >/dev/null
+    mkdir -p "$HOME/.claude/plugins"
+    echo '{"plugins":{"worktrunk@worktrunk":[]}}' > "$HOME/.claude/plugins/installed_plugins.json"
+    ;;
+  codex)
+    command -v codex >/dev/null
+    mkdir -p "$HOME/.codex"
+    printf '[plugins."worktrunk@worktrunk"]\n[plugins."worktrunk-markers@worktrunk"]\n' > "$HOME/.codex/config.toml"
+    ;;
+esac
+`
+	if err := os.WriteFile(wtPath, []byte(fakeWT), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	n, warns := ensureWorktrunkPlugins(wtPath, home, false)
+	if len(warns) != 0 {
+		t.Fatalf("unexpected warnings: %v", warns)
+	}
+	if n != 3 {
+		t.Fatalf("expected 3 plugins installed (antigravity, claude, codex), got %d", n)
+	}
+
+	// Second call must detect all 3 installed and do 0 work.
+	n2, warns2 := ensureWorktrunkPlugins(wtPath, home, false)
+	if len(warns2) != 0 || n2 != 0 {
+		t.Fatalf("expected 0 plugins on second run, got n=%d warns=%v", n2, warns2)
 	}
 }

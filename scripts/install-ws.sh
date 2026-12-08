@@ -9,7 +9,13 @@ dotfiles_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 bin_dir="${HOME}/.local/bin"
 xdg_cfg="${XDG_CONFIG_HOME:-${HOME}/.config}"
 
-mkdir -p "$bin_dir" "${xdg_cfg}/worktrunk" "${xdg_cfg}/ws"
+mkdir -p \
+    "$bin_dir" \
+    "${xdg_cfg}/worktrunk" \
+    "${xdg_cfg}/ws" \
+    "${HOME}/.agents/skills" \
+    "${HOME}/.claude/skills" \
+    "${HOME}/.codex/skills"
 
 safe_link() {
     local src="$1" dst="$2"
@@ -43,11 +49,22 @@ chmod +x \
 safe_link "${dotfiles_dir}/scripts/ws-core" "${bin_dir}/ws-core"
 safe_link "${dotfiles_dir}/scripts/ws-core" "${bin_dir}/ws"
 safe_link "${dotfiles_dir}/scripts/ws-bootstrap" "${bin_dir}/ws-bootstrap"
+safe_link "${dotfiles_dir}/global/skills/ws" "${HOME}/.agents/skills/ws"
+safe_link "${dotfiles_dir}/global/skills/ws" "${HOME}/.claude/skills/ws"
+safe_link "${dotfiles_dir}/global/skills/ws" "${HOME}/.codex/skills/ws"
 
-printf 'Linked Worktrunk config (%s/worktrunk/config.toml) and ws tooling into %s\n' "$xdg_cfg" "$bin_dir"
+printf 'Linked Worktrunk config (%s/worktrunk/config.toml), ws tooling, and agent skills\n' "$xdg_cfg"
 
 # 3. Install Worktrunk agent plugins when the corresponding CLIs are present.
-# Never silently swallow failures so broken plugin setups stay visible.
+# Augment PATH with NVM/Bun/Homebrew so non-login shells find claude/codex/agy.
+for d in "${HOME}/.bun/bin" "/opt/homebrew/bin" "/home/linuxbrew/.linuxbrew/bin" "/usr/local/bin"; do
+    [[ -d "$d" ]] && [[ ":$PATH:" != *":$d:"* ]] && PATH="${d}:${PATH}"
+done
+for d in "${HOME}"/.nvm/versions/node/*/bin; do
+    [[ -d "$d" ]] && [[ ":$PATH:" != *":$d:"* ]] && PATH="${d}:${PATH}"
+done
+export PATH
+
 wt_bin="${bin_dir}/wt"
 if [[ -x "$wt_bin" ]]; then
     install_plugin() {

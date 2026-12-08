@@ -283,7 +283,7 @@ def main(argv: list[str]) -> int:
             return 2
         copied = copy_env_files(Path(argv[2]), Path(argv[3]))
         if copied > 0:
-            print(f"ws-bootstrap: copied {copied} env file(s)")
+            print(f"ws-bootstrap: copied {copied} env file(s)", file=sys.stderr)
         return 0
 
     if cmd == "deps":

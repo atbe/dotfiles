@@ -47,11 +47,21 @@ ws() {
     command rm -f "$cd_file" "$exec_file" "$exec_dir_file"
 
     if [[ $rc -eq 0 && ${#exec_argv[@]} -gt 0 ]]; then
+        _ws_run_exec() {
+            local cmd="$1"
+            shift
+            case "$cmd" in
+                agy)    agy "$@" ;;
+                claude) claude "$@" ;;
+                codex)  codex "$@" ;;
+                *)      "$cmd" "$@" ;;
+            esac
+        }
         if [[ -n "$exec_dir" && "$exec_dir" != "$PWD" ]]; then
-            (builtin cd -- "$exec_dir" && "${exec_argv[@]}")
+            (builtin cd -- "$exec_dir" && _ws_run_exec "${exec_argv[@]}")
             return $?
         fi
-        "${exec_argv[@]}"
+        _ws_run_exec "${exec_argv[@]}"
         return $?
     fi
     return $rc

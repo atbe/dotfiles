@@ -445,6 +445,37 @@ class EndToEndIntegrationTests(unittest.TestCase):
             (self.roots_dir / "my demo.wt" / "cfg-wt" / "apps").resolve(),
         )
 
+    def test_non_interactive_agent_stdout_is_pure_path_and_zsh_alias_respected(self) -> None:
+        # Calling ~/.local/bin/ws directly (as Claude/AGY/Codex Bash tools do) must print
+        # ONLY the exact target path on stdout, even when ws-bootstrap copies env files.
+        r_direct = subprocess.run(
+            [str(self.bin_dir / "ws"), "my demo", "agent-slot"],
+            cwd=self.tmp,
+            env=self.env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(r_direct.returncode, 0, msg=r_direct.stderr)
+        stdout_lines = [l for l in r_direct.stdout.splitlines() if l.strip()]
+        self.assertEqual(len(stdout_lines), 1, msg=f"noisy stdout: {r_direct.stdout!r}")
+        self.assertEqual(
+            Path(stdout_lines[0]).resolve(),
+            (self.roots_dir / "my demo.wt" / "agent-slot").resolve(),
+        )
+
+        # In zsh, defining a `codex` alias before sourcing ws.sh must be honored by `ws ... --codex`.
+        if shutil.which("zsh"):
+            rz = self.run_shell_ws(
+                "zsh",
+                'alias codex="echo CODEX_ALIAS_HIT"\n'
+                f'source "{WS_SH_PATH}"\n'
+                'ws "my demo" agent-slot --codex -- --check',
+            )
+            self.assertEqual(rz.returncode, 0, msg=rz.stderr)
+            self.assertIn("CODEX_ALIAS_HIT --check", rz.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
