@@ -85,6 +85,7 @@ ws myrepo -a                    # Fresh slot + launch Antigravity (agy)
 ws myrepo fix-auth --claude     # Create/switch branch + launch Claude Code
 ws myrepo pr:123 --codex        # Check out PR #123 (hooks off) + launch Codex
 ws owner/repo feat-x            # Clone if missing, then open workspace
+ws subdir myrepo app            # Always land in <worktree>/app for myrepo (--root overrides)
 ws ls                           # Fast parallel cross-repo dashboard + disk headroom
 ws disk [myrepo]                # Exclusive disk size (no hardlink inflation), inodes, orphans
 ws gc --all [--apply]           # Preview or reclaim idle build caches, orphans, merged worktrees

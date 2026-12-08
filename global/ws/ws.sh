@@ -67,7 +67,7 @@ if [[ -n "${ZSH_VERSION:-}" ]] && (( $+functions[compdef] )); then
         elif (( CURRENT == 3 )); then
             local prev="${words[2]}"
             case "$prev" in
-                ls|list|rm|remove|prune|disk|gc|open)
+                ls|list|rm|remove|prune|disk|gc|open|subdir)
                     candidates=(${(f)"$(command ws-core __complete repos 2>/dev/null)"})
                     _describe 'repo' candidates
                     ;;
@@ -88,7 +88,7 @@ elif [[ -n "${BASH_VERSION:-}" ]]; then
         elif [[ $COMP_CWORD -eq 2 ]]; then
             local prev="${COMP_WORDS[1]}"
             case "$prev" in
-                ls|list|rm|remove|prune|disk|gc|open)
+                ls|list|rm|remove|prune|disk|gc|open|subdir)
                     words_out="$(command ws-core __complete repos 2>/dev/null)"
                     ;;
                 *)

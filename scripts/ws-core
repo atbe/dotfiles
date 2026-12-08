@@ -13,7 +13,8 @@ Usage:
   ws gc [repo|--all] [--apply] [--days N] Preview or reclaim idle build caches/orphans
   ws rm [repo] [branch] [-f] [-D]         Remove current or chosen workspace safely
   ws prune [repo|--all] [--dry-run]       Sweep merged/stale worktrees via Worktrunk
-  ws main                                 Jump to the canonical main repo
+  ws main [--root]                        Jump to the canonical main repo (or its default subdir)
+  ws subdir [repo] [relpath|--unset]      View or set a repo's default landing subdir
   ws repos                                List discovered canonical repositories
   ws doctor                               Check wt, hooks, config, disk, and plugins
 
@@ -36,6 +37,8 @@ Flags for opening a workspace:
       --codex               Launch Codex (codex) after switching
   -x, --execute <cmd>       Run <cmd> in the workspace (pass extra args after --)
   -b, --base <ref>          Base branch/ref when creating a new branch
+  -s, --subdir <relpath>    Land and run agent/command in <worktree>/<relpath>
+      --root                Land at worktree root (ignores repo default ws.subdir)
       --no-hooks            Skip Worktrunk pre-start/post-start bootstrap hooks
       --trust-hooks         Allow hooks on pr:N / PR-URL checkouts (skipped by default)
       --force-cap           Bypass WS_MAX_WORKTREES cap for this creation
@@ -74,6 +77,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterator, Sequence
 
+try:
+    import tomllib
+except ImportError:  # pragma: no cover - Python < 3.11 fallback
+    tomllib = None  # type: ignore[assignment]
+
 SKIP_SCAN_DIRS = frozenset({
     ".git",
     "node_modules",
@@ -106,6 +114,7 @@ SUBCOMMANDS = (
     "rm",
     "prune",
     "main",
+    "subdir",
     "repos",
     "doctor",
     "open",
@@ -797,6 +806,113 @@ def interactive_pick(entries: Sequence[WorktreeEntry], prompt: str) -> tuple[Wor
     return (entries[choice - 1], 0)
 
 
+def validate_rel_subdir(raw: str) -> Path:
+    """Validate and normalize a relative subdirectory path (no absolute or '..' escapes)."""
+    stripped = raw.strip()
+    if not stripped:
+        raise ValueError("Subdirectory must be a non-empty relative path (use --root for repo root).")
+    if stripped.startswith(("/", "~")) or Path(stripped).is_absolute():
+        raise ValueError(f"Subdirectory '{raw}' must be relative to the repository root.")
+    cleaned = stripped.rstrip("/")
+    if not cleaned or cleaned == ".":
+        raise ValueError("Subdirectory must be a non-empty relative path (use --root for repo root).")
+    rel = Path(cleaned)
+    if any(part in ("", ".", "..") for part in rel.parts):
+        raise ValueError(f"Invalid subdirectory path '{raw}' (must not contain '..' or empty segments).")
+    return rel
+
+
+def ws_config_path() -> Path:
+    xdg = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
+    return xdg / "ws" / "config.toml"
+
+
+def user_config_subdirs() -> dict[str, str]:
+    """Load optional [subdirs] mapping from ~/.config/ws/config.toml."""
+    if tomllib is None:
+        return {}
+    cfg_path = ws_config_path()
+    if not cfg_path.is_file():
+        return {}
+    try:
+        data = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    table = data.get("subdirs")
+    if not isinstance(table, dict):
+        return {}
+    return {
+        str(k).strip().lower(): str(v).strip()
+        for k, v in table.items()
+        if isinstance(k, str) and isinstance(v, str) and str(v).strip()
+    }
+
+
+def git_repo_subdir(repo_path: Path) -> str | None:
+    res = subprocess.run(
+        ["git", "-C", str(repo_path), "config", "--get", "ws.subdir"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        return None
+    val = res.stdout.strip()
+    return val or None
+
+
+def repo_default_subdir(repo: RepoInfo) -> str | None:
+    """Resolve default landing subdir: per-repo git config `ws.subdir`, then user config."""
+    configured = git_repo_subdir(repo.path)
+    if configured:
+        return configured
+    mapping = user_config_subdirs()
+    for key in (repo.remote_id, repo.remote_slug, repo.name.lower()):
+        if key and key in mapping:
+            return mapping[key]
+    return None
+
+
+def resolve_landing_dir(
+    repo: RepoInfo,
+    worktree_path: Path,
+    explicit_subdir: str | None = None,
+    force_root: bool = False,
+) -> Path:
+    """Resolve final directory inside worktree_path, respecting --root/--subdir/ws.subdir."""
+    if force_root:
+        return worktree_path
+    subdir_raw = explicit_subdir if explicit_subdir is not None else repo_default_subdir(repo)
+    if not subdir_raw:
+        return worktree_path
+
+    rel = validate_rel_subdir(subdir_raw)
+    wt_resolved = worktree_path.resolve()
+    candidate = wt_resolved / rel
+    try:
+        cand_resolved = candidate.resolve()
+        cand_resolved.relative_to(wt_resolved)
+    except (OSError, ValueError):
+        if explicit_subdir is not None:
+            raise ValueError(f"Subdirectory '{subdir_raw}' escapes worktree {worktree_path}.")
+        print(
+            f"ws: configured ws.subdir '{subdir_raw}' escapes {worktree_path}; landing at root.",
+            file=sys.stderr,
+        )
+        return worktree_path
+
+    if cand_resolved.is_dir():
+        return cand_resolved
+
+    if explicit_subdir is not None:
+        raise ValueError(f"Subdirectory '{subdir_raw}' does not exist in {worktree_path}.")
+    print(
+        f"ws: configured ws.subdir '{subdir_raw}' not present in {worktree_path}; landing at root.",
+        file=sys.stderr,
+    )
+    return worktree_path
+
+
 def parse_open_args(args: Sequence[str]) -> dict[str, object]:
     """Parse flags and positional args for `ws [open] <repo> [branch] [flags] [-- cmd-args]`."""
     exec_args: list[str] = []
@@ -808,6 +924,8 @@ def parse_open_args(args: Sequence[str]) -> dict[str, object]:
 
     exec_cmd: str | None = None
     base_ref: str | None = None
+    subdir_arg: str | None = None
+    force_root = False
     no_hooks = False
     trust_hooks = False
     force_cap = False
@@ -835,6 +953,13 @@ def parse_open_args(args: Sequence[str]) -> dict[str, object]:
                 raise ValueError(f"{tok} requires a base branch argument.")
             i += 1
             base_ref = rest[i]
+        elif tok in ("-s", "--subdir"):
+            if i + 1 >= len(rest):
+                raise ValueError(f"{tok} requires a relative directory argument.")
+            i += 1
+            subdir_arg = rest[i]
+        elif tok == "--root":
+            force_root = True
         elif tok == "--no-hooks":
             no_hooks = True
         elif tok == "--trust-hooks":
@@ -855,6 +980,8 @@ def parse_open_args(args: Sequence[str]) -> dict[str, object]:
         "exec_cmd": exec_cmd,
         "exec_args": exec_args,
         "base_ref": base_ref,
+        "subdir": subdir_arg,
+        "force_root": force_root,
         "no_hooks": no_hooks,
         "trust_hooks": trust_hooks,
         "force_cap": force_cap,
@@ -895,12 +1022,15 @@ def cmd_open(args: Sequence[str]) -> int:
     exec_cmd: str | None = parsed["exec_cmd"]  # type: ignore[assignment]
     exec_args: list[str] = parsed["exec_args"]  # type: ignore[assignment]
     base_ref: str | None = parsed["base_ref"]  # type: ignore[assignment]
+    subdir_arg: str | None = parsed["subdir"]  # type: ignore[assignment]
+    force_root: bool = parsed["force_root"]  # type: ignore[assignment]
     no_hooks: bool = parsed["no_hooks"]  # type: ignore[assignment]
     trust_hooks: bool = parsed["trust_hooks"]  # type: ignore[assignment]
     force_cap: bool = parsed["force_cap"]  # type: ignore[assignment]
     no_cd: bool = parsed["no_cd"]  # type: ignore[assignment]
 
     repos = repos_with_current(default_roots())
+    repo_by_path = {r.path: r for r in repos}
 
     # No positional args: interactive workspace picker across all repos.
     if not positionals:
@@ -908,12 +1038,18 @@ def cmd_open(args: Sequence[str]) -> int:
         chosen, pick_rc = interactive_pick(all_entries, "ws")
         if chosen is None:
             return pick_rc
+        chosen_repo = repo_by_path.get(chosen.repo_path) or RepoInfo(
+            name=chosen.repo_name, path=chosen.repo_path
+        )
+        landing = resolve_landing_dir(
+            chosen_repo, chosen.path, explicit_subdir=subdir_arg, force_root=force_root
+        )
         if not no_cd:
-            emit_cd(chosen.path)
+            emit_cd(landing)
         else:
-            print(chosen.path)
+            print(landing)
         if exec_cmd:
-            return emit_exec([exec_cmd, *exec_args], chosen.path)
+            return emit_exec([exec_cmd, *exec_args], landing)
         return 0
 
     wt_bin = require_wt()
@@ -1004,13 +1140,17 @@ def cmd_open(args: Sequence[str]) -> int:
             "refusing to launch in a fallback directory."
         )
 
+    landing = resolve_landing_dir(
+        repo, target_path, explicit_subdir=subdir_arg, force_root=force_root
+    )
+
     if not no_cd:
-        emit_cd(target_path)
+        emit_cd(landing)
     else:
-        print(target_path)
+        print(landing)
 
     if exec_cmd:
-        return emit_exec([exec_cmd, *exec_args], target_path)
+        return emit_exec([exec_cmd, *exec_args], landing)
     return 0
 
 
@@ -1293,13 +1433,127 @@ def cmd_repos(args: Sequence[str]) -> int:
 
 def cmd_main(args: Sequence[str]) -> int:
     if any(a in ("-h", "--help") for a in args):
-        print("Usage: ws main\nJump to the canonical primary repository of the current worktree.")
+        print(
+            "Usage: ws main [--root]\n"
+            "Jump to the canonical primary repository of the current worktree "
+            "(respects ws.subdir unless --root is passed)."
+        )
         return 0
+    force_root = False
+    for tok in args:
+        if tok == "--root":
+            force_root = True
+        else:
+            raise ValueError(f"Unknown option for ws main: {tok}")
     repo = current_canonical_repo()
     if repo is None:
         raise ValueError("Not inside a git repository.")
-    emit_cd(repo.path)
+    emit_cd(resolve_landing_dir(repo, repo.path, force_root=force_root))
     return 0
+
+
+def cmd_subdir(args: Sequence[str]) -> int:
+    if any(a in ("-h", "--help") for a in args):
+        print(
+            "Usage: ws subdir [repo] [relpath | --unset]\n"
+            "View, set, or clear a repository's default landing subdirectory (git config ws.subdir).\n"
+            "Examples:\n"
+            "  ws subdir myrepo app         Land in <worktree>/app when opening myrepo\n"
+            "  ws subdir app                Set default subdir for current repo\n"
+            "  ws subdir myrepo --unset     Clear default subdir for myrepo\n"
+            "  ws subdir                    Show configured default subdir(s)"
+        )
+        return 0
+
+    unset = False
+    positionals: list[str] = []
+    for tok in args:
+        if tok in ("--unset", "--clear"):
+            unset = True
+        elif tok.startswith("-"):
+            raise ValueError(f"Unknown option for ws subdir: {tok}")
+        else:
+            positionals.append(tok)
+
+    repos = repos_with_current(default_roots())
+    cur = current_canonical_repo()
+
+    if len(positionals) == 0:
+        if unset:
+            if cur is None:
+                raise ValueError("Not inside a git repository. Pass `ws subdir <repo> --unset`.")
+            subprocess.run(["git", "-C", str(cur.path), "config", "--unset", "ws.subdir"], check=False)
+            print(f"{cur.name}: cleared default subdir (will land at repo root)")
+            return 0
+        if cur is not None:
+            sub = repo_default_subdir(cur)
+            print(f"{cur.name}: {sub or '(repo root)'}")
+            return 0
+        any_set = False
+        for r in repos:
+            sub = repo_default_subdir(r)
+            if sub:
+                print(f"{r.name:<22}  {sub:<24}  {r.path}")
+                any_set = True
+        if not any_set:
+            print("No default subdirs configured. Set one with `ws subdir <repo> <relpath>`.")
+        return 0
+
+    if len(positionals) == 1:
+        tok = positionals[0]
+        if unset:
+            repo, _ = resolve_repo_query(tok, repos)
+            if repo is None:
+                raise ValueError(f"Local repository '{tok}' not found.")
+            subprocess.run(["git", "-C", str(repo.path), "config", "--unset", "ws.subdir"], check=False)
+            print(f"{repo.name}: cleared default subdir (will land at repo root)")
+            return 0
+
+        # Inside a repo: if arg is an existing subdir of current repo, set it directly.
+        if cur is not None and not tok.startswith(("/", "~")):
+            try:
+                rel = validate_rel_subdir(tok)
+                cand = (cur.path / rel).resolve()
+                cand.relative_to(cur.path.resolve())
+                if cand.is_dir():
+                    subprocess.run(
+                        ["git", "-C", str(cur.path), "config", "ws.subdir", rel.as_posix()],
+                        check=True,
+                    )
+                    print(f"{cur.name}: default subdir set to '{rel.as_posix()}'")
+                    return 0
+            except ValueError:
+                pass
+
+        repo, _ = resolve_repo_query(tok, repos)
+        if repo is None:
+            raise ValueError(f"Local repository '{tok}' not found.")
+        sub = repo_default_subdir(repo)
+        print(f"{repo.name}: {sub or '(repo root)'}")
+        return 0
+
+    if len(positionals) == 2:
+        if unset:
+            raise ValueError("Usage: ws subdir [repo] --unset")
+        repo, _ = resolve_repo_query(positionals[0], repos)
+        if repo is None:
+            raise ValueError(f"Local repository '{positionals[0]}' not found.")
+        rel = validate_rel_subdir(positionals[1])
+        cand = (repo.path / rel).resolve()
+        try:
+            cand.relative_to(repo.path.resolve())
+        except ValueError as exc:
+            raise ValueError(f"Subdirectory '{positionals[1]}' escapes {repo.path}.") from exc
+        if not cand.is_dir():
+            raise ValueError(f"Subdirectory '{rel.as_posix()}' does not exist in {repo.path}.")
+        subprocess.run(
+            ["git", "-C", str(repo.path), "config", "ws.subdir", rel.as_posix()],
+            check=True,
+        )
+        print(f"{repo.name}: default subdir set to '{rel.as_posix()}'")
+        return 0
+
+    raise ValueError("Usage: ws subdir [repo] [relpath | --unset]")
 
 
 def cmd_rm(args: Sequence[str]) -> int:
@@ -1346,7 +1600,10 @@ def cmd_rm(args: Sequence[str]) -> int:
             chosen, pick_rc = interactive_pick(linked, "ws rm")
             if chosen is None:
                 return pick_rc
-            target_repo = RepoInfo(name=chosen.repo_name, path=chosen.repo_path)
+            repo_by_path = {r.path: r for r in repos}
+            target_repo = repo_by_path.get(chosen.repo_path) or RepoInfo(
+                name=chosen.repo_name, path=chosen.repo_path
+            )
             target_branch = chosen.branch
             target_path = chosen.path.resolve()
     elif len(positionals) == 1:
@@ -1405,9 +1662,13 @@ def cmd_rm(args: Sequence[str]) -> int:
 
         target_raw = wt_cd_file.read_text(encoding="utf-8").strip() if wt_cd_file.exists() else ""
         if target_raw:
-            emit_cd(Path(target_raw))
+            raw_path = Path(target_raw)
+            if raw_path.resolve() == target_repo.path.resolve():
+                emit_cd(resolve_landing_dir(target_repo, target_repo.path))
+            else:
+                emit_cd(raw_path)
         elif caller_inside_target or target_branch is None:
-            emit_cd(target_repo.path)
+            emit_cd(resolve_landing_dir(target_repo, target_repo.path))
     finally:
         try:
             wt_cd_file.unlink(missing_ok=True)
@@ -1559,6 +1820,8 @@ def main(argv: Sequence[str]) -> int:
             return cmd_repos(args[1:])
         if sub == "main":
             return cmd_main(args[1:])
+        if sub == "subdir":
+            return cmd_subdir(args[1:])
         if sub in ("rm", "remove"):
             return cmd_rm(args[1:])
         if sub == "prune":

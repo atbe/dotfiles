@@ -383,6 +383,68 @@ class EndToEndIntegrationTests(unittest.TestCase):
         self.assertEqual(got.path.resolve(), (clone_dir / "org-b" / "shared").resolve())
         self.assertTrue((got.path / "b.txt").is_file())
 
+    def test_repo_default_subdir_overrides_main_and_rm(self) -> None:
+        # Reject traversal / absolute paths.
+        with self.assertRaises(ValueError):
+            ws_core.validate_rel_subdir("../escape")
+        with self.assertRaises(ValueError):
+            ws_core.validate_rel_subdir("/etc")
+
+        # Configure per-repo default subdir (`apps/api`) via `ws subdir`.
+        r_set = self.run_shell_ws("bash", 'ws subdir "my demo" apps/api')
+        self.assertEqual(r_set.returncode, 0, msg=r_set.stderr)
+        self.assertIn("apps/api", r_set.stdout)
+
+        # Opening a worktree lands directly in `<wt>/apps/api` and runs -x there.
+        r_open = self.run_shell_ws(
+            "bash",
+            'ws "my demo" sub-wt -x python3 -- -c "import os; print(\'EXEC=\'+os.getcwd())" && echo "SHELL=$PWD"',
+        )
+        self.assertEqual(r_open.returncode, 0, msg=r_open.stderr)
+        lines = r_open.stdout.strip().splitlines()
+        wt_root = (self.roots_dir / "my demo.wt" / "sub-wt").resolve()
+        wt_sub = (wt_root / "apps" / "api").resolve()
+        self.assertEqual(Path(lines[-2].split("=", 1)[1]).resolve(), wt_sub)
+        self.assertEqual(Path(lines[-1].split("=", 1)[1]).resolve(), wt_sub)
+
+        # `--root` overrides configured default subdir and lands at worktree root.
+        r_root = self.run_shell_ws("bash", 'ws "my demo" sub-wt --root && pwd')
+        self.assertEqual(r_root.returncode, 0, msg=r_root.stderr)
+        self.assertEqual(Path(r_root.stdout.strip().splitlines()[-1]).resolve(), wt_root)
+
+        # `--subdir apps` overrides configured default subdir for one invocation.
+        r_sub = self.run_shell_ws("bash", 'ws "my demo" sub-wt --subdir apps && pwd')
+        self.assertEqual(r_sub.returncode, 0, msg=r_sub.stderr)
+        self.assertEqual(Path(r_sub.stdout.strip().splitlines()[-1]).resolve(), (wt_root / "apps").resolve())
+
+        # `ws main` lands in canonical repo's default subdir; `ws main --root` lands at repo root.
+        r_main = self.run_shell_ws("bash", "ws main && pwd", cwd=wt_sub)
+        self.assertEqual(r_main.returncode, 0, msg=r_main.stderr)
+        self.assertEqual(Path(r_main.stdout.strip().splitlines()[-1]).resolve(), (self.repo / "apps" / "api").resolve())
+        r_main_root = self.run_shell_ws("bash", "ws main --root && pwd", cwd=wt_sub)
+        self.assertEqual(r_main_root.returncode, 0, msg=r_main_root.stderr)
+        self.assertEqual(Path(r_main_root.stdout.strip().splitlines()[-1]).resolve(), self.repo.resolve())
+
+        # `ws rm` invoked from inside `<wt>/apps/api` removes the whole worktree and returns to canonical subdir cleanly.
+        r_rm = self.run_shell_ws("bash", "ws rm && pwd", cwd=wt_sub)
+        self.assertEqual(r_rm.returncode, 0, msg=r_rm.stderr)
+        self.assertNotIn("not present in", r_rm.stderr)
+        self.assertEqual(Path(r_rm.stdout.strip().splitlines()[-1]).resolve(), (self.repo / "apps" / "api").resolve())
+        self.assertFalse(wt_root.exists())
+
+        # Clear default subdir and verify user config.toml `[subdirs]` fallback works too.
+        r_unset = self.run_shell_ws("bash", 'ws subdir "my demo" --unset')
+        self.assertEqual(r_unset.returncode, 0, msg=r_unset.stderr)
+        xdg = self.tmp / "xdg"
+        (xdg / "ws").mkdir(parents=True)
+        (xdg / "ws" / "config.toml").write_text('[subdirs]\n"my demo" = "apps"\n', encoding="utf-8")
+        r_cfg = self.run_shell_ws("bash", 'ws "my demo" cfg-wt && pwd', extra_env={"XDG_CONFIG_HOME": str(xdg)})
+        self.assertEqual(r_cfg.returncode, 0, msg=r_cfg.stderr)
+        self.assertEqual(
+            Path(r_cfg.stdout.strip().splitlines()[-1]).resolve(),
+            (self.roots_dir / "my demo.wt" / "cfg-wt" / "apps").resolve(),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
