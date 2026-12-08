@@ -317,6 +317,72 @@ class EndToEndIntegrationTests(unittest.TestCase):
                 (self.roots_dir / "my demo.wt" / "zsh-check").resolve(),
             )
 
+    def test_any_repo_outside_roots_via_dot_and_abs_path(self) -> None:
+        outside_repo = self.tmp / "outside-project"
+        outside_repo.mkdir()
+        subprocess.run(["git", "-C", str(outside_repo), "init", "-b", "main"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(outside_repo), "config", "user.name", "Test"], check=True)
+        subprocess.run(["git", "-C", str(outside_repo), "config", "user.email", "test@example.com"], check=True)
+        (outside_repo / "README.md").write_text("hi\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(outside_repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(outside_repo), "commit", "-m", "init"], check=True, capture_output=True)
+
+        # `ws .` from inside an arbitrary repo outside WS_ROOTS spins up a sibling .wt slot.
+        r1 = self.run_shell_ws("bash", "ws . && pwd", cwd=outside_repo)
+        self.assertEqual(r1.returncode, 0, msg=r1.stderr)
+        slot1 = Path(r1.stdout.strip().splitlines()[-1]).resolve()
+        self.assertEqual(slot1, (self.tmp / "outside-project.wt" / "ws-1").resolve())
+
+        # `ws ls` from inside the external repo includes it automatically.
+        r_ls = self.run_shell_ws("bash", "ws ls", cwd=slot1)
+        self.assertEqual(r_ls.returncode, 0, msg=r_ls.stderr)
+        self.assertIn("outside-project", r_ls.stdout)
+
+        # `ws /abs/path` opens a named branch directly from anywhere.
+        r2 = self.run_shell_ws("bash", f'ws "{outside_repo}" feat-other && pwd', cwd=self.tmp)
+        self.assertEqual(r2.returncode, 0, msg=r2.stderr)
+        slot2 = Path(r2.stdout.strip().splitlines()[-1]).resolve()
+        self.assertEqual(slot2, (self.tmp / "outside-project.wt" / "feat-other").resolve())
+
+        # `ws rm` cleans up and returns to canonical external repo.
+        r_rm = self.run_shell_ws("bash", "ws rm && pwd", cwd=slot2)
+        self.assertEqual(r_rm.returncode, 0, msg=r_rm.stderr)
+        self.assertEqual(Path(r_rm.stdout.strip().splitlines()[-1]).resolve(), outside_repo.resolve())
+        self.assertFalse(slot2.exists())
+
+    def test_clone_remote_repo_avoids_cross_org_name_collision(self) -> None:
+        clone_dir = self.tmp / "clones"
+        clone_dir.mkdir()
+
+        # Existing clone at clone_dir/shared belongs to org-a/shared.
+        org_a = clone_dir / "shared"
+        org_a.mkdir()
+        subprocess.run(["git", "-C", str(org_a), "init", "-b", "main"], check=True, capture_output=True)
+        subprocess.run(
+            ["git", "-C", str(org_a), "remote", "add", "origin", "https://github.com/org-a/shared.git"],
+            check=True,
+        )
+
+        # Bare remote simulating org-b/shared via local file:// URL.
+        remote_b = self.tmp / "remotes" / "org-b" / "shared.git"
+        remote_b.parent.mkdir(parents=True)
+        subprocess.run(["git", "init", "--bare", "-b", "main", str(remote_b)], check=True, capture_output=True)
+        seed = self.tmp / "seed-b"
+        seed.mkdir()
+        subprocess.run(["git", "-C", str(seed), "init", "-b", "main"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(seed), "config", "user.name", "Test"], check=True)
+        subprocess.run(["git", "-C", str(seed), "config", "user.email", "test@example.com"], check=True)
+        (seed / "b.txt").write_text("from org-b\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(seed), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(seed), "commit", "-m", "init b"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(seed), "remote", "add", "origin", str(remote_b)], check=True)
+        subprocess.run(["git", "-C", str(seed), "push", "-u", "origin", "main"], check=True, capture_output=True)
+
+        # Cloning org-b/shared must NOT return org-a/shared; it must land in clone_dir/org-b/shared.
+        got = ws_core.clone_remote_repo(f"file://{remote_b}", clone_dir)
+        self.assertEqual(got.path.resolve(), (clone_dir / "org-b" / "shared").resolve())
+        self.assertTrue((got.path / "b.txt").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -174,12 +174,25 @@ def parse_remote_identity(url: str) -> tuple[str, str]:
         slug = m_scp.group(2).strip("/").lower()
         return (f"{host}/{slug}", slug)
 
+    # Local file:// URL: file:///path/to/owner/repo
+    if u.lower().startswith("file://"):
+        fpath = u[len("file://"):].strip("/")
+        if fpath:
+            parts = fpath.split("/")
+            slug = "/".join(parts[-2:]).lower() if len(parts) >= 2 else parts[-1].lower()
+            return (f"file/{fpath.lower()}", slug)
+        return ("", "")
+
     # URL form: https://github.com/owner/repo or ssh://git@host:2222/owner/repo
     m_url = re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://(?:[^@/]+@)?([^/]+)/(.+)$", u)
     if m_url:
         host = m_url.group(1).lower()
         slug = m_url.group(2).strip("/").lower()
         return (f"{host}/{slug}", slug)
+
+    # Bare owner/repo shorthand (e.g. GitHub)
+    if GITHUB_SHORTHAND_RE.match(u):
+        return ("", u.lower())
 
     return ("", "")
 
@@ -484,7 +497,7 @@ def resolve_repo_query(query: str, repos: Sequence[RepoInfo]) -> tuple[RepoInfo 
         raise ValueError(f"Path '{query}' is not a git repository.")
 
     # Full remote URL: match strictly by host/owner/repo.
-    if query.startswith(("https://", "http://", "git@", "ssh://")):
+    if query.startswith(("https://", "http://", "git@", "ssh://", "file://")):
         want_id, _ = parse_remote_identity(query)
         url_matches = [r for r in repos if want_id and r.remote_id == want_id]
         if len(url_matches) == 1:
@@ -545,22 +558,102 @@ def resolve_repo_query(query: str, repos: Sequence[RepoInfo]) -> tuple[RepoInfo 
     )
 
 
-def clone_remote_repo(spec: str, clone_dir: Path) -> RepoInfo:
-    _, slug = parse_remote_identity(spec)
-    repo_name = (slug or spec).rstrip("/").split("/")[-1]
-    dest = clone_dir / repo_name
-    if dest.exists():
-        cur = current_canonical_repo(dest)
-        if cur is not None:
-            return cur
-        raise ValueError(f"Clone target {dest} already exists and is not a git repo.")
+def repos_with_current(roots: Sequence[Path], cwd: Path | None = None) -> list[RepoInfo]:
+    """Discover canonical repos in roots plus the current repo if outside WS_ROOTS."""
+    repos = discover_repos(roots)
+    cur = current_canonical_repo(cwd)
+    if cur is not None and all(r.path != cur.path for r in repos):
+        repos.append(cur)
+        repos.sort(key=lambda r: (r.name.lower(), len(r.path.parts), str(r.path)))
+    return repos
 
-    clone_dir.mkdir(parents=True, exist_ok=True)
+
+def collect_worktrees(
+    repos: Sequence[RepoInfo],
+    include_dirty: bool = True,
+) -> tuple[list[WorktreeEntry], int, int]:
+    """Collect live worktrees across repos in parallel.
+
+    Returns (entries, prunable_repo_count, prunable_total).
+    """
+    if not repos:
+        return ([], 0, 0)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(repos))) as pool:
+        results = list(pool.map(lambda r: list_repo_worktrees(r, include_dirty=include_dirty), repos))
+    rows: list[WorktreeEntry] = []
+    prunable_repos = 0
+    prunable_total = 0
+    for live, prunable in results:
+        if prunable > 0:
+            prunable_repos += 1
+            prunable_total += prunable
+        rows.extend(live)
+    return (rows, prunable_repos, prunable_total)
+
+
+def check_disk_floor(path: Path) -> None:
+    """Verify free disk GiB and free inodes meet configured safety floors."""
+    free_gib, _, free_inodes, total_inodes = filesystem_stats(path)
+    min_gb = float(os.environ.get("WS_MIN_FREE_GB", str(DEFAULT_MIN_FREE_GB)))
+    min_inodes = int(os.environ.get("WS_MIN_FREE_INODES", str(DEFAULT_MIN_FREE_INODES)))
+
+    if min_gb > 0 and free_gib < min_gb:
+        raise RuntimeError(
+            f"Refusing to create worktree/clone: only {free_gib:.1f} GiB free "
+            f"(floor WS_MIN_FREE_GB={min_gb:.1f}). Run `ws disk` or `ws gc --all`."
+        )
+    if total_inodes > 0 and min_inodes > 0 and free_inodes < min_inodes:
+        raise RuntimeError(
+            f"Refusing to create worktree/clone: only {free_inodes:,} free inodes "
+            f"(floor WS_MIN_FREE_INODES={min_inodes:,}). Run `ws disk` or `ws gc --all`."
+        )
+
+
+def _remote_matches(existing: RepoInfo, want_id: str, want_slug: str) -> bool:
+    if want_id:
+        return existing.remote_id == want_id
+    if want_slug:
+        return existing.remote_slug == want_slug
+    return False
+
+
+def clone_remote_repo(spec: str, clone_dir: Path) -> RepoInfo:
+    want_id, want_slug = parse_remote_identity(spec)
+    slug_parts = [p for p in (want_slug or spec).rstrip("/").split("/") if p]
+    repo_name = slug_parts[-1]
+    owner = slug_parts[-2] if len(slug_parts) >= 2 else ""
+
+    candidates = [clone_dir / repo_name]
+    if owner:
+        candidates.append(clone_dir / owner / repo_name)
+
+    dest: Path | None = None
+    for cand in candidates:
+        if not cand.exists():
+            dest = cand
+            break
+        cur = current_canonical_repo(cand)
+        if cur is not None and _remote_matches(cur, want_id, want_slug):
+            return cur
+
+    if dest is None:
+        raise ValueError(
+            f"Clone target(s) {', '.join(str(c) for c in candidates)} already exist "
+            f"with a different repository or non-git content."
+        )
+
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    check_disk_floor(dest.parent)
+
     gh_bin = shutil.which("gh")
     if gh_bin and GITHUB_SHORTHAND_RE.match(spec):
         cmd = [gh_bin, "repo", "clone", spec, str(dest)]
     else:
-        url = spec if spec.startswith(("https://", "http://", "git@", "ssh://")) else f"https://github.com/{spec}.git"
+        url = (
+            spec
+            if spec.startswith(("https://", "http://", "git@", "ssh://", "file://"))
+            else f"https://github.com/{spec}.git"
+        )
         cmd = ["git", "clone", url, str(dest)]
 
     print(f"Cloning {spec} -> {dest}", file=sys.stderr)
@@ -588,21 +681,8 @@ def filesystem_stats(path: Path) -> tuple[float, float, int, int]:
 
 def enforce_creation_guards(repo: RepoInfo, force_cap: bool) -> None:
     """Block new worktree creation if disk/inodes are below floor or repo hit cap."""
-    free_gib, _, free_inodes, total_inodes = filesystem_stats(repo.path.parent)
-    min_gb = float(os.environ.get("WS_MIN_FREE_GB", str(DEFAULT_MIN_FREE_GB)))
-    min_inodes = int(os.environ.get("WS_MIN_FREE_INODES", str(DEFAULT_MIN_FREE_INODES)))
+    check_disk_floor(repo.path.parent)
     max_wt = int(os.environ.get("WS_MAX_WORKTREES", str(DEFAULT_MAX_WORKTREES)))
-
-    if min_gb > 0 and free_gib < min_gb:
-        raise RuntimeError(
-            f"Refusing to create worktree: only {free_gib:.1f} GiB free "
-            f"(floor WS_MIN_FREE_GB={min_gb:.1f}). Run `ws disk` or `ws gc --all`."
-        )
-    if total_inodes > 0 and min_inodes > 0 and free_inodes < min_inodes:
-        raise RuntimeError(
-            f"Refusing to create worktree: only {free_inodes:,} free inodes "
-            f"(floor WS_MIN_FREE_INODES={min_inodes:,}). Run `ws disk` or `ws gc --all`."
-        )
 
     if not force_cap and max_wt > 0:
         live, _ = list_repo_worktrees(repo, include_dirty=False)
@@ -820,14 +900,11 @@ def cmd_open(args: Sequence[str]) -> int:
     force_cap: bool = parsed["force_cap"]  # type: ignore[assignment]
     no_cd: bool = parsed["no_cd"]  # type: ignore[assignment]
 
-    repos = discover_repos(default_roots())
+    repos = repos_with_current(default_roots())
 
     # No positional args: interactive workspace picker across all repos.
     if not positionals:
-        all_entries: list[WorktreeEntry] = []
-        for repo in repos:
-            live, _ = list_repo_worktrees(repo, include_dirty=True)
-            all_entries.extend(live)
+        all_entries, _, _ = collect_worktrees(repos, include_dirty=True)
         chosen, pick_rc = interactive_pick(all_entries, "ws")
         if chosen is None:
             return pick_rc
@@ -942,25 +1019,14 @@ def cmd_ls(args: Sequence[str]) -> int:
         print("Usage: ws ls [repo]\nList live worktrees across all discovered repos (or one repo).")
         return 0
 
-    repos = discover_repos(default_roots())
+    repos = repos_with_current(default_roots())
     if args:
         repo, _ = resolve_repo_query(args[0], repos)
         if repo is None:
             raise ValueError(f"Local repository '{args[0]}' not found.")
         repos = [repo]
 
-    rows: list[WorktreeEntry] = []
-    prunable_repos = 0
-    prunable_total = 0
-
-    with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, max(1, len(repos)))) as pool:
-        results = list(pool.map(lambda r: list_repo_worktrees(r, include_dirty=True), repos))
-
-    for live, prunable in results:
-        if prunable > 0:
-            prunable_repos += 1
-            prunable_total += prunable
-        rows.extend(live)
+    rows, prunable_repos, prunable_total = collect_worktrees(repos, include_dirty=True)
 
     if not rows:
         print("No repositories found.")
@@ -1048,7 +1114,7 @@ def cmd_disk(args: Sequence[str]) -> int:
         )
         return 0
 
-    repos = discover_repos(default_roots())
+    repos = repos_with_current(default_roots())
     if args:
         repo, _ = resolve_repo_query(args[0], repos)
         if repo is None:
@@ -1212,7 +1278,7 @@ def cmd_repos(args: Sequence[str]) -> int:
         print("Usage: ws repos\nList canonical git repositories discovered in WS_ROOTS.")
         return 0
 
-    repos = discover_repos(default_roots())
+    repos = repos_with_current(default_roots())
     if not repos:
         print("No repositories found in WS_ROOTS.")
         return 0
@@ -1260,7 +1326,7 @@ def cmd_rm(args: Sequence[str]) -> int:
         else:
             positionals.append(tok)
 
-    repos = discover_repos(default_roots())
+    repos = repos_with_current(default_roots())
     cur_cwd = Path.cwd().resolve()
     cur_repo = current_canonical_repo()
     cur_wt = current_worktree_root()
@@ -1275,10 +1341,8 @@ def cmd_rm(args: Sequence[str]) -> int:
             target_branch = None
             target_path = cur_wt
         else:
-            linked: list[WorktreeEntry] = []
-            for r in repos:
-                live, _ = list_repo_worktrees(r, include_dirty=True)
-                linked.extend(e for e in live if not e.is_main)
+            all_live, _, _ = collect_worktrees(repos, include_dirty=True)
+            linked = [e for e in all_live if not e.is_main]
             chosen, pick_rc = interactive_pick(linked, "ws rm")
             if chosen is None:
                 return pick_rc
