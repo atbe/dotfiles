@@ -1387,7 +1387,10 @@ func parseSubhopSwitchOutput(out hostCommandResult, base HostSwitchResult, metho
 			Email string `json:"email"`
 		} `json:"selected"`
 		Best *struct {
-			Email string `json:"email"`
+			Email   string `json:"email"`
+			Account *struct {
+				Email string `json:"email"`
+			} `json:"account"`
 		} `json:"best"`
 		Reload *struct {
 			Mux     string `json:"mux"`
@@ -1445,8 +1448,12 @@ func parseSubhopSwitchOutput(out hostCommandResult, base HostSwitchResult, metho
 	if base.To == "" && raw.Selected != nil && raw.Selected.Email != "" {
 		base.To = raw.Selected.Email
 	}
-	if base.To == "" && raw.Best != nil && raw.Best.Email != "" {
-		base.To = raw.Best.Email
+	if base.To == "" && raw.Best != nil {
+		if raw.Best.Email != "" {
+			base.To = raw.Best.Email
+		} else if raw.Best.Account != nil && raw.Best.Account.Email != "" {
+			base.To = raw.Best.Account.Email
+		}
 	}
 	if raw.Reload != nil {
 		if raw.Reload.Report != nil {

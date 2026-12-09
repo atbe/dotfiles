@@ -296,7 +296,7 @@ func TestRunSubhopSwitchDryRunAndFallback(t *testing.T) {
 			fn: func(ctx context.Context, host, script string) hostCommandResult {
 				if strings.Contains(script, "subhop best --provider agy --json --reload --dry-run") {
 					return hostCommandResult{
-						Stdout: `{"ok":true,"dry_run":true,"result":{"provider":"agy","switched":false,"from":"old@e.com","to":"new@e.com"},"reload":{"report":{"mux":"rex","summary":{"agy_panes":3,"would_reload":2,"skipped":1}}}}`,
+						Stdout: `{"ok":true,"dry_run":true,"found":true,"already_best":false,"switched":false,"best":{"account":{"id":"acct_1","email":"new@e.com"},"active":false,"remaining_pct":80.0},"reload":{"report":{"mux":"rex","summary":{"agy_panes":3,"would_reload":2,"skipped":1}}}}`,
 					}
 				}
 				return hostCommandResult{Err: fmt.Errorf("unexpected cmd: %s", script)}
@@ -314,7 +314,7 @@ func TestRunSubhopSwitchDryRunAndFallback(t *testing.T) {
 			t.Fatalf("unexpected report: %+v", rep)
 		}
 		r := rep.Results[0]
-		if r.Method != "subhop-best" || r.Fallback || r.From != "old@e.com" || r.To != "new@e.com" || r.Reload == nil || r.Reload.WouldReload != 2 {
+		if r.Method != "subhop-best" || r.Fallback || r.To != "new@e.com" || r.Reload == nil || r.Reload.WouldReload != 2 {
 			t.Fatalf("unexpected v0.3.0 result: %+v", r)
 		}
 	})
