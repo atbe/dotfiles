@@ -49,6 +49,8 @@ func TestSubhopVersionAtLeast(t *testing.T) {
 		{"subhop v0.2.0", "v0.2.0", true},
 		{"subhop v0.2.1", "v0.2.0", true},
 		{"subhop v0.3.0", "v0.2.0", true},
+		{"subhop v0.4.0", "v0.3.0", true},
+		{"subhop v0.3.0", "v0.4.0", false},
 		{"subhop v1.0.0", "v0.2.0", true},
 		{"subhop v0.1.0", "v0.2.0", false},
 		{"subhop v0.2.0-rc1", "v0.2.0", false},
