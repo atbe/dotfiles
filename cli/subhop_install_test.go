@@ -135,3 +135,21 @@ func TestInstallSubhopFromChecksumUpgradeAndNoDowngrade(t *testing.T) {
 		t.Fatalf("expected 0 HTTP requests when newer version is installed, got %d", hits-prevHits)
 	}
 }
+
+func TestPinnedSubhopChecksumsFormat(t *testing.T) {
+	if _, _, _, _, ok := parseSemver(pinnedSubhopVersion); !ok {
+		t.Fatalf("invalid pinnedSubhopVersion %q", pinnedSubhopVersion)
+	}
+	for _, plat := range []string{"darwin/amd64", "darwin/arm64", "linux/amd64", "linux/arm64"} {
+		sum, ok := pinnedSubhopChecksums[plat]
+		if !ok {
+			t.Fatalf("missing checksum for %s", plat)
+		}
+		if len(sum) != 64 {
+			t.Fatalf("checksum for %s has len %d, want 64", plat, len(sum))
+		}
+		if _, err := hex.DecodeString(sum); err != nil {
+			t.Fatalf("checksum for %s is not valid hex: %v", plat, err)
+		}
+	}
+}
