@@ -75,6 +75,26 @@ Flags:
   --json          emit raw JSON parity report
   --stale-mb=N    session size threshold in MB for stale warning (default 5)
   --strict-stale  exit 1 when stale sessions are detected`, cmdParity},
+		{"subhop", "[status|switch] [FLAGS]", "fleet-wide subhop status and AGY-only account switching",
+			`Inspect subhop state across all fleet hosts or switch AGY accounts across
+targeted or low-headroom hosts.
+
+Subcommands:
+  status [--json] [--host H] [--concurrency N] [--timeout SEC] [HOST...]
+    Default when running "agy-fleet subhop". Queries fleet hosts read-only in
+    parallel via subhop version, whoami, list --provider agy, doctor, and
+    reload --dry-run.
+
+  switch <agy-email-or-best> [--host H | --low-below PCT | --all] [--reload] [--dry-run] [--json]
+    Strictly AGY-ONLY: hard-refuses claude to protect single-use Anthropic
+    refresh tokens. Pass an AGY email/alias or "best" (uses "subhop best agy"
+    on v0.3.0+, with automatic list+use fallback on v0.2.x).
+
+Examples:
+  agy-fleet subhop
+  agy-fleet subhop status --json
+  agy-fleet subhop switch best --low-below 15% --reload --dry-run
+  agy-fleet subhop switch user@gmail.com --host gpu-box --reload`, cmdSubhop},
 	}
 }
 

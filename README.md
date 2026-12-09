@@ -128,8 +128,10 @@ dirty `git reset --hard` protection, and optional policy-driven pre-merge gates
 
 `agy-fleet/` is a small Go CLI for running many `agy` (Antigravity CLI)
 sessions in tmux across machines: sign every machine in to a new Google
-account, finish Slack MCP sign-ins over SSH, check plugins, and restart
-sessions back onto their own conversations. `./setup.sh` and `task cli:build`
+account, finish Slack MCP sign-ins over SSH, check plugins, restart
+sessions back onto their own conversations, audit cross-host parity, and
+inspect or switch `subhop` accounts fleet-wide (`agy-fleet subhop status`
+and AGY-only `agy-fleet subhop switch <email|best> [--host H | --low-below 15%] [--reload] [--dry-run]`). `./setup.sh` and `task cli:build`
 build it into `~/.local/bin` (along with Linux amd64/arm64 binaries). Run
 `agy-fleet --help`.
 
