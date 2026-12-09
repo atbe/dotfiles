@@ -6,6 +6,10 @@
 # canonical repository stays permanent and parent directories stay tidy.
 worktree-path = "{{ repo_path }}/../{{ repo }}.wt/{{ branch | sanitize }}"
 
+# Shell integration is provided by ws.sh/ws.fish; suppress wt's interactive
+# prompt so Worktrunk never mutates this tracked symlinked config file.
+skip-shell-integration-prompt = true
+
 [switch]
 cd = true
 
