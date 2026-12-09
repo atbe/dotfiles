@@ -139,12 +139,19 @@ func ensureWorkspaceLinksQuiet(repo, home string) int {
 	return changed
 }
 
+func claudeConfigDir(home string) string {
+	if custom := strings.TrimSpace(os.Getenv("CLAUDE_CONFIG_DIR")); custom != "" {
+		return custom
+	}
+	return filepath.Join(home, ".claude")
+}
+
 func isWorktrunkPluginInstalled(home, plugin string) bool {
 	switch plugin {
 	case "antigravity":
 		return dirExists(filepath.Join(home, ".gemini", "config", "plugins", "worktrunk"))
 	case "claude":
-		data, err := os.ReadFile(filepath.Join(home, ".claude", "plugins", "installed_plugins.json"))
+		data, err := os.ReadFile(filepath.Join(claudeConfigDir(home), "plugins", "installed_plugins.json"))
 		return err == nil && strings.Contains(string(data), "worktrunk@worktrunk")
 	case "codex":
 		data, err := os.ReadFile(filepath.Join(home, ".codex", "config.toml"))
@@ -156,6 +163,52 @@ func isWorktrunkPluginInstalled(home, plugin string) bool {
 	default:
 		return false
 	}
+}
+
+func shouldTryLegacyClaudePluginInstall(wtOut string) bool {
+	lower := strings.ToLower(wtOut)
+	for _, pat := range []string{
+		"unknown option '--marketplace'",
+		"unknown option: '--marketplace'",
+		"unknown option: --marketplace",
+		"unknown option --marketplace",
+		"unknown flag: --marketplace",
+		"unknown flag '--marketplace'",
+		"unrecognized option '--marketplace'",
+		"unrecognized option: --marketplace",
+	} {
+		if strings.Contains(lower, pat) {
+			return true
+		}
+	}
+	return false
+}
+
+// installClaudePluginLegacy handles Claude CLI versions (< 2.1.292) that do not
+// support `claude plugin install --marketplace`, using the 2-step flow:
+// `claude plugin marketplace add` followed by `claude plugin install`.
+func installClaudePluginLegacy(claudePath string, env []string) (string, error) {
+	ctx1, cancel1 := context.WithTimeout(context.Background(), 30*time.Second)
+	cmd1 := exec.CommandContext(ctx1, claudePath, "plugin", "marketplace", "add", "max-sixty/worktrunk")
+	cmd1.Env = env
+	out1, err1 := cmd1.CombinedOutput()
+	cancel1()
+
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 45*time.Second)
+	cmd2 := exec.CommandContext(ctx2, claudePath, "plugin", "install", "worktrunk@worktrunk")
+	cmd2.Env = env
+	out2, err2 := cmd2.CombinedOutput()
+	cancel2()
+
+	if err2 == nil {
+		return strings.TrimSpace(string(out2)), nil
+	}
+	parts := []string{}
+	if err1 != nil {
+		parts = append(parts, fmt.Sprintf("marketplace add: %v (%s)", err1, strings.TrimSpace(string(out1))))
+	}
+	parts = append(parts, fmt.Sprintf("install: %v (%s)", err2, strings.TrimSpace(string(out2))))
+	return strings.Join(parts, "; "), err2
 }
 
 // ensureWorktrunkPlugins checks agy, claude, and codex (using an augmented PATH
@@ -179,7 +232,8 @@ func ensureWorktrunkPlugins(wtPath, home string, dryRun bool) (int, []string) {
 	installed := 0
 	var warnings []string
 	for _, t := range targets {
-		if findExecutableInPath(t.cli, toolPath) == "" {
+		cliPath := findExecutableInPath(t.cli, toolPath)
+		if cliPath == "" {
 			continue
 		}
 		if isWorktrunkPluginInstalled(home, t.plugin) {
@@ -195,7 +249,17 @@ func ensureWorktrunkPlugins(wtPath, home string, dryRun bool) (int, []string) {
 		out, err := cmd.CombinedOutput()
 		cancel()
 		if err != nil {
-			warnings = append(warnings, fmt.Sprintf("wt plugin %s: %v (%s)", t.plugin, err, strings.TrimSpace(string(out))))
+			outStr := strings.TrimSpace(string(out))
+			if t.plugin == "claude" && shouldTryLegacyClaudePluginInstall(outStr) {
+				legOut, legErr := installClaudePluginLegacy(cliPath, env)
+				if legErr == nil && isWorktrunkPluginInstalled(home, t.plugin) {
+					installed++
+					continue
+				}
+				warnings = append(warnings, fmt.Sprintf("wt plugin %s: %v (%s); legacy fallback failed: %s", t.plugin, err, outStr, legOut))
+				continue
+			}
+			warnings = append(warnings, fmt.Sprintf("wt plugin %s: %v (%s)", t.plugin, err, outStr))
 			continue
 		}
 		installed++

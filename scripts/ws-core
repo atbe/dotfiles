@@ -1625,8 +1625,19 @@ def cmd_rm(args: Sequence[str]) -> int:
     assert target_repo is not None
     if target_path is None and target_branch is not None:
         live, _ = list_repo_worktrees(target_repo, include_dirty=False)
+        target_arg_resolved: Path | None = None
+        try:
+            cand_p = Path(target_branch).expanduser()
+            if cand_p.exists():
+                target_arg_resolved = cand_p.resolve()
+        except OSError:
+            target_arg_resolved = None
         for e in live:
-            if e.branch == target_branch or e.path.name == target_branch:
+            if (
+                e.branch == target_branch
+                or e.path.name == target_branch
+                or (target_arg_resolved is not None and e.path.resolve() == target_arg_resolved)
+            ):
                 target_path = e.path.resolve()
                 break
 
@@ -1638,10 +1649,32 @@ def cmd_rm(args: Sequence[str]) -> int:
         except ValueError:
             caller_inside_target = False
 
+    # Move ws-core's own cwd out of the target worktree before invoking
+    # `wt remove --reap` so headless (non-TTY) callers like AI agents do not
+    # have ws-core itself reaped while removing the current worktree.
+    if caller_inside_target and target_branch is None and target_path is not None:
+        live, _ = list_repo_worktrees(target_repo, include_dirty=False)
+        for e in live:
+            if e.path.resolve() == target_path and e.branch and not e.branch.startswith("("):
+                target_branch = e.branch
+                break
+
+    run_cwd: Path | None = None
+    if caller_inside_target and target_branch is not None:
+        os.chdir(target_repo.path)
+        run_cwd = target_repo.path
+
+    # Only pass `--reap` when it cannot kill our own non-TTY caller shell (e.g.
+    # an AI agent's headless Bash tool whose cwd is still inside the worktree
+    # until the shell wrapper applies WS_CD_FILE after ws-core exits).
+    has_tty = sys.stdin.isatty() or sys.stdout.isatty()
+    safe_to_reap = has_tty or (target_path is not None and not caller_inside_target)
+    reap_flag = ["--reap"] if safe_to_reap else []
+
     if target_branch is None:
-        wt_cmd = [wt_bin, "remove", "--foreground", "--reap"]
+        wt_cmd = [wt_bin, "remove", "--foreground", *reap_flag]
     else:
-        wt_cmd = [wt_bin, "-C", str(target_repo.path), "remove", "--foreground", "--reap"]
+        wt_cmd = [wt_bin, "-C", str(target_repo.path), "remove", "--foreground", *reap_flag]
 
     if force_dirty:
         wt_cmd.append("--force")
@@ -1656,7 +1689,7 @@ def cmd_rm(args: Sequence[str]) -> int:
     try:
         env = os.environ.copy()
         env["WORKTRUNK_DIRECTIVE_CD_FILE"] = str(wt_cd_file)
-        res = subprocess.run(wt_cmd, env=env, check=False)
+        res = subprocess.run(wt_cmd, cwd=run_cwd, env=env, check=False)
         if res.returncode != 0:
             return res.returncode
 

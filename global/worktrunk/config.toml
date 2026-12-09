@@ -42,3 +42,8 @@ env = 'command -v ws-bootstrap >/dev/null 2>&1 && ws-bootstrap env {{ primary_wo
 # cross-filesystem safety guards.
 [post-start]
 deps = 'command -v ws-bootstrap >/dev/null 2>&1 && ws-bootstrap deps {{ worktree_path }} || true'
+
+# Synchronously terminate any in-flight background `ws-bootstrap deps` run
+# before Worktrunk deletes the worktree directory (prevents orphan node_modules).
+[pre-remove]
+stop-deps = 'if command -v ws-bootstrap >/dev/null 2>&1; then ws-bootstrap stop {{ worktree_path }}; fi'

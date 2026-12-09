@@ -118,6 +118,7 @@ func TestEnsureWorktrunkPlugins_FindsNvmBunCLIsAndIsIdempotent(t *testing.T) {
 
 	home := t.TempDir()
 	t.Setenv("PATH", "/usr/bin:/bin")
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
 
 	// Place agy in ~/.local/bin, claude in ~/.nvm/versions/node/v24.19.0/bin, codex in ~/.bun/bin.
 	localBin := filepath.Join(home, ".local", "bin")
@@ -174,5 +175,104 @@ esac
 	n2, warns2 := ensureWorktrunkPlugins(wtPath, home, false)
 	if len(warns2) != 0 || n2 != 0 {
 		t.Fatalf("expected 0 plugins on second run, got n=%d warns=%v", n2, warns2)
+	}
+}
+
+func TestEnsureWorktrunkPlugins_FallsBackForLegacyClaudeCLI(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell script test")
+	}
+
+	home := t.TempDir()
+	t.Setenv("PATH", "/usr/bin:/bin")
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	localBin := filepath.Join(home, ".local", "bin")
+	if err := os.MkdirAll(localBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Stub claude binary implementing the 2-step legacy flow:
+	// `claude plugin marketplace add max-sixty/worktrunk` + `claude plugin install worktrunk@worktrunk`.
+	claudePath := filepath.Join(localBin, "claude")
+	fakeClaude := `#!/usr/bin/env bash
+set -e
+if [[ "$1" == "plugin" && "$2" == "marketplace" && "$3" == "add" && "$4" == "max-sixty/worktrunk" ]]; then
+  mkdir -p "$HOME/.claude/plugins"
+  touch "$HOME/.claude/plugins/.marketplace-added"
+  exit 0
+fi
+if [[ "$1" == "plugin" && "$2" == "install" && "$3" == "worktrunk@worktrunk" ]]; then
+  test -f "$HOME/.claude/plugins/.marketplace-added"
+  echo '{"plugins":{"worktrunk@worktrunk":[]}}' > "$HOME/.claude/plugins/installed_plugins.json"
+  exit 0
+fi
+echo "unexpected claude invocation: $*" >&2
+exit 1
+`
+	if err := os.WriteFile(claudePath, []byte(fakeClaude), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Case 1: wt fails with unknown option '--marketplace' -> legacy fallback succeeds.
+	wtPath := filepath.Join(localBin, "wt")
+	fakeWTLegacy := `#!/usr/bin/env bash
+echo "error: unknown option '--marketplace'" >&2
+exit 1
+`
+	if err := os.WriteFile(wtPath, []byte(fakeWTLegacy), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	n, warns := ensureWorktrunkPlugins(wtPath, home, false)
+	if len(warns) != 0 || n != 1 {
+		t.Fatalf("expected legacy claude fallback to succeed (n=1, warns=0), got n=%d warns=%v", n, warns)
+	}
+
+	// Idempotent re-run does 0 work.
+	n2, warns2 := ensureWorktrunkPlugins(wtPath, home, false)
+	if len(warns2) != 0 || n2 != 0 {
+		t.Fatalf("expected 0 work on second run, got n=%d warns=%v", n2, warns2)
+	}
+
+	// Case 2: unrelated wt failure (even if Worktrunk echoes `--marketplace` in the
+	// failed command string) must NOT trigger legacy fallback.
+	if err := os.Remove(filepath.Join(home, ".claude", "plugins", "installed_plugins.json")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(home, ".claude", "plugins", ".marketplace-added")); err != nil {
+		t.Fatal(err)
+	}
+	fakeWTNetErr := `#!/usr/bin/env bash
+echo "command failed: claude plugin install worktrunk@worktrunk --marketplace max-sixty/worktrunk: error: unknown option '--scope'" >&2
+exit 1
+`
+	if err := os.WriteFile(wtPath, []byte(fakeWTNetErr), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	n3, warns3 := ensureWorktrunkPlugins(wtPath, home, false)
+	if n3 != 0 || len(warns3) != 1 || !strings.Contains(warns3[0], "--scope") {
+		t.Fatalf("expected non-marketplace unknown-option warning without fallback, got n=%d warns=%v", n3, warns3)
+	}
+	if fileExists(filepath.Join(home, ".claude", "plugins", ".marketplace-added")) {
+		t.Fatalf("unrelated wt error must not invoke legacy claude fallback")
+	}
+
+	// Case 3: CLAUDE_CONFIG_DIR is respected when checking plugin installation.
+	customCfg := filepath.Join(home, "custom-claude")
+	t.Setenv("CLAUDE_CONFIG_DIR", customCfg)
+	if err := os.MkdirAll(filepath.Join(customCfg, "plugins"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(
+		filepath.Join(customCfg, "plugins", "installed_plugins.json"),
+		[]byte(`{"plugins":{"worktrunk@worktrunk":[]}}`),
+		0o644,
+	); err != nil {
+		t.Fatal(err)
+	}
+	n4, warns4 := ensureWorktrunkPlugins(wtPath, home, false)
+	if n4 != 0 || len(warns4) != 0 {
+		t.Fatalf("expected CLAUDE_CONFIG_DIR install to be detected as no-op, got n=%d warns=%v", n4, warns4)
 	}
 }

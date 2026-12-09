@@ -137,6 +137,256 @@ class BootstrapTests(unittest.TestCase):
             self.assertEqual(ws_bootstrap.copy_env_files(src, dst), 0)
             self.assertEqual(ws_bootstrap.warm_deps(dst), 0)
 
+    def test_bootstrap_stop_kills_inflight_deps_and_env_clears_cancel(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_dir = root / "state"
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            cache_dir = root / "bun-cache"
+            cache_dir.mkdir()
+            src = root / "src"
+            dst = root / "demo.wt" / "ws-1"
+            src.mkdir()
+            (dst / "app").mkdir(parents=True)
+            (dst / ".git").write_text("gitdir: /dev/null\n", encoding="utf-8")
+            (dst / "app" / "package.json").write_text('{"name":"demo"}\n', encoding="utf-8")
+            (dst / "app" / "bun.lock").write_text("# lock\n", encoding="utf-8")
+
+            started_marker = root / "bun-started"
+            finished_marker = root / "bun-finished"
+            fake_bun = fake_bin / "bun"
+            fake_bun.write_text(
+                "#!/usr/bin/env bash\n"
+                "set -e\n"
+                f"echo $$ > {str(started_marker)!r}\n"
+                "sleep 10\n"
+                "mkdir -p node_modules/.bun\n"
+                f"touch {str(finished_marker)!r}\n",
+                encoding="utf-8",
+            )
+            fake_bun.chmod(0o755)
+
+            env = os.environ.copy()
+            env["PATH"] = f"{fake_bin}:{env['PATH']}"
+            env["WS_BOOTSTRAP_STATE_DIR"] = str(state_dir)
+            env["BUN_INSTALL_CACHE_DIR"] = str(cache_dir)
+            env["WS_MIN_FREE_GB"] = "0"
+            env["WS_MIN_FREE_INODES"] = "0"
+
+            # 1. Start background `ws-bootstrap deps` and wait for fake bun to begin.
+            deps_proc = subprocess.Popen(
+                [sys.executable, str(WS_BOOTSTRAP_PATH), "deps", str(dst)],
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            import time as _time
+            deadline = _time.monotonic() + 5.0
+            while not started_marker.exists() and _time.monotonic() < deadline:
+                _time.sleep(0.05)
+            self.assertTrue(started_marker.exists(), "fake bun never started")
+            bun_pid = int(started_marker.read_text(encoding="utf-8").strip())
+
+            # 2. `ws-bootstrap stop` must synchronously terminate both deps and bun.
+            res_stop = subprocess.run(
+                [sys.executable, str(WS_BOOTSTRAP_PATH), "stop", str(dst)],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res_stop.returncode, 0, msg=res_stop.stderr)
+            deps_proc.wait(timeout=3)
+            self.assertFalse(finished_marker.exists(), "bun should have been terminated before finishing")
+            with self.assertRaises(ProcessLookupError):
+                os.kill(bun_pid, 0)
+
+            # 3. A delayed `ws-bootstrap deps` after `stop` must see the cancel marker and do nothing.
+            started_marker.unlink()
+            res_late = subprocess.run(
+                [sys.executable, str(WS_BOOTSTRAP_PATH), "deps", str(dst)],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res_late.returncode, 0, msg=res_late.stderr)
+            self.assertFalse(started_marker.exists(), "delayed deps must respect stop cancel marker")
+
+            # 4. Recreating a fresh worktree at the same path (new inode generation)
+            # warms deps even if `env` never ran, because cancel is generation-scoped.
+            shutil.rmtree(dst)
+            (dst / "app").mkdir(parents=True)
+            (dst / ".git").write_text("gitdir: /dev/null\n", encoding="utf-8")
+            (dst / "app" / "package.json").write_text('{"name":"demo"}\n', encoding="utf-8")
+            (dst / "app" / "bun.lock").write_text("# lock\n", encoding="utf-8")
+            fake_bun.write_text(
+                "#!/usr/bin/env bash\n"
+                "set -e\n"
+                "mkdir -p node_modules/.bun\n"
+                f"touch {str(finished_marker)!r}\n",
+                encoding="utf-8",
+            )
+            res_reuse = subprocess.run(
+                [sys.executable, str(WS_BOOTSTRAP_PATH), "deps", str(dst)],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res_reuse.returncode, 0, msg=res_reuse.stderr)
+            self.assertTrue(finished_marker.exists(), "reused slot with new inode generation should warm deps")
+
+    def test_bootstrap_stop_escalates_sigkill_for_term_ignoring_descendant(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_dir = root / "state"
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            cache_dir = root / "bun-cache"
+            cache_dir.mkdir()
+            dst = root / "demo.wt" / "ws-term"
+            (dst / "app").mkdir(parents=True)
+            (dst / ".git").write_text("gitdir: /dev/null\n", encoding="utf-8")
+            (dst / "app" / "package.json").write_text('{"name":"demo"}\n', encoding="utf-8")
+            (dst / "app" / "bun.lock").write_text("# lock\n", encoding="utf-8")
+
+            child_pid_file = root / "descendant.pid"
+            fake_bun = fake_bin / "bun"
+            # Leader spawns a child that ignores SIGTERM, then waits.
+            fake_bun.write_text(
+                "#!/usr/bin/env bash\n"
+                'python3 - "$CHILD_PID_FILE" <<\'PY\' &\n'
+                "import os, signal, sys, time\n"
+                "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                "with open(sys.argv[1], 'w') as fh:\n"
+                "    fh.write(str(os.getpid()))\n"
+                "time.sleep(30)\n"
+                "PY\n"
+                "wait\n",
+                encoding="utf-8",
+            )
+            fake_bun.chmod(0o755)
+
+            env = os.environ.copy()
+            env["PATH"] = f"{fake_bin}:{env['PATH']}"
+            env["WS_BOOTSTRAP_STATE_DIR"] = str(state_dir)
+            env["BUN_INSTALL_CACHE_DIR"] = str(cache_dir)
+            env["CHILD_PID_FILE"] = str(child_pid_file)
+            env["WS_MIN_FREE_GB"] = "0"
+            env["WS_MIN_FREE_INODES"] = "0"
+
+            deps_proc = subprocess.Popen(
+                [sys.executable, str(WS_BOOTSTRAP_PATH), "deps", str(dst)],
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            import time as _time
+            deadline = _time.monotonic() + 5.0
+            while (not child_pid_file.exists() or not child_pid_file.read_text(encoding="utf-8").strip()) and _time.monotonic() < deadline:
+                _time.sleep(0.05)
+            self.assertTrue(child_pid_file.exists(), "descendant process never started")
+            desc_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
+
+            res_stop = subprocess.run(
+                [sys.executable, str(WS_BOOTSTRAP_PATH), "stop", str(dst)],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res_stop.returncode, 0, msg=res_stop.stderr)
+            deps_proc.wait(timeout=3)
+            with self.assertRaises(ProcessLookupError):
+                os.kill(desc_pid, 0)
+
+    def test_bootstrap_rejects_fifo_and_stale_pid_without_killing_unrelated(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_dir = root / "state"
+            state_dir.mkdir(mode=0o700)
+            dst = root / "demo.wt" / "ws-safe"
+            dst.mkdir(parents=True)
+            (dst / ".git").write_text("gitdir: /dev/null\n", encoding="utf-8")
+
+            # Spawn an unrelated process and write its PID with a bogus start token into pid file.
+            unrelated = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+            try:
+                old_override = os.environ.get("WS_BOOTSTRAP_STATE_DIR")
+                os.environ["WS_BOOTSTRAP_STATE_DIR"] = str(state_dir)
+                try:
+                    _, pid_path, cancel_path = ws_bootstrap._state_paths(dst)
+                    ident = ws_bootstrap._identity_token(ws_bootstrap._worktree_identity(dst))
+                    pid_path.write_text(f"{ident}\t{unrelated.pid}\tlinux:0\t{unrelated.pid}\tlinux:0\n", encoding="utf-8")
+                    # Place a FIFO at cancel_path to verify stop does not hang on FIFOs.
+                    os.mkfifo(cancel_path)
+                    self.assertEqual(ws_bootstrap.stop_deps(dst, grace_sec=0.5), 0)
+                finally:
+                    if old_override is None:
+                        os.environ.pop("WS_BOOTSTRAP_STATE_DIR", None)
+                    else:
+                        os.environ["WS_BOOTSTRAP_STATE_DIR"] = old_override
+                # Unrelated process must still be alive.
+                self.assertIsNone(unrelated.poll())
+            finally:
+                unrelated.terminate()
+                unrelated.wait(timeout=3)
+
+    def test_bootstrap_aborts_and_scrubs_partial_node_modules_if_git_vanishes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_dir = root / "state"
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            cache_dir = root / "bun-cache"
+            cache_dir.mkdir()
+            dst = root / "demo.wt" / "ws-1"
+            (dst / "app").mkdir(parents=True)
+            (dst / ".git").write_text("gitdir: /dev/null\n", encoding="utf-8")
+            (dst / "app" / "package.json").write_text('{"name":"demo"}\n', encoding="utf-8")
+            (dst / "app" / "bun.lock").write_text("# lock\n", encoding="utf-8")
+
+            started_marker = root / "bun-started"
+            fake_bun = fake_bin / "bun"
+            fake_bun.write_text(
+                "#!/usr/bin/env bash\n"
+                "set -e\n"
+                "mkdir -p node_modules/.bun/pkg\n"
+                f"touch {str(started_marker)!r}\n"
+                "sleep 10\n",
+                encoding="utf-8",
+            )
+            fake_bun.chmod(0o755)
+
+            env = os.environ.copy()
+            env["PATH"] = f"{fake_bin}:{env['PATH']}"
+            env["WS_BOOTSTRAP_STATE_DIR"] = str(state_dir)
+            env["BUN_INSTALL_CACHE_DIR"] = str(cache_dir)
+            env["WS_MIN_FREE_GB"] = "0"
+            env["WS_MIN_FREE_INODES"] = "0"
+
+            deps_proc = subprocess.Popen(
+                [sys.executable, str(WS_BOOTSTRAP_PATH), "deps", str(dst)],
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            import time as _time
+            deadline = _time.monotonic() + 5.0
+            while not started_marker.exists() and _time.monotonic() < deadline:
+                _time.sleep(0.05)
+            self.assertTrue(started_marker.exists())
+
+            # Simulate `wt remove --no-hooks` deleting `.git` and files except partial node_modules.
+            (dst / ".git").unlink()
+            (dst / "app" / "package.json").unlink()
+            (dst / "app" / "bun.lock").unlink()
+
+            deps_proc.wait(timeout=5)
+            self.assertFalse(dst.exists(), "ws-bootstrap must scrub partial node_modules and empty orphan dir")
+
 
 @unittest.skipUnless(shutil.which("wt"), "wt binary not installed")
 class EndToEndIntegrationTests(unittest.TestCase):
@@ -171,6 +421,7 @@ class EndToEndIntegrationTests(unittest.TestCase):
         self.env["PATH"] = f"{self.bin_dir}:{self.env['PATH']}"
         self.env["WS_ROOTS"] = str(self.roots_dir)
         self.env["WS_SKIP_DEPS"] = "1"
+        self.env["WS_BOOTSTRAP_STATE_DIR"] = str(self.tmp / "ws-bootstrap-state")
         self.env["WORKTRUNK_CONFIG_PATH"] = str(WT_CONFIG_PATH)
 
     def tearDown(self) -> None:

@@ -74,6 +74,15 @@ if [[ -x "$wt_bin" ]]; then
         fi
         local out=""
         if ! out="$("$wt_bin" config plugins "$plugin" install -y 2>&1)"; then
+            local lower_out=""
+            lower_out="$(printf '%s' "$out" | tr '[:upper:]' '[:lower:]')"
+            if [[ "$plugin" == "claude" ]] && [[ "$lower_out" == *"unknown option '--marketplace'"* || "$lower_out" == *"unknown flag: --marketplace"* || "$lower_out" == *"unrecognized option '--marketplace'"* || "$lower_out" == *"unknown option: --marketplace"* ]]; then
+                "$cli" plugin marketplace add max-sixty/worktrunk >/dev/null 2>&1 || true
+                local claude_cfg="${CLAUDE_CONFIG_DIR:-${HOME}/.claude}"
+                if "$cli" plugin install worktrunk@worktrunk >/dev/null 2>&1 && grep -q "worktrunk@worktrunk" "${claude_cfg}/plugins/installed_plugins.json" 2>/dev/null; then
+                    return 0
+                fi
+            fi
             printf 'Warning: wt plugin install failed for %s: %s\n' "$plugin" "$out" >&2
         fi
     }
