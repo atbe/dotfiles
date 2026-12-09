@@ -269,30 +269,30 @@ func loadLaunchAgents(repo, home string, dryRun bool, col colors) {
 	}
 }
 
-func buildAgentGuard(repo, home string, dryRun bool, col colors) {
+func buildAgentGuardBinaries(repo, home string) error {
 	guardDir := filepath.Join(repo, "guardrails")
 	if !fileExists(filepath.Join(guardDir, "go.mod")) {
-		return
+		return nil
 	}
 	goBin, err := exec.LookPath("go")
 	if err != nil {
-		fmt.Printf("%s(agent-guard not built: no go)%s\n", col.skip, col.reset)
-		return
+		return err
 	}
 	binDir := filepath.Join(home, ".local", "bin")
-	if dryRun {
-		fmt.Printf("%s plan build agent-guard -> %s%s\n", col.ok, binDir, col.reset)
-		return
-	}
 	if err := os.MkdirAll(binDir, 0o755); err != nil {
-		fmt.Printf("%s(agent-guard build failed: %v)%s\n", col.warn, err, col.reset)
-		return
+		return err
 	}
-	nativeBin := filepath.Join(binDir, "agent-guard")
-	_ = os.Remove(nativeBin)
 
-	build := func(goos, goarch, outPath string) error {
-		cmd := exec.Command(goBin, "build", "-ldflags=-s -w", "-o", outPath, ".")
+	buildAtomic := func(goos, goarch, outPath string) error {
+		tmpFile, err := os.CreateTemp(binDir, ".tmp-agent-guard-*")
+		if err != nil {
+			return err
+		}
+		tmpPath := tmpFile.Name()
+		_ = tmpFile.Close()
+		defer os.Remove(tmpPath)
+
+		cmd := exec.Command(goBin, "build", "-ldflags=-s -w", "-o", tmpPath, ".")
 		cmd.Dir = guardDir
 		env := append(os.Environ(), "CGO_ENABLED=0")
 		if goos != "" {
@@ -305,21 +305,62 @@ func buildAgentGuard(repo, home string, dryRun bool, col colors) {
 		if out, err := cmd.CombinedOutput(); err != nil {
 			return fmt.Errorf("%v: %s", err, strings.TrimSpace(string(out)))
 		}
-		return nil
+		if err := os.Chmod(tmpPath, 0o755); err != nil {
+			return err
+		}
+		return os.Rename(tmpPath, outPath)
 	}
 
-	if err := build("", "", nativeBin); err != nil {
-		fmt.Printf("%s(agent-guard build failed: %v)%s\n", col.warn, err, col.reset)
-		return
+	if err := buildAtomic("", "", filepath.Join(binDir, "agent-guard")); err != nil {
+		return err
 	}
 	for _, arch := range []string{"amd64", "arm64"} {
 		outPath := filepath.Join(binDir, "agent-guard-linux-"+arch)
-		if err := build("linux", arch, outPath); err != nil {
-			fmt.Printf("%s(agent-guard linux/%s build failed: %v)%s\n", col.warn, arch, err, col.reset)
-			return
+		if err := buildAtomic("linux", arch, outPath); err != nil {
+			return fmt.Errorf("linux/%s: %w", arch, err)
 		}
 	}
+	return nil
+}
+
+func buildAgentGuard(repo, home string, dryRun bool, col colors) {
+	guardDir := filepath.Join(repo, "guardrails")
+	if !fileExists(filepath.Join(guardDir, "go.mod")) {
+		return
+	}
+	if _, err := exec.LookPath("go"); err != nil {
+		fmt.Printf("%s(agent-guard not built: no go)%s\n", col.skip, col.reset)
+		return
+	}
+	binDir := filepath.Join(home, ".local", "bin")
+	if dryRun {
+		fmt.Printf("%s plan build agent-guard -> %s%s\n", col.ok, binDir, col.reset)
+		return
+	}
+	if err := buildAgentGuardBinaries(repo, home); err != nil {
+		fmt.Printf("%s(agent-guard build failed: %v)%s\n", col.warn, err, col.reset)
+		return
+	}
 	fmt.Printf("%s  built agent-guard (+ linux amd64/arm64)%s\n", col.ok, col.reset)
+}
+
+func installAgentGuardHooks(home string, dryRun bool, col colors) {
+	bin := filepath.Join(home, ".local", "bin", "agent-guard")
+	if dryRun {
+		fmt.Printf("%s plan agent-guard: install hooks (agy, codex, claude)%s\n", col.ok, col.reset)
+		return
+	}
+	if !fileExists(bin) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, "install-hooks", "--home", home, "--bin", bin)
+	if out, err := cmd.CombinedOutput(); err == nil {
+		fmt.Printf("%s install agent-guard hooks%s\n", col.ok, col.reset)
+	} else {
+		fmt.Printf("%s(agent-guard install-hooks skipped: %v: %s)%s\n", col.warn, err, strings.TrimSpace(string(out)), col.reset)
+	}
 }
 
 func buildRexResume(repo, home string, dryRun bool, col colors) {

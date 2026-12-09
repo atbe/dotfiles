@@ -310,3 +310,32 @@ func TestRenderDaemonTemplates(t *testing.T) {
 		t.Fatalf("unexpected launchd plist:\n%s", plist)
 	}
 }
+
+func TestRunAgentGuardSelfHealBuildsAndInstallsHooks(t *testing.T) {
+	repo, err := filepath.Abs("..")
+	if err != nil {
+		t.Fatalf("resolve repo: %v", err)
+	}
+	home := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(home, ".gemini", "config"), 0o755); err != nil {
+		t.Fatalf("mkdir .gemini/config: %v", err)
+	}
+
+	// First call: agent-guard binary missing -> builds atomically and installs hooks including Stop.
+	if !runAgentGuardSelfHeal(repo, home, false) {
+		t.Fatalf("expected runAgentGuardSelfHeal to report updated on initial build+install")
+	}
+	hooksPath := filepath.Join(home, ".gemini", "config", "hooks.json")
+	data, err := os.ReadFile(hooksPath)
+	if err != nil {
+		t.Fatalf("read installed hooks.json: %v", err)
+	}
+	if !strings.Contains(string(data), `"Stop"`) || !strings.Contains(string(data), "--event stop") {
+		t.Fatalf("expected AGY Stop hook in hooks.json, got:\n%s", string(data))
+	}
+
+	// Second call with gitUpdated=false is a clean idempotent no-op.
+	if runAgentGuardSelfHeal(repo, home, false) {
+		t.Fatalf("expected second runAgentGuardSelfHeal with gitUpdated=false to be no-op")
+	}
+}

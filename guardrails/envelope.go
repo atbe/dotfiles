@@ -15,21 +15,27 @@ const (
 
 	EventPreTool  = "pre-tool"
 	EventPostTool = "post-tool"
+	EventStop     = "stop"
 )
 
 // HookInput is the normalized representation of a hook payload across Claude,
 // Codex, and AGY.
 type HookInput struct {
-	CLI       string
-	Event     string
-	ToolName  string
-	Command   string
-	CWD       string
-	MCPServer string
-	MCPTool   string
-	MCPArgs   map[string]any
-	RawArgs   string
-	ToolError string
+	CLI               string
+	Event             string
+	ToolName          string
+	Command           string
+	CWD               string
+	MCPServer         string
+	MCPTool           string
+	MCPArgs           map[string]any
+	RawArgs           string
+	ToolError         string
+	ConversationID    string
+	TerminationReason string
+	ExecutionNum      int
+	TranscriptPath    string
+	ModelName         string
 }
 
 // Decision is the result of evaluating a PreToolUse hook.
@@ -67,9 +73,17 @@ type agyPayload struct {
 		Name string          `json:"name"`
 		Args json.RawMessage `json:"args"`
 	} `json:"toolCall"`
-	CWD            string   `json:"cwd"`
-	WorkspacePaths []string `json:"workspacePaths"`
-	Error          string   `json:"error"`
+	ConversationID     string   `json:"conversationId"`
+	RootConversationID string   `json:"rootConversationId"`
+	TerminationReason  string   `json:"terminationReason"`
+	ExecutionNum       int      `json:"executionNum"`
+	ContinuationActive bool     `json:"continuationActive"`
+	FullyIdle          bool     `json:"fullyIdle"`
+	TranscriptPath     string   `json:"transcriptPath"`
+	ModelName          string   `json:"modelName"`
+	CWD                string   `json:"cwd"`
+	WorkspacePaths     []string `json:"workspacePaths"`
+	Error              string   `json:"error"`
 }
 
 // ParseHookInput decodes stdin JSON according to cli and normalizes it.
@@ -126,10 +140,15 @@ func ParseHookInput(cli, event string, data []byte) (*HookInput, error) {
 			cwd = p.WorkspacePaths[0]
 		}
 		in := &HookInput{
-			CLI:       cli,
-			Event:     event,
-			CWD:       cwd,
-			ToolError: p.Error,
+			CLI:               cli,
+			Event:             event,
+			CWD:               cwd,
+			ToolError:         p.Error,
+			ConversationID:    p.ConversationID,
+			TerminationReason: p.TerminationReason,
+			ExecutionNum:      p.ExecutionNum,
+			TranscriptPath:    p.TranscriptPath,
+			ModelName:         p.ModelName,
 		}
 		if p.ToolCall == nil {
 			return in, nil
@@ -307,6 +326,24 @@ type claudeHookSpecificOutput struct {
 type agyDecisionOutput struct {
 	Decision string `json:"decision"`
 	Reason   string `json:"reason,omitempty"`
+}
+
+// WriteStopHookOutput serializes a Stop hook verdict for the target CLI.
+func WriteStopHookOutput(w io.Writer, cli string, dec StopDecision) error {
+	if cli != CLIAgy {
+		return nil
+	}
+	out := agyDecisionOutput{Decision: "allow"}
+	if dec.Continue {
+		out.Decision = "continue"
+		out.Reason = dec.Reason
+	}
+	b, err := json.Marshal(out)
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(w, "%s\n", b)
+	return err
 }
 
 // WriteHookOutput serializes the hook verdict in the exact envelope expected by

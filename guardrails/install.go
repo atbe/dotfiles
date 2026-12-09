@@ -203,6 +203,7 @@ func hookEntry(matcher, command string) map[string]any {
 func mergeAgyHooks(doc map[string]any, binPath string) error {
 	preCmd := fmt.Sprintf("%s hook --cli %s --event %s", binPath, CLIAgy, EventPreTool)
 	postCmd := fmt.Sprintf("%s hook --cli %s --event %s", binPath, CLIAgy, EventPostTool)
+	stopCmd := fmt.Sprintf("%s hook --cli %s --event %s", binPath, CLIAgy, EventStop)
 
 	doc["agent-guard"] = map[string]any{
 		"PreToolUse": []any{
@@ -210,6 +211,13 @@ func mergeAgyHooks(doc map[string]any, binPath string) error {
 		},
 		"PostToolUse": []any{
 			hookEntry("call_mcp_tool|.*slack.*", postCmd),
+		},
+		"Stop": []any{
+			map[string]any{
+				"type":    "command",
+				"command": stopCmd,
+				"timeout": float64(20),
+			},
 		},
 	}
 	return nil

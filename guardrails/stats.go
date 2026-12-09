@@ -15,19 +15,23 @@ import (
 )
 
 const (
-	ruleShellRMVar        = "shell.rm-var"
-	ruleShellCatHeredoc   = "shell.cat-heredoc"
-	ruleShellProcSubst    = "shell.proc-subst"
-	ruleShellPkillF       = "shell.pkill-f"
-	ruleShellNestedBashC  = "shell.nested-bash-c"
-	ruleGitResetHardDirty = "git.reset-hard-dirty"
-	ruleTextEmDash        = "text.em-dash"
-	ruleMergeBlocksGate   = "merge.blocks-gate"
-	ruleMergeNoSquash     = "merge.no-squash"
-	ruleMergeBlocksStamp  = "merge.blocks-stamp"
+	ruleShellRMVar            = "shell.rm-var"
+	ruleShellCatHeredoc       = "shell.cat-heredoc"
+	ruleShellProcSubst        = "shell.proc-subst"
+	ruleShellPkillF           = "shell.pkill-f"
+	ruleShellNestedBashC      = "shell.nested-bash-c"
+	ruleGitResetHardDirty     = "git.reset-hard-dirty"
+	ruleTextEmDash            = "text.em-dash"
+	ruleMergeBlocksGate       = "merge.blocks-gate"
+	ruleMergeNoSquash         = "merge.no-squash"
+	ruleMergeBlocksStamp      = "merge.blocks-stamp"
+	ruleAgyStopAutoResume     = "agy.stop-auto-resume"
+	ruleAgyStopRetryExhausted = "agy.stop-retry-exhausted"
 
-	statsDecisionDeny  = "deny"
-	statsDecisionStamp = "stamp"
+	statsDecisionDeny     = "deny"
+	statsDecisionStamp    = "stamp"
+	statsDecisionContinue = "continue"
+	statsDecisionAllow    = "allow"
 
 	statsEventStamp = "stamp"
 	statsCLIManual  = "manual"
@@ -54,14 +58,15 @@ type StatsBucket struct {
 
 // StatsSummary is the aggregated view rendered by `agent-guard stats`.
 type StatsSummary struct {
-	Since  string        `json:"since"`
-	Total  int           `json:"total"`
-	Denies int           `json:"denies"`
-	Stamps int           `json:"stamps"`
-	ByRule []StatsBucket `json:"byRule"`
-	ByCLI  []StatsBucket `json:"byCli"`
-	ByRepo []StatsBucket `json:"byRepo"`
-	Events []StatsRecord `json:"events"`
+	Since     string        `json:"since"`
+	Total     int           `json:"total"`
+	Denies    int           `json:"denies"`
+	Stamps    int           `json:"stamps"`
+	Continues int           `json:"continues,omitempty"`
+	ByRule    []StatsBucket `json:"byRule"`
+	ByCLI     []StatsBucket `json:"byCli"`
+	ByRepo    []StatsBucket `json:"byRepo"`
+	Events    []StatsRecord `json:"events"`
 }
 
 func defaultStateDir(home string) string {
@@ -186,6 +191,7 @@ func SummarizeStats(records []StatsRecord, sinceLabel string, sinceDur time.Dura
 
 	denies := 0
 	stamps := 0
+	continues := 0
 
 	for _, rec := range records {
 		if !all && rec.TS < cutoff {
@@ -197,6 +203,8 @@ func SummarizeStats(records []StatsRecord, sinceLabel string, sinceDur time.Dura
 			denies++
 		case statsDecisionStamp:
 			stamps++
+		case statsDecisionContinue:
+			continues++
 		}
 		addBucket(ruleMap, rec.Rule, rec.TS)
 		addBucket(cliMap, rec.CLI, rec.TS)
@@ -204,14 +212,15 @@ func SummarizeStats(records []StatsRecord, sinceLabel string, sinceDur time.Dura
 	}
 
 	return StatsSummary{
-		Since:  sinceLabel,
-		Total:  len(filtered),
-		Denies: denies,
-		Stamps: stamps,
-		ByRule: finalizeBuckets(ruleMap),
-		ByCLI:  finalizeBuckets(cliMap),
-		ByRepo: finalizeBuckets(repoMap),
-		Events: filtered,
+		Since:     sinceLabel,
+		Total:     len(filtered),
+		Denies:    denies,
+		Stamps:    stamps,
+		Continues: continues,
+		ByRule:    finalizeBuckets(ruleMap),
+		ByCLI:     finalizeBuckets(cliMap),
+		ByRepo:    finalizeBuckets(repoMap),
+		Events:    filtered,
 	}
 }
 
@@ -248,7 +257,11 @@ func finalizeBuckets(m map[string]*StatsBucket) []StatsBucket {
 }
 
 func renderStatsTable(w io.Writer, s StatsSummary) {
-	fmt.Fprintf(w, "Guardrail stats (since: %s, total: %d, denies: %d, stamps: %d)\n", s.Since, s.Total, s.Denies, s.Stamps)
+	if s.Continues > 0 {
+		fmt.Fprintf(w, "Guardrail stats (since: %s, total: %d, denies: %d, stamps: %d, continues: %d)\n", s.Since, s.Total, s.Denies, s.Stamps, s.Continues)
+	} else {
+		fmt.Fprintf(w, "Guardrail stats (since: %s, total: %d, denies: %d, stamps: %d)\n", s.Since, s.Total, s.Denies, s.Stamps)
+	}
 	if s.Total == 0 {
 		fmt.Fprintln(w, "No guardrail events recorded.")
 		return

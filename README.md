@@ -119,10 +119,13 @@ or `subhop upgrade && subhop verify`.
 ## agent-guard (cross-CLI mechanical guardrails)
 
 `guardrails/` builds a `<3ms` static Go Bash-AST hook binary (`agent-guard`)
-into `~/.local/bin/agent-guard` for Claude Code, Codex, and AGY (`PreToolUse`
-and `PostToolUse`): shell-safety AST rules, `git commit`/`gh pr` em-dash checks,
-dirty `git reset --hard` protection, and optional policy-driven pre-merge gates
-(`~/.config/agent-guardrails/policy.json`). Run `agent-guard install-hooks`.
+into `~/.local/bin/agent-guard` for Claude Code, Codex, and AGY (`PreToolUse`,
+`PostToolUse`, and AGY `Stop`): shell-safety AST rules, `git commit`/`gh pr`
+em-dash checks, dirty `git reset --hard` protection, optional policy-driven
+pre-merge gates (`~/.config/agent-guardrails/policy.json`), and bounded
+auto-resume for transient AGY upstream API errors (such as HTTP 404
+`NOT_FOUND: Requested entity was not found`, 5xx, and stream resets). Run
+`agent-guard install-hooks`.
 
 ## agy-fleet
 
