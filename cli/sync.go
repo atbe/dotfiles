@@ -45,23 +45,24 @@ type SyncOptions struct {
 }
 
 type SyncResult struct {
-	Profile           string `json:"profile"`
-	Branch            string `json:"branch"`
-	GitFetched        bool   `json:"git_fetched"`
-	GitUpdated        bool   `json:"git_updated"`
-	GitSkippedReason  string `json:"git_skipped_reason,omitempty"`
-	BundleSource      string `json:"bundle_source,omitempty"`
-	Decrypted         bool   `json:"decrypted"`
-	UpToDate          bool   `json:"up_to_date"`
-	SkippedLock       bool   `json:"skipped_lock,omitempty"`
-	SkippedLocalEdits bool   `json:"skipped_local_edits,omitempty"`
-	SkippedNoBundle   bool   `json:"skipped_no_bundle,omitempty"`
-	ManifestSHA256    string `json:"manifest_sha256,omitempty"`
+	Profile            string `json:"profile"`
+	Branch             string `json:"branch"`
+	GitFetched         bool   `json:"git_fetched"`
+	GitUpdated         bool   `json:"git_updated"`
+	GitSkippedReason   string `json:"git_skipped_reason,omitempty"`
+	BundleSource       string `json:"bundle_source,omitempty"`
+	Decrypted          bool   `json:"decrypted"`
+	UpToDate           bool   `json:"up_to_date"`
+	SkippedLock        bool   `json:"skipped_lock,omitempty"`
+	SkippedLocalEdits  bool   `json:"skipped_local_edits,omitempty"`
+	SkippedNoBundle    bool   `json:"skipped_no_bundle,omitempty"`
+	ManifestSHA256     string `json:"manifest_sha256,omitempty"`
 	SymlinksUpdated    int    `json:"symlinks_updated,omitempty"`
 	WorkspacesHealed   int    `json:"workspaces_healed,omitempty"`
 	WorktrunkInstalled bool   `json:"worktrunk_installed,omitempty"`
 	WtPluginsInstalled int    `json:"wt_plugins_installed,omitempty"`
 	SubhopInstalled    bool   `json:"subhop_installed,omitempty"`
+	AgentGuardUpdated  bool   `json:"agent_guard_updated,omitempty"`
 	HarnessesChanged   int    `json:"harnesses_changed,omitempty"`
 	PonytailPatched    int    `json:"ponytail_patched,omitempty"`
 	Warning            string `json:"warning,omitempty"`
@@ -272,6 +273,7 @@ func RunSync(opts SyncOptions) (SyncResult, error) {
 			if !opts.NoHarnesses {
 				res.WorktrunkInstalled, res.WtPluginsInstalled = runWorktrunkSelfHeal(opts.Repo, home)
 				res.SubhopInstalled = runSubhopSelfHeal(home)
+				res.AgentGuardUpdated = runAgentGuardSelfHeal(opts.Repo, home, res.GitUpdated)
 				res.PonytailPatched = runPonytailSelfHeal(home)
 			}
 		}
@@ -318,6 +320,7 @@ func RunSync(opts SyncOptions) (SyncResult, error) {
 					if !opts.NoHarnesses {
 						res.WorktrunkInstalled, res.WtPluginsInstalled = runWorktrunkSelfHeal(opts.Repo, home)
 						res.SubhopInstalled = runSubhopSelfHeal(home)
+						res.AgentGuardUpdated = runAgentGuardSelfHeal(opts.Repo, home, res.GitUpdated)
 						res.PonytailPatched = runPonytailSelfHeal(home)
 					}
 				}
@@ -369,6 +372,7 @@ func RunSync(opts SyncOptions) (SyncResult, error) {
 	if !opts.NoHarnesses {
 		res.WorktrunkInstalled, res.WtPluginsInstalled = runWorktrunkSelfHeal(opts.Repo, home)
 		res.SubhopInstalled = runSubhopSelfHeal(home)
+		res.AgentGuardUpdated = runAgentGuardSelfHeal(opts.Repo, home, res.GitUpdated)
 		res.HarnessesChanged = runHarnessesSelfHeal(home)
 		res.PonytailPatched = runPonytailSelfHeal(home)
 	}
@@ -431,6 +435,36 @@ func runHarnessesSelfHeal(home string) int {
 		}
 	}
 	return changed
+}
+
+func runAgentGuardSelfHeal(repo, home string, gitUpdated bool) bool {
+	updated := false
+	bin := filepath.Join(home, ".local", "bin", "agent-guard")
+	if (gitUpdated || !fileExists(bin)) && fileExists(filepath.Join(repo, "guardrails", "go.mod")) {
+		if err := buildAgentGuardBinaries(repo, home); err == nil {
+			updated = true
+		}
+	}
+	if !fileExists(bin) {
+		return updated
+	}
+	hasHarnessDir := dirExists(filepath.Join(home, ".gemini", "config")) ||
+		dirExists(filepath.Join(home, ".claude")) ||
+		dirExists(filepath.Join(home, ".codex"))
+	if !hasHarnessDir {
+		return updated
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, bin, "install-hooks", "--home", home, "--bin", bin).CombinedOutput()
+	if err != nil {
+		return updated
+	}
+	s := string(out)
+	if strings.Contains(s, " installed ") || strings.Contains(s, " updated ") {
+		updated = true
+	}
+	return updated
 }
 
 func runPonytailSelfHeal(home string) int {

@@ -46,7 +46,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer, home string, 
 
 func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "Usage:")
-	fmt.Fprintln(w, "  agent-guard hook --cli claude|codex|agy --event pre-tool|post-tool")
+	fmt.Fprintln(w, "  agent-guard hook --cli claude|codex|agy --event pre-tool|post-tool|stop")
 	fmt.Fprintln(w, "  agent-guard stamp merge-blocks [--ttl 15m]")
 	fmt.Fprintln(w, "  agent-guard stats [--since 24h|7d|30d|all] [--json]")
 	fmt.Fprintln(w, "  agent-guard install-hooks [--dry-run] [--home <dir>] [--bin <path>]")
@@ -56,7 +56,7 @@ func cmdHook(args []string, stdin io.Reader, stdout, stderr io.Writer, home stri
 	fs := flag.NewFlagSet("hook", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	cli := fs.String("cli", "", "calling CLI: claude, codex, or agy")
-	event := fs.String("event", "", "hook event: pre-tool or post-tool")
+	event := fs.String("event", "", "hook event: pre-tool, post-tool, or stop")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -70,23 +70,31 @@ func cmdHook(args []string, stdin io.Reader, stdout, stderr io.Writer, home stri
 		return 2
 	}
 	switch eventVal {
-	case EventPreTool, EventPostTool:
+	case EventPreTool, EventPostTool, EventStop:
 	default:
-		fmt.Fprintf(stderr, "agent-guard: invalid --event %q (expected pre-tool or post-tool)\n", *event)
+		fmt.Fprintf(stderr, "agent-guard: invalid --event %q (expected pre-tool, post-tool, or stop)\n", *event)
 		return 2
 	}
 
 	raw, err := io.ReadAll(io.LimitReader(stdin, maxHookStdinBytes))
 	if err != nil {
 		fmt.Fprintf(stderr, "agent-guard: warn: read stdin (failing open): %v\n", err)
-		_ = WriteHookOutput(stdout, cliVal, eventVal, allowDecision())
+		if eventVal == EventStop {
+			_ = WriteStopHookOutput(stdout, cliVal, StopDecision{})
+		} else {
+			_ = WriteHookOutput(stdout, cliVal, eventVal, allowDecision())
+		}
 		return 0
 	}
 
 	in, err := ParseHookInput(cliVal, eventVal, raw)
 	if err != nil {
 		fmt.Fprintf(stderr, "agent-guard: warn: %v (failing open)\n", err)
-		_ = WriteHookOutput(stdout, cliVal, eventVal, allowDecision())
+		if eventVal == EventStop {
+			_ = WriteStopHookOutput(stdout, cliVal, StopDecision{})
+		} else {
+			_ = WriteHookOutput(stdout, cliVal, eventVal, allowDecision())
+		}
 		return 0
 	}
 
@@ -105,6 +113,36 @@ func cmdHook(args []string, stdin io.Reader, stdout, stderr io.Writer, home stri
 		StatsPath: defaultStatsPath(home),
 		Now:       now,
 		Warn:      stderr,
+	}
+
+	if eventVal == EventStop {
+		var dec StopDecision
+		if cliVal == CLIAgy {
+			dec = HandleAgyStop(ctx, in, nil)
+			if dec.Continue {
+				recordStatsBestEffort(ctx.StatsPath, StatsRecord{
+					TS:       now().Unix(),
+					CLI:      cliVal,
+					Event:    EventStop,
+					Decision: statsDecisionContinue,
+					Rule:     dec.Rule,
+					Repo:     resolveRepoFast(in.CWD),
+				}, stderr)
+			} else if dec.Exhausted {
+				recordStatsBestEffort(ctx.StatsPath, StatsRecord{
+					TS:       now().Unix(),
+					CLI:      cliVal,
+					Event:    EventStop,
+					Decision: statsDecisionAllow,
+					Rule:     dec.Rule,
+					Repo:     resolveRepoFast(in.CWD),
+				}, stderr)
+			}
+		}
+		if err := WriteStopHookOutput(stdout, cliVal, dec); err != nil {
+			fmt.Fprintf(stderr, "agent-guard: warn: write stop output: %v\n", err)
+		}
+		return 0
 	}
 
 	if eventVal == EventPostTool {

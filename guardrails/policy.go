@@ -20,11 +20,12 @@ const defaultMergeBlocksTTLSec = 900
 // Policy is the user-supplied generic guardrail configuration read from
 // ~/.config/agent-guardrails/policy.json.
 type Policy struct {
-	MergeGatedOrgs         []string `json:"mergeGatedOrgs"`
-	MergeBlocksChannelID   string   `json:"mergeBlocksChannelId"`
-	MergeBlocksChannelName string   `json:"mergeBlocksChannelName"`
-	MergeBlocksTTLSec      int      `json:"mergeBlocksTtlSec"`
-	NoSquashRepos          []string `json:"noSquashRepos"`
+	MergeGatedOrgs         []string             `json:"mergeGatedOrgs"`
+	MergeBlocksChannelID   string               `json:"mergeBlocksChannelId"`
+	MergeBlocksChannelName string               `json:"mergeBlocksChannelName"`
+	MergeBlocksTTLSec      int                  `json:"mergeBlocksTtlSec"`
+	NoSquashRepos          []string             `json:"noSquashRepos"`
+	AgyAutoResume          *AgyAutoResumePolicy `json:"agyAutoResume,omitempty"`
 }
 
 func (p *Policy) ttlSec() int {

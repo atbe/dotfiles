@@ -583,6 +583,7 @@ func cmdSetup(args []string) int {
 	installWorkspaces(repo, home, dryRun, col)
 	loadLaunchAgents(repo, home, dryRun, col)
 	buildAgentGuard(repo, home, dryRun, col)
+	installAgentGuardHooks(home, dryRun, col)
 	buildRexResume(repo, home, dryRun, col)
 	reloadRex(home, dryRun, col)
 	installRexResume(home, dryRun, col)
