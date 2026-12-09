@@ -76,7 +76,7 @@ func resolveStopAutoResumeConfig(policy *Policy) stopAutoResumeConfig {
 		Backoff:        durationsFromMS(defaultStopBackoffMS),
 	}
 
-	if isTruthyEnv(os.Getenv("AGENT_GUARD_DISABLE_AUTO_RESUME")) {
+	if isTruthyEnv(os.Getenv("AGENT_GUARD_DISABLE_AUTO_RESUME")) || isTruthyEnv(os.Getenv("AGY_AUTO_RESUME_DISABLE")) {
 		cfg.Enabled = false
 	}
 
@@ -476,20 +476,44 @@ func gcStaleStopRetryStates(dir string, now time.Time) {
 
 // HandleAgyStop evaluates an AGY Stop hook payload, updates per-conversation
 // retry state under an exclusive flock, sleeps bounded backoff after releasing
-// the lock, and returns the StopDecision.
+// the lock, and returns the StopDecision. For long quota resets (>12s or
+// unknown duration), it writes a durable quota-wait state file for the host
+// `agy-fleet auto-resume` watcher instead of blocking the Stop hook.
 func HandleAgyStop(ctx *EvalContext, in *HookInput, sleepFn func(time.Duration)) StopDecision {
 	if ctx == nil || in == nil {
-		return StopDecision{}
-	}
-
-	retryable, errClass := ClassifyAgyStopError(in.TerminationReason, in.ToolError)
-	if !retryable {
 		return StopDecision{}
 	}
 
 	cfg := resolveStopAutoResumeConfig(ctx.Policy)
 	if !cfg.Enabled {
 		return StopDecision{}
+	}
+
+	retryable, errClass := ClassifyAgyStopError(in.TerminationReason, in.ToolError)
+	shortQuota := false
+	var shortQuotaWait time.Duration
+
+	if !retryable {
+		isQuota, kind, group, resetDur, hasReset := ClassifyAgyQuotaError(in.TerminationReason, in.ToolError, in.ModelName)
+		if !isQuota {
+			return StopDecision{}
+		}
+		progressStep, progressKnown := ReadTranscriptProgressStep(in.TranscriptPath)
+		if hasReset && resetDur <= shortQuotaInlineMaxSec*time.Second {
+			retryable = true
+			shortQuota = true
+			errClass = kind
+			shortQuotaWait = resetDur + time.Second
+		} else {
+			if scheduleQuotaWait(ctx, in, kind, group, resetDur, hasReset, progressStep, progressKnown) {
+				return StopDecision{
+					Continue: false,
+					Rule:     ruleAgyStopQuotaScheduled,
+					ErrClass: kind,
+				}
+			}
+			return StopDecision{}
+		}
 	}
 
 	progressStep, progressKnown := ReadTranscriptProgressStep(in.TranscriptPath)
@@ -516,6 +540,16 @@ func HandleAgyStop(ctx *EvalContext, in *HookInput, sleepFn func(time.Duration))
 	}
 
 	gcStaleStopRetryStates(stateDir, now)
+
+	if shortQuota && dec.Continue {
+		dec.Reason = fmt.Sprintf(
+			"Quota/rate limit (%s) reset after brief wait (auto-retry %d/%d). Continue immediately from where you left off without repeating completed side effects.",
+			errClass, dec.Attempt, dec.MaxConsecutive,
+		)
+		if strings.TrimSpace(os.Getenv("AGENT_GUARD_STOP_BACKOFF_MS")) == "" {
+			dec.Backoff = shortQuotaWait
+		}
+	}
 
 	if dec.Continue && dec.Backoff > 0 {
 		if sleepFn == nil {

@@ -468,3 +468,237 @@ func TestInstallHooksInstallsAgyStopHook(t *testing.T) {
 		t.Fatalf("expected unchanged on second install, got %+v", res2[0])
 	}
 }
+
+func TestParseResetDuration(t *testing.T) {
+	cases := []struct {
+		in   string
+		want time.Duration
+		ok   bool
+	}{
+		{"Individual quota reached. Resets in 122h22m52s.", 122*time.Hour + 22*time.Minute + 52*time.Second, true},
+		{"Third-party quota reached. Resets in 42m7s.", 42*time.Minute + 7*time.Second, true},
+		{"Resets in 2h51m6s.", 2*time.Hour + 51*time.Minute + 6*time.Second, true},
+		{"Resets in 1d 2h 3m 4s", 26*time.Hour + 3*time.Minute + 4*time.Second, true},
+		{"reset in 9s", 9 * time.Second, true},
+		{"Resets in 0s", 0, false},
+		{"Resets in 999d", 0, false},
+		{"You have exhausted your quota on this model.", 0, false},
+	}
+	for _, tc := range cases {
+		got, ok := ParseResetDuration(tc.in)
+		if ok != tc.ok || got != tc.want {
+			t.Fatalf("ParseResetDuration(%q) = (%v, %v), want (%v, %v)", tc.in, got, ok, tc.want, tc.ok)
+		}
+	}
+}
+
+func TestClassifyAgyQuotaError(t *testing.T) {
+	cases := []struct {
+		name      string
+		reason    string
+		errStr    string
+		model     string
+		wantQuota bool
+		wantKind  string
+		wantGroup string
+		wantReset time.Duration
+		wantHas   bool
+	}{
+		{
+			name:      "individual quota with reset",
+			reason:    "ERROR",
+			errStr:    "generating and executing: transport error (ResourceExhausted, HTTP 429): Individual quota reached. Please upgrade your subscription. Resets in 2h51m6s.: RESOURCE_EXHAUSTED (code 429)",
+			model:     "gemini-4-neon-high",
+			wantQuota: true,
+			wantKind:  "quota_429_individual",
+			wantGroup: "gemini",
+			wantReset: 2*time.Hour + 51*time.Minute + 6*time.Second,
+			wantHas:   true,
+		},
+		{
+			name:      "third-party quota with reset",
+			reason:    "ERROR",
+			errStr:    "RESOURCE_EXHAUSTED (code 429): Third-party quota reached. Resets in 42m7s.",
+			model:     "claude-opus-4-7",
+			wantQuota: true,
+			wantKind:  "quota_429_third_party",
+			wantGroup: "3p",
+			wantReset: 42*time.Minute + 7*time.Second,
+			wantHas:   true,
+		},
+		{
+			name:      "capacity exhausted without reset",
+			reason:    "ERROR",
+			errStr:    "MODEL_CAPACITY_EXHAUSTED: no capacity available",
+			model:     "gemini-4-neon-high",
+			wantQuota: true,
+			wantKind:  "capacity_exhausted",
+			wantGroup: "gemini",
+			wantReset: 0,
+			wantHas:   false,
+		},
+		{
+			name:      "prepaid wallet insufficient is excluded",
+			reason:    "ERROR",
+			errStr:    "RESOURCE_EXHAUSTED (code 429): Your organization's prepaid balance is insufficient.",
+			model:     "gemini-4-neon-high",
+			wantQuota: false,
+		},
+		{
+			name:      "prepaid wallet empty is excluded",
+			reason:    "ERROR",
+			errStr:    "HTTP 429: prepaid wallet is empty",
+			model:     "gemini-4-neon-high",
+			wantQuota: false,
+		},
+		{
+			name:      "401 unauthenticated is excluded",
+			reason:    "ERROR",
+			errStr:    "UNAUTHENTICATED (code 401): quota check failed",
+			model:     "gemini-4-neon-high",
+			wantQuota: false,
+		},
+		{
+			name:      "normal termination is excluded",
+			reason:    "NO_TOOL_CALL",
+			errStr:    "RESOURCE_EXHAUSTED (code 429)",
+			model:     "gemini-4-neon-high",
+			wantQuota: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ok, kind, group, dur, has := ClassifyAgyQuotaError(tc.reason, tc.errStr, tc.model)
+			if ok != tc.wantQuota || kind != tc.wantKind || group != tc.wantGroup || dur != tc.wantReset || has != tc.wantHas {
+				t.Fatalf("got (%v, %q, %q, %v, %v), want (%v, %q, %q, %v, %v)",
+					ok, kind, group, dur, has,
+					tc.wantQuota, tc.wantKind, tc.wantGroup, tc.wantReset, tc.wantHas)
+			}
+		})
+	}
+}
+
+func makeStopPayloadFull(t *testing.T, fields map[string]any) string {
+	t.Helper()
+	b, err := json.Marshal(fields)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+func TestAgyStopQuotaShortInlineAndLongSchedule(t *testing.T) {
+	home := t.TempDir()
+	stateDir := filepath.Join(t.TempDir(), "state")
+	t.Setenv("AGENT_GUARD_STATE_DIR", stateDir)
+	t.Setenv("AGENT_GUARD_STOP_BACKOFF_MS", "0")
+
+	now := time.Date(2026, 12, 8, 22, 0, 0, 0, time.UTC)
+	transcriptPath := filepath.Join(t.TempDir(), "transcript.jsonl")
+	if err := os.WriteFile(transcriptPath, []byte(`{"step_index":12,"type":"PLANNER_RESPONSE","status":"DONE"}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Short reset (<=12s) retries inline with decision=continue.
+	shortPayload := makeStopPayloadFull(t, map[string]any{
+		"conversationId":     "quota-short-1",
+		"rootConversationId": "quota-short-1",
+		"terminationReason":  "ERROR",
+		"error":              "RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 5s.",
+		"transcriptPath":     transcriptPath,
+		"cwd":                "/tmp",
+		"modelName":          "gemini-4-neon-high",
+		"hookEventName":      "Stop",
+	})
+	code, out, errOut := runHookCLI(t, home, "agy", "stop", shortPayload, now)
+	if code != 0 || errOut != "" {
+		t.Fatalf("short quota: code=%d err=%q", code, errOut)
+	}
+	dec := parseAgyDecision(t, out)
+	if dec.Decision != "continue" || !strings.Contains(dec.Reason, "Quota/rate limit") {
+		t.Fatalf("short quota expected continue, got %+v", dec)
+	}
+
+	// 2. Long reset (>12s) returns decision=allow and persists quota-wait state.
+	longConv := "quota-long-2"
+	longPayload := makeStopPayloadFull(t, map[string]any{
+		"conversationId":     longConv,
+		"rootConversationId": longConv,
+		"terminationReason":  "ERROR",
+		"error":              "RESOURCE_EXHAUSTED (code 429): Third-party quota reached. Resets in 42m7s.",
+		"transcriptPath":     transcriptPath,
+		"cwd":                "/tmp",
+		"modelName":          "claude-opus-4-7",
+		"hookEventName":      "Stop",
+	})
+	code, out, errOut = runHookCLI(t, home, "agy", "stop", longPayload, now)
+	if code != 0 || errOut != "" {
+		t.Fatalf("long quota: code=%d err=%q", code, errOut)
+	}
+	if dec := parseAgyDecision(t, out); dec.Decision != "allow" {
+		t.Fatalf("long quota must allow stop (delegated to watcher), got %+v", dec)
+	}
+
+	waitPath := filepath.Join(stateDir, "quota-wait", longConv+".json")
+	st, ok := readQuotaWaitState(waitPath)
+	if !ok {
+		t.Fatalf("expected quota-wait state at %s", waitPath)
+	}
+	if st.QuotaKind != "quota_429_third_party" || st.QuotaGroup != "3p" {
+		t.Fatalf("unexpected kind/group: %+v", st)
+	}
+	if st.ProgressStep != 12 || !st.HasProgressStep {
+		t.Fatalf("unexpected progress step: %+v", st)
+	}
+	minResume := now.Unix() + 42*60 + 7 + quotaResetSafetyBufferSec
+	maxResume := minResume + quotaResetMaxJitterSec
+	if st.ResumeAtUnix < minResume || st.ResumeAtUnix > maxResume {
+		t.Fatalf("resume_at_unix=%d outside [%d, %d]", st.ResumeAtUnix, minResume, maxResume)
+	}
+
+	// 3. Same-step re-429 preserves Attempts count written by watcher.
+	st.Attempts = 2
+	st.LastAttemptUnix = now.Unix() + 3000
+	if err := writeQuotaWaitState(waitPath, st); err != nil {
+		t.Fatal(err)
+	}
+	_, _, _ = runHookCLI(t, home, "agy", "stop", longPayload, now.Add(time.Hour))
+	st2, ok := readQuotaWaitState(waitPath)
+	if !ok || st2.Attempts != 2 || st2.LastAttemptUnix != now.Unix()+3000 {
+		t.Fatalf("same-step re-429 must preserve attempts=2, got %+v", st2)
+	}
+
+	// 4. Background subagent (rootConversationId != conversationId) must NOT schedule.
+	subPayload := makeStopPayloadFull(t, map[string]any{
+		"conversationId":     "subagent-child-99",
+		"rootConversationId": "root-parent-11",
+		"terminationReason":  "ERROR",
+		"error":              "RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 30m.",
+		"transcriptPath":     transcriptPath,
+		"cwd":                "/tmp",
+		"modelName":          "gemini-4-neon-high",
+		"hookEventName":      "Stop",
+	})
+	_, _, _ = runHookCLI(t, home, "agy", "stop", subPayload, now)
+	if _, exists := readQuotaWaitState(filepath.Join(stateDir, "quota-wait", "subagent-child-99.json")); exists {
+		t.Fatalf("subagent must not schedule quota-wait")
+	}
+
+	// 5. AGY_AUTO_RESUME_DISABLE=1 disables quota scheduling too.
+	t.Setenv("AGY_AUTO_RESUME_DISABLE", "1")
+	disPayload := makeStopPayloadFull(t, map[string]any{
+		"conversationId":     "quota-disabled-3",
+		"rootConversationId": "quota-disabled-3",
+		"terminationReason":  "ERROR",
+		"error":              "RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 30m.",
+		"transcriptPath":     transcriptPath,
+		"cwd":                "/tmp",
+		"modelName":          "gemini-4-neon-high",
+		"hookEventName":      "Stop",
+	})
+	_, _, _ = runHookCLI(t, home, "agy", "stop", disPayload, now)
+	if _, exists := readQuotaWaitState(filepath.Join(stateDir, "quota-wait", "quota-disabled-3.json")); exists {
+		t.Fatalf("AGY_AUTO_RESUME_DISABLE=1 must suppress quota-wait scheduling")
+	}
+}

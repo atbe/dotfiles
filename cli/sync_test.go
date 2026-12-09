@@ -339,3 +339,21 @@ func TestRunAgentGuardSelfHealBuildsAndInstallsHooks(t *testing.T) {
 		t.Fatalf("expected second runAgentGuardSelfHeal with gitUpdated=false to be no-op")
 	}
 }
+
+func TestBuildAgyFleetBinariesAtomic(t *testing.T) {
+	repo, err := filepath.Abs("..")
+	if err != nil {
+		t.Fatalf("resolve repo: %v", err)
+	}
+	home := t.TempDir()
+	if err := buildAgyFleetBinaries(repo, home); err != nil {
+		t.Fatalf("buildAgyFleetBinaries: %v", err)
+	}
+	for _, name := range []string{"agy-fleet", "agy-fleet-linux-amd64", "agy-fleet-linux-arm64"} {
+		p := filepath.Join(home, ".local", "bin", name)
+		info, err := os.Stat(p)
+		if err != nil || info.Mode()&0o111 == 0 || info.Size() == 0 {
+			t.Fatalf("expected executable %s, err=%v info=%v", p, err, info)
+		}
+	}
+}

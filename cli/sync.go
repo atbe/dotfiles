@@ -45,27 +45,28 @@ type SyncOptions struct {
 }
 
 type SyncResult struct {
-	Profile            string `json:"profile"`
-	Branch             string `json:"branch"`
-	GitFetched         bool   `json:"git_fetched"`
-	GitUpdated         bool   `json:"git_updated"`
-	GitSkippedReason   string `json:"git_skipped_reason,omitempty"`
-	BundleSource       string `json:"bundle_source,omitempty"`
-	Decrypted          bool   `json:"decrypted"`
-	UpToDate           bool   `json:"up_to_date"`
-	SkippedLock        bool   `json:"skipped_lock,omitempty"`
-	SkippedLocalEdits  bool   `json:"skipped_local_edits,omitempty"`
-	SkippedNoBundle    bool   `json:"skipped_no_bundle,omitempty"`
-	ManifestSHA256     string `json:"manifest_sha256,omitempty"`
-	SymlinksUpdated    int    `json:"symlinks_updated,omitempty"`
-	WorkspacesHealed   int    `json:"workspaces_healed,omitempty"`
-	WorktrunkInstalled bool   `json:"worktrunk_installed,omitempty"`
-	WtPluginsInstalled int    `json:"wt_plugins_installed,omitempty"`
-	SubhopInstalled    bool   `json:"subhop_installed,omitempty"`
-	AgentGuardUpdated  bool   `json:"agent_guard_updated,omitempty"`
-	HarnessesChanged   int    `json:"harnesses_changed,omitempty"`
-	PonytailPatched    int    `json:"ponytail_patched,omitempty"`
-	Warning            string `json:"warning,omitempty"`
+	Profile              string `json:"profile"`
+	Branch               string `json:"branch"`
+	GitFetched           bool   `json:"git_fetched"`
+	GitUpdated           bool   `json:"git_updated"`
+	GitSkippedReason     string `json:"git_skipped_reason,omitempty"`
+	BundleSource         string `json:"bundle_source,omitempty"`
+	Decrypted            bool   `json:"decrypted"`
+	UpToDate             bool   `json:"up_to_date"`
+	SkippedLock          bool   `json:"skipped_lock,omitempty"`
+	SkippedLocalEdits    bool   `json:"skipped_local_edits,omitempty"`
+	SkippedNoBundle      bool   `json:"skipped_no_bundle,omitempty"`
+	ManifestSHA256       string `json:"manifest_sha256,omitempty"`
+	SymlinksUpdated      int    `json:"symlinks_updated,omitempty"`
+	WorkspacesHealed     int    `json:"workspaces_healed,omitempty"`
+	WorktrunkInstalled   bool   `json:"worktrunk_installed,omitempty"`
+	WtPluginsInstalled   int    `json:"wt_plugins_installed,omitempty"`
+	SubhopInstalled      bool   `json:"subhop_installed,omitempty"`
+	AgentGuardUpdated    bool   `json:"agent_guard_updated,omitempty"`
+	AgyAutoResumeUpdated bool   `json:"agy_auto_resume_updated,omitempty"`
+	HarnessesChanged     int    `json:"harnesses_changed,omitempty"`
+	PonytailPatched      int    `json:"ponytail_patched,omitempty"`
+	Warning              string `json:"warning,omitempty"`
 }
 
 func SyncStatePath(home, profile string) string {
@@ -274,6 +275,7 @@ func RunSync(opts SyncOptions) (SyncResult, error) {
 				res.WorktrunkInstalled, res.WtPluginsInstalled = runWorktrunkSelfHeal(opts.Repo, home)
 				res.SubhopInstalled = runSubhopSelfHeal(home)
 				res.AgentGuardUpdated = runAgentGuardSelfHeal(opts.Repo, home, res.GitUpdated)
+				res.AgyAutoResumeUpdated = runAgyAutoResumeSelfHeal(opts.Repo, home, res.GitUpdated)
 				res.PonytailPatched = runPonytailSelfHeal(home)
 			}
 		}
@@ -321,6 +323,7 @@ func RunSync(opts SyncOptions) (SyncResult, error) {
 						res.WorktrunkInstalled, res.WtPluginsInstalled = runWorktrunkSelfHeal(opts.Repo, home)
 						res.SubhopInstalled = runSubhopSelfHeal(home)
 						res.AgentGuardUpdated = runAgentGuardSelfHeal(opts.Repo, home, res.GitUpdated)
+						res.AgyAutoResumeUpdated = runAgyAutoResumeSelfHeal(opts.Repo, home, res.GitUpdated)
 						res.PonytailPatched = runPonytailSelfHeal(home)
 					}
 				}
@@ -373,6 +376,7 @@ func RunSync(opts SyncOptions) (SyncResult, error) {
 		res.WorktrunkInstalled, res.WtPluginsInstalled = runWorktrunkSelfHeal(opts.Repo, home)
 		res.SubhopInstalled = runSubhopSelfHeal(home)
 		res.AgentGuardUpdated = runAgentGuardSelfHeal(opts.Repo, home, res.GitUpdated)
+		res.AgyAutoResumeUpdated = runAgyAutoResumeSelfHeal(opts.Repo, home, res.GitUpdated)
 		res.HarnessesChanged = runHarnessesSelfHeal(home)
 		res.PonytailPatched = runPonytailSelfHeal(home)
 	}
@@ -462,6 +466,37 @@ func runAgentGuardSelfHeal(repo, home string, gitUpdated bool) bool {
 	}
 	s := string(out)
 	if strings.Contains(s, " installed ") || strings.Contains(s, " updated ") {
+		updated = true
+	}
+	return updated
+}
+
+func runAgyAutoResumeSelfHeal(repo, home string, gitUpdated bool) bool {
+	updated := false
+	bin := filepath.Join(home, ".local", "bin", "agy-fleet")
+	if (gitUpdated || !fileExists(bin)) && fileExists(filepath.Join(repo, "agy-fleet", "go.mod")) {
+		if err := buildAgyFleetBinaries(repo, home); err == nil {
+			updated = true
+		}
+	}
+	if !fileExists(bin) || !dirExists(filepath.Join(home, ".gemini")) {
+		return updated
+	}
+	var unitPath string
+	switch runtime.GOOS {
+	case "linux":
+		unitPath = filepath.Join(home, ".config", "systemd", "user", "agy-auto-resume.timer")
+	case "darwin":
+		unitPath = filepath.Join(home, "Library", "LaunchAgents", "dev.atbe.agy-auto-resume.plist")
+	default:
+		return updated
+	}
+	if fileExists(unitPath) {
+		return updated
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if err := exec.CommandContext(ctx, bin, "auto-resume", "install").Run(); err == nil {
 		updated = true
 	}
 	return updated

@@ -128,7 +128,7 @@ func cmdHook(args []string, stdin io.Reader, stdout, stderr io.Writer, home stri
 					Rule:     dec.Rule,
 					Repo:     resolveRepoFast(in.CWD),
 				}, stderr)
-			} else if dec.Exhausted {
+			} else if dec.Exhausted || dec.Rule != "" {
 				recordStatsBestEffort(ctx.StatsPath, StatsRecord{
 					TS:       now().Unix(),
 					CLI:      cliVal,
