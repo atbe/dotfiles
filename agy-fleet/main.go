@@ -75,6 +75,27 @@ Flags:
   --json          emit raw JSON parity report
   --stale-mb=N    session size threshold in MB for stale warning (default 5)
   --strict-stale  exit 1 when stale sessions are detected`, cmdParity},
+		{"auto-resume", "[tick|status|install|uninstall] [FLAGS] [HOST…]", "auto-resume quota/rate-limited agy sessions when their limit resets",
+			`Monitors live agy sessions in tmux and rex (including sessions started before
+Stop hooks were installed) and resumes them automatically once their quota or
+rate-limit reset window passes.
+
+Subcommands:
+  tick [--dry-run] [--json]
+    Run one local inspection/resume pass (invoked every 30s by the timer).
+
+  status [--json] [HOST...]
+    Show timer health, live agy panes, pending quota waits, and 24h resumes
+    across all configured fleet hosts (default when no subcommand is given).
+
+  install [--interval 30s] [--dry-run] [--all | HOST...]
+    Install and enable the systemd user timer (Linux) or LaunchAgent (macOS).
+    Defaults to local host; pass --all or host names to install fleet-wide.
+
+  uninstall [--all | HOST...]
+    Disable and remove the auto-resume timer.
+
+Kill switch: set AGY_AUTO_RESUME_DISABLE=1 (or AGENT_GUARD_DISABLE_AUTO_RESUME=1).`, cmdAutoResume},
 		{"subhop", "[status|watch|statusline|switch] [FLAGS]", "fleet-wide subhop status, watch, statusline, and AGY-only switching",
 			`Inspect subhop state across all fleet hosts or switch AGY accounts across
 targeted or low-headroom hosts.
@@ -208,6 +229,14 @@ func runHere(args []string) int {
 		return hostSlackFinish(arg(1))
 	case "parity":
 		return hostParity(args[1:])
+	case "auto-resume-tick":
+		return hostAutoResumeTick(args[1:])
+	case "auto-resume-status":
+		return hostAutoResumeStatus(args[1:])
+	case "auto-resume-install":
+		return hostAutoResumeInstall(args[1:])
+	case "auto-resume-uninstall":
+		return hostAutoResumeUninstall(args[1:])
 	}
 	fmt.Printf("ERROR unknown step %q (is this machine running an older agy-fleet?)\n", args[0])
 	return 2

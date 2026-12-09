@@ -21,21 +21,22 @@ const (
 // HookInput is the normalized representation of a hook payload across Claude,
 // Codex, and AGY.
 type HookInput struct {
-	CLI               string
-	Event             string
-	ToolName          string
-	Command           string
-	CWD               string
-	MCPServer         string
-	MCPTool           string
-	MCPArgs           map[string]any
-	RawArgs           string
-	ToolError         string
-	ConversationID    string
-	TerminationReason string
-	ExecutionNum      int
-	TranscriptPath    string
-	ModelName         string
+	CLI                string
+	Event              string
+	ToolName           string
+	Command            string
+	CWD                string
+	MCPServer          string
+	MCPTool            string
+	MCPArgs            map[string]any
+	RawArgs            string
+	ToolError          string
+	ConversationID     string
+	RootConversationID string
+	TerminationReason  string
+	ExecutionNum       int
+	TranscriptPath     string
+	ModelName          string
 }
 
 // Decision is the result of evaluating a PreToolUse hook.
@@ -140,15 +141,16 @@ func ParseHookInput(cli, event string, data []byte) (*HookInput, error) {
 			cwd = p.WorkspacePaths[0]
 		}
 		in := &HookInput{
-			CLI:               cli,
-			Event:             event,
-			CWD:               cwd,
-			ToolError:         p.Error,
-			ConversationID:    p.ConversationID,
-			TerminationReason: p.TerminationReason,
-			ExecutionNum:      p.ExecutionNum,
-			TranscriptPath:    p.TranscriptPath,
-			ModelName:         p.ModelName,
+			CLI:                cli,
+			Event:              event,
+			CWD:                cwd,
+			ToolError:          p.Error,
+			ConversationID:     p.ConversationID,
+			RootConversationID: p.RootConversationID,
+			TerminationReason:  p.TerminationReason,
+			ExecutionNum:       p.ExecutionNum,
+			TranscriptPath:     p.TranscriptPath,
+			ModelName:          p.ModelName,
 		}
 		if p.ToolCall == nil {
 			return in, nil
