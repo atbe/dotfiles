@@ -104,6 +104,18 @@ binary into `~/.local/bin/xagent`. Run `xagent update && xagent verify` to
 upgrade, `xagent doctor --deep` to verify all three CLIs and accounts, or
 `xagent install-mcp` to register it globally across `claude`, `codex`, and `agy`.
 
+## subhop (Claude & AGY subscription switcher)
+
+[atbe/subhop](https://github.com/atbe/subhop) is a zero-dependency Go CLI that
+switches saved Claude Code and Antigravity (`agy`) accounts, inspects live
+quotas, transfers encrypted vaults across machines, and reloads live `rex`/`tmux`
+`agy` sessions with exact conversation-ID resume and preserved startup flags.
+
+`./setup.sh` (and `dotfiles sync`) downloads and SHA-256-verifies the pinned
+`atbe/subhop` release binary into `~/.local/bin/subhop` without downgrading
+newer manually upgraded installs. Run `subhop status`, `subhop use agy <acct> --reload`,
+or `subhop upgrade && subhop verify`.
+
 ## agent-guard (cross-CLI mechanical guardrails)
 
 `guardrails/` builds a `<3ms` static Go Bash-AST hook binary (`agent-guard`)

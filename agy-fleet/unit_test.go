@@ -101,6 +101,11 @@ func makeCleanHost(host, goos, goarch, rev, shaPrefix string) HostParity {
 				GOOS: goos, GOARCH: goarch, Version: "(devel)",
 				VCSRevision: rev, VCSModified: false, SHA256_12: shaPrefix + "0002",
 			},
+			"subhop": {
+				Name: "subhop", Required: true, Present: true,
+				GOOS: goos, GOARCH: goarch, Version: "(devel)",
+				VCSRevision: rev, VCSModified: false, SHA256_12: shaPrefix + "0005",
+			},
 			"agy-fleet": {
 				Name: "agy-fleet", Required: true, Present: true,
 				GOOS: goos, GOARCH: goarch, Version: "(devel)",

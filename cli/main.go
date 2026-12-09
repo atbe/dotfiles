@@ -579,6 +579,7 @@ func cmdSetup(args []string) int {
 	lockK9s(repo, dryRun, col)
 	buildAgyFleet(repo, home, dryRun, col)
 	installXagent(home, dryRun, col)
+	installSubhop(home, dryRun, col)
 	installWorkspaces(repo, home, dryRun, col)
 	loadLaunchAgents(repo, home, dryRun, col)
 	buildAgentGuard(repo, home, dryRun, col)
@@ -1513,7 +1514,7 @@ func cmdSync(args []string) int {
 	if res.Warning != "" {
 		fmt.Fprintf(os.Stderr, "%swarn: %s%s\n", col.warn, res.Warning, col.reset)
 	}
-	if opts.Quiet && !res.GitUpdated && !res.Decrypted && res.SymlinksUpdated == 0 && res.WorkspacesHealed == 0 && !res.WorktrunkInstalled && res.WtPluginsInstalled == 0 && res.HarnessesChanged == 0 && res.PonytailPatched == 0 && res.Warning == "" {
+	if opts.Quiet && !res.GitUpdated && !res.Decrypted && res.SymlinksUpdated == 0 && res.WorkspacesHealed == 0 && !res.WorktrunkInstalled && res.WtPluginsInstalled == 0 && !res.SubhopInstalled && res.HarnessesChanged == 0 && res.PonytailPatched == 0 && res.Warning == "" {
 		return 0
 	}
 
@@ -1529,9 +1530,9 @@ func cmdSync(args []string) int {
 	} else if res.SkippedLocalEdits {
 		action = "held"
 	}
-	fmt.Printf("%s %s%s profile=%s branch=%s source=%s manifest=%s git_updated=%v decrypted=%v links=%d ws_links=%d wt_installed=%v wt_plugins=%d harnesses=%d ponytail=%d\n",
+	fmt.Printf("%s %s%s profile=%s branch=%s source=%s manifest=%s git_updated=%v decrypted=%v links=%d ws_links=%d wt_installed=%v wt_plugins=%d subhop_installed=%v harnesses=%d ponytail=%d\n",
 		col.ok, action, col.reset, res.Profile, res.Branch, res.BundleSource, shortHash,
-		res.GitUpdated, res.Decrypted, res.SymlinksUpdated, res.WorkspacesHealed, res.WorktrunkInstalled, res.WtPluginsInstalled, res.HarnessesChanged, res.PonytailPatched)
+		res.GitUpdated, res.Decrypted, res.SymlinksUpdated, res.WorkspacesHealed, res.WorktrunkInstalled, res.WtPluginsInstalled, res.SubhopInstalled, res.HarnessesChanged, res.PonytailPatched)
 	return 0
 }
 

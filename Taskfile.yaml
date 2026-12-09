@@ -347,6 +347,16 @@ tasks:
     cmds:
       - '"$HOME/.local/bin/xagent" install-mcp {{.CLI_ARGS}}'
 
+  subhop:status:
+    desc: Show active Claude and AGY accounts and live quota usage via subhop
+    cmds:
+      - '"$HOME/.local/bin/subhop" status {{.CLI_ARGS}}'
+
+  subhop:verify:
+    desc: Verify installed ~/.local/bin/subhop binary SHA-256 against official release
+    cmds:
+      - '"$HOME/.local/bin/subhop" verify {{.CLI_ARGS}}'
+
   ws:install:
     desc: Install pinned Worktrunk (wt) binary and link ws workspace tooling
     cmds:

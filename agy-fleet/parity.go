@@ -155,6 +155,7 @@ type binarySpec struct {
 var defaultBinarySpecs = []binarySpec{
 	{name: "dotfiles", required: true},
 	{name: "xagent", required: true},
+	{name: "subhop", required: true},
 	{name: "agy-fleet", required: true},
 	{name: "agent-guard", required: false},
 }

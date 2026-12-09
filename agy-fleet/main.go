@@ -66,7 +66,7 @@ killing, compacting, or restarting any session.
 Checks:
   - ~/dotfiles git branch (main), commit match, dirty count == 0
   - dotfiles status --json verification, symlinks, manifest SHA-256
-  - ~/.local/bin/{dotfiles,xagent,agy-fleet,agent-guard} buildinfo vcs_revision
+  - ~/.local/bin/{dotfiles,xagent,subhop,agy-fleet,agent-guard} buildinfo vcs_revision
     (cross-arch), vcs_modified == false, and sha256_12 (within each goos/goarch)
   - agy --version and non-secret Claude/Codex/Gemini harness knobs
   - live AGY sessions started before latest rollout (size >= stale-mb or daemon cron)
