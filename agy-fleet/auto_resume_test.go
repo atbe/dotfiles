@@ -125,6 +125,30 @@ func TestInspectAgyPaneScreen(t *testing.T) {
 		}
 	})
 
+	t.Run("idle with CLI experience survey overlay replacing input box", func(t *testing.T) {
+		screen := strings.Join([]string{
+			"  Waiting for completion.",
+			"",
+			"⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 2h32m51s.",
+			"Error ID: 37231ace-6fc5-4ef6-a628-3162135605e5-5385",
+			"",
+			" How's the CLI experience so far? Help us improve:",
+			" [1] Good  [2] Fine  [3] Bad  [0] Skip",
+			"",
+			"? for shortcuts                                      Gemini 4 Neon · high",
+		}, "\n")
+		st := inspectAgyPaneScreen(screen)
+		if !st.IsIdlePrompt || !st.HasEmptyInput || !st.HasSurveyPrompt {
+			t.Fatalf("survey overlay must be treated as idle+empty+survey: %+v", st)
+		}
+		if st.QuotaKind != "quota_429_individual" || st.QuotaGroup != "gemini" {
+			t.Fatalf("expected quota_429_individual/gemini above survey, got %+v", st)
+		}
+		if !st.HasReset || st.ResetDuration != (2*time.Hour+32*time.Minute+51*time.Second) {
+			t.Fatalf("unexpected reset dur above survey: %v (%v)", st.ResetDuration, st.HasReset)
+		}
+	})
+
 	t.Run("prepaid wallet insufficient is excluded", func(t *testing.T) {
 		screen := strings.Join([]string{
 			"⚠ RESOURCE_EXHAUSTED (code 429): Your organization's prepaid balance is insufficient.",
@@ -298,7 +322,7 @@ func TestTransientPaneResumeSharesStopRetryBudget(t *testing.T) {
 
 	var sent []string
 	origSend := sendAutoResumePromptFn
-	sendAutoResumePromptFn = func(p pane, prompt string) error {
+	sendAutoResumePromptFn = func(p pane, hasSurvey bool, prompt string) error {
 		sent = append(sent, p.name+":"+prompt)
 		return nil
 	}
@@ -309,7 +333,7 @@ func TestTransientPaneResumeSharesStopRetryBudget(t *testing.T) {
 	now := time.Date(2026, 12, 8, 23, 0, 0, 0, time.UTC)
 
 	// Within 10s grace window -> wait for Stop hook.
-	res, _ := tryTransientPaneResume(homeDir, stateDir, p, conv, "not_found_404", 5, true, now, now.Unix()-4, true, false)
+	res, _ := tryTransientPaneResume(homeDir, stateDir, p, conv, "not_found_404", 5, true, now, now.Unix()-4, true, false, false)
 	if res.Action != arActionWaiting || len(sent) != 0 {
 		t.Fatalf("expected grace wait, got %+v (sent=%d)", res, len(sent))
 	}
@@ -328,13 +352,13 @@ func TestTransientPaneResumeSharesStopRetryBudget(t *testing.T) {
 	}
 
 	// 3rd retry succeeds via pane watcher.
-	res, _ = tryTransientPaneResume(homeDir, stateDir, p, conv, "not_found_404", 5, true, now, now.Unix()-20, true, false)
+	res, _ = tryTransientPaneResume(homeDir, stateDir, p, conv, "not_found_404", 5, true, now, now.Unix()-20, true, false, false)
 	if res.Action != arActionInjectTransient || res.Attempts != 3 || len(sent) != 1 {
 		t.Fatalf("expected 3rd shared retry, got %+v (sent=%d)", res, len(sent))
 	}
 
 	// 4th retry at same step after cooldown is blocked (shared cap = 3).
-	res, _ = tryTransientPaneResume(homeDir, stateDir, p, conv, "not_found_404", 5, true, now.Add(2*time.Minute), now.Unix()-20, true, false)
+	res, _ = tryTransientPaneResume(homeDir, stateDir, p, conv, "not_found_404", 5, true, now.Add(2*time.Minute), now.Unix()-20, true, false, false)
 	if res.Action != arActionExhausted || len(sent) != 1 {
 		t.Fatalf("expected exhausted after shared 3 retries, got %+v (sent=%d)", res, len(sent))
 	}

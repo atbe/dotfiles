@@ -114,6 +114,7 @@ type paneScreenState struct {
 	IsRunning       bool
 	IsIdlePrompt    bool
 	HasEmptyInput   bool
+	HasSurveyPrompt bool
 	ModelHint       string
 	LastErrorBanner string
 	QuotaKind       string
@@ -316,14 +317,43 @@ func inspectAgyPaneScreen(screen string) paneScreenState {
 		}
 	}
 
-	// Inspect bottom status footer (below botDiv, or last 6 lines if no divider found).
+	// If no prompt divider box was found, check whether agy is displaying its
+	// inline CLI experience survey ("[1] Good [2] Fine [3] Bad [0] Skip") in
+	// place of the prompt input box.
+	anchorTop := topDiv
 	footerStart := len(rawLines) - 6
 	if footerStart < 0 {
 		footerStart = 0
 	}
 	if botDiv >= 0 {
 		footerStart = botDiv + 1
+	} else {
+		surveyStart := len(rawLines) - 25
+		if surveyStart < 0 {
+			surveyStart = 0
+		}
+		for i := len(rawLines) - 1; i >= surveyStart; i-- {
+			if strings.Contains(strings.ToLower(rawLines[i]), "[0] skip") {
+				// Confirm the survey question header sits 1-2 lines above.
+				qIdx := -1
+				for j := i - 1; j >= surveyStart && j >= i-2; j-- {
+					lj := strings.ToLower(rawLines[j])
+					if strings.Contains(lj, "how's the cli experience") || strings.Contains(lj, "help us improve") {
+						qIdx = j
+						break
+					}
+				}
+				if qIdx >= 0 {
+					st.HasSurveyPrompt = true
+					st.HasEmptyInput = true
+					anchorTop = qIdx
+					footerStart = i + 1
+					break
+				}
+			}
+		}
 	}
+
 	hasShortcuts := false
 	for i := footerStart; i < len(rawLines); i++ {
 		ln := rawLines[i]
@@ -337,10 +367,10 @@ func inspectAgyPaneScreen(screen string) paneScreenState {
 		}
 	}
 
-	// Also check up to 3 lines immediately above topDiv for an active spinner.
-	if topDiv > 0 {
+	// Also check up to 3 lines immediately above anchorTop for an active spinner.
+	if anchorTop > 0 {
 		checked := 0
-		for i := topDiv - 1; i >= 0 && checked < 3; i-- {
+		for i := anchorTop - 1; i >= 0 && checked < 3; i-- {
 			if strings.TrimSpace(rawLines[i]) == "" {
 				continue
 			}
@@ -352,15 +382,15 @@ func inspectAgyPaneScreen(screen string) paneScreenState {
 		}
 	}
 
-	st.IsIdlePrompt = topDiv >= 0 && hasShortcuts && !st.IsRunning
+	st.IsIdlePrompt = (topDiv >= 0 || st.HasSurveyPrompt) && hasShortcuts && !st.IsRunning
 	if !st.IsIdlePrompt {
 		return st
 	}
 
-	// Extract the final non-blank block immediately above topDiv (skipping up to
+	// Extract the final non-blank block immediately above anchorTop (skipping up to
 	// 4 blank lines). Only treat it as an active error banner if a line in that
 	// final block begins with the warning glyph `⚠`.
-	st.LastErrorBanner = extractLastErrorBanner(rawLines, topDiv)
+	st.LastErrorBanner = extractLastErrorBanner(rawLines, anchorTop)
 	if st.LastErrorBanner != "" {
 		if ok, kind, group, dur, hasReset := classifyPaneQuotaError(st.LastErrorBanner, st.ModelHint); ok {
 			st.QuotaKind = kind
@@ -1212,7 +1242,20 @@ func arTrimSummary(s string, maxLen int) string {
 
 // ---- Pane injection & tick loop --------------------------------------------
 
-var sendAutoResumePromptFn = func(p pane, prompt string) error {
+var sendAutoResumePromptFn = func(p pane, hasSurvey bool, prompt string) error {
+	if hasSurvey {
+		// Press 0 ([0] Skip) to dismiss agy's inline CLI experience survey, then
+		// re-verify the input box is idle and empty before typing.
+		if err := sendText(p, "0"); err != nil {
+			return fmt.Errorf("dismiss survey: %w", err)
+		}
+		time.Sleep(300 * time.Millisecond)
+		recheck := inspectAgyPaneScreen(capturePane(p))
+		if !recheck.IsIdlePrompt || !recheck.HasEmptyInput || recheck.HasSurveyPrompt {
+			return fmt.Errorf("pane not ready after dismissing survey (idle=%v empty=%v survey=%v)",
+				recheck.IsIdlePrompt, recheck.HasEmptyInput, recheck.HasSurveyPrompt)
+		}
+	}
 	if err := sendText(p, prompt); err != nil {
 		return err
 	}
@@ -1230,6 +1273,7 @@ func tryTransientPaneResume(
 	now time.Time,
 	logDetectedUnix int64,
 	logHasDetected bool,
+	hasSurvey bool,
 	dryRun bool,
 ) (tickPaneResult, bool) {
 	nowUnix := now.Unix()
@@ -1317,7 +1361,7 @@ func tryTransientPaneResume(
 	}
 
 	if !dryRun {
-		if err := sendAutoResumePromptFn(p, autoResumeTransientPrompt); err != nil {
+		if err := sendAutoResumePromptFn(p, hasSurvey, autoResumeTransientPrompt); err != nil {
 			return tickPaneResult{
 				Pane:           p.name,
 				Source:         p.source,
@@ -1413,7 +1457,7 @@ func runAutoResumeTick(homeDir string, now time.Time, dryRun bool) tickReport {
 					if hasLog {
 						logUnix = ts.Unix()
 					}
-					res, ok := tryTransientPaneResume(homeDir, stateDir, p, convID, screen.TransientClass, curStep, stepKnown, now, logUnix, hasLog, dryRun)
+					res, ok := tryTransientPaneResume(homeDir, stateDir, p, convID, screen.TransientClass, curStep, stepKnown, now, logUnix, hasLog, screen.HasSurveyPrompt, dryRun)
 					if ok {
 						rep.Results = append(rep.Results, res)
 						if res.Action == arActionInjectTransient {
@@ -1504,7 +1548,7 @@ func runAutoResumeTick(homeDir string, now time.Time, dryRun bool) tickReport {
 			})
 
 			if injectAfterLock {
-				if err := sendAutoResumePromptFn(p, autoResumeQuotaPrompt); err != nil {
+				if err := sendAutoResumePromptFn(p, screen.HasSurveyPrompt, autoResumeQuotaPrompt); err != nil {
 					paneRes.Detail = fmt.Sprintf("inject failed: %v", err)
 				} else {
 					appendAutoResumeStats(stateDir, autoResumeStatsRecord{
