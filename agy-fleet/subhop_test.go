@@ -40,6 +40,10 @@ func (f *fakeSubhopRunner) allCalls() []fakeRunnerCall {
 }
 
 func buildProbeOutput(hostname, osName, arch, ver, whoami, listAgy, doctor, reload string) string {
+	return buildProbeOutputWithCodex(hostname, osName, arch, ver, whoami, listAgy, `{"ok":true,"accounts":[]}`, 0, doctor, reload)
+}
+
+func buildProbeOutputWithCodex(hostname, osName, arch, ver, whoami, listAgy, listCodex string, codexRC int, doctor, reload string) string {
 	return strings.Join([]string{
 		secMeta,
 		"hostname=" + hostname,
@@ -54,6 +58,9 @@ func buildProbeOutput(hostname, osName, arch, ver, whoami, listAgy, doctor, relo
 		secPrefix + "list_agy",
 		listAgy,
 		secRCPref + "0",
+		secPrefix + "list_codex",
+		listCodex,
+		fmt.Sprintf("%s%d", secRCPref, codexRC),
 		secPrefix + "doctor",
 		doctor,
 		secRCPref + "0",
@@ -206,6 +213,7 @@ func TestClaudeRefusalGuard(t *testing.T) {
 		{"-p", "claude", "best", "--host", "box1"},
 		{"-p=CLAUDE", "best", "--host", "box1"},
 		{"--claude", "best", "--host", "box1"},
+		{"--codex", "best", "--host", "box1"},
 		{"--provider", "codex", "best", "--host", "box1"},
 		{"codex", "best", "--host", "box1"},
 	}
@@ -419,8 +427,30 @@ func TestRenderSubhopTablesAndJSON(t *testing.T) {
 					Email:    "claude1@example.com",
 					Status:   "ok",
 				},
+				Codex: SubhopCodexStatus{
+					LoggedIn:            true,
+					Email:               "codex1@example.com",
+					BindingRemainingPct: ptrFloat(48),
+					ResetIn:             "3d15h",
+					Status:              "ok",
+				},
 				Panes:  SubhopPanesStatus{Available: true, Idle: 3, Busy: 1, Total: 4},
 				Doctor: SubhopDoctorStatus{Available: true, OK: 24, Warn: 1, Fail: 0, Warnings: []string{"agy.bypass_markers"}},
+			},
+			{
+				Host:          "box-nocodex",
+				Reachable:     true,
+				SubhopPresent: true,
+				SubhopVersion: "v0.3.0",
+				Agy: SubhopAgyStatus{
+					LoggedIn:            true,
+					Email:               "agy2@example.com",
+					BindingRemainingPct: ptrFloat(63),
+				},
+				Claude: SubhopClaudeStatus{LoggedIn: false, Status: "not logged in"},
+				Codex:  SubhopCodexStatus{LoggedIn: false, Status: "not logged in"},
+				Panes:  SubhopPanesStatus{Available: true, Idle: 0, Busy: 0, Total: 0},
+				Doctor: SubhopDoctorStatus{Available: true, OK: 31, Warn: 1, Fail: 0, Warnings: []string{"codex.live"}},
 			},
 			{
 				Host:      "box-dead",
@@ -434,8 +464,9 @@ func TestRenderSubhopTablesAndJSON(t *testing.T) {
 	renderSubhopStatusTable(&buf, status)
 	out := buf.String()
 	for _, want := range []string{
-		"HOST", "SUBHOP", "ACTIVE AGY", "ACTIVE CLAUDE (RO)", "AGY PANES (I/B/T)", "DOCTOR (OK/W/F)",
-		"box-1", "v0.2.3", "agy1@example.com (28%, 7m)", "claude1@example.com (ok)", "3/1/4", "24/1/0",
+		"HOST", "SUBHOP", "ACTIVE AGY", "ACTIVE CLAUDE (RO)", "ACTIVE CODEX (RO)", "AGY PANES (I/B/T)", "DOCTOR (OK/W/F)",
+		"box-1", "v0.2.3", "agy1@example.com (28%, 7m)", "claude1@example.com (ok)", "codex1@example.com (48%, 3d15h)", "3/1/4", "24/1/0",
+		"box-nocodex", "(not logged in)",
 		"box-dead", "(unreachable)", "agy.bypass_markers",
 	} {
 		if !strings.Contains(out, want) {
@@ -448,7 +479,7 @@ func TestRenderSubhopTablesAndJSON(t *testing.T) {
 		t.Fatalf("marshal status: %v", err)
 	}
 	var decoded SubhopFleetStatus
-	if err := json.Unmarshal(encoded, &decoded); err != nil || len(decoded.Hosts) != 2 {
+	if err := json.Unmarshal(encoded, &decoded); err != nil || len(decoded.Hosts) != 3 {
 		t.Fatalf("roundtrip status failed: %v %+v", err, decoded)
 	}
 
@@ -524,5 +555,280 @@ func TestQuerySubhopFleetBoundedConcurrencyAndOrder(t *testing.T) {
 		if rep.Hosts[i].Host != h {
 			t.Fatalf("order mismatch at %d: got %q want %q", i, rep.Hosts[i].Host, h)
 		}
+	}
+}
+
+func TestProbeScriptSingleBatchAndNoRefresh(t *testing.T) {
+	if strings.Contains(subhopStatusProbeScript, "--refresh") {
+		t.Fatalf("probe script must NEVER pass --refresh:\n%s", subhopStatusProbeScript)
+	}
+	for _, want := range []string{
+		"subhop version --json",
+		"subhop whoami --json",
+		"subhop list --provider agy --json",
+		"subhop list --provider codex --json",
+		"subhop doctor --json",
+		"subhop reload --dry-run --json",
+	} {
+		if !strings.Contains(subhopStatusProbeScript, want) {
+			t.Errorf("probe script missing %q", want)
+		}
+	}
+}
+
+func TestParseProbeOutputCodex(t *testing.T) {
+	now := time.Date(2026, 12, 9, 5, 45, 0, 0, time.UTC)
+
+	t.Run("codex logged in with cached quota", func(t *testing.T) {
+		raw := buildProbeOutputWithCodex(
+			"gpu-box-codex", "Linux", "x86_64",
+			`{"version":"v0.3.0"}`,
+			`{"ok":true,"providers":[{"provider":"agy","logged_in":true,"email":"a@e.com","account_id":"a1"},{"provider":"claude","logged_in":true,"email":"c@e.com","account_id":"c1"},{"provider":"codex","logged_in":true,"email":"codex@example.com","account_id":"cx_1","plan":"pro"}]}`,
+			`{"ok":true,"accounts":[{"number":1,"record":{"id":"a1","provider":"agy","email":"a@e.com"},"active":true,"quota":{"binding_remaining_pct":63,"buckets":[{"id":"5h","group":"Gemini","remaining_pct":63,"resets_at":"2026-12-09T09:45:00Z"}]}}]}`,
+			`{"ok":true,"accounts":[{"number":1,"record":{"id":"cx_1","provider":"codex","email":"codex@example.com"},"active":true,"quota":{"source":"cache","binding_remaining_pct":48,"limiting_group":"Codex","buckets":[{"id":"7d","group":"Codex","window":"weekly","remaining_pct":48,"resets_at":"2026-12-12T20:45:00Z"}]}}]}`,
+			0,
+			`{"ok":true,"summary":{"ok":33,"warn":0,"fail":0},"checks":[{"name":"codex.live","status":"ok"}]}`,
+			`{"dry_run":true,"mux":"rex","ok":true,"results":[],"summary":{"agy_panes":5}}`,
+		)
+		got := parseProbeOutput("gpu-box-codex", hostCommandResult{Stdout: raw}, now)
+		if !got.Codex.LoggedIn || got.Codex.Email != "codex@example.com" || got.Codex.Plan != "pro" {
+			t.Fatalf("codex identity mismatch: %+v", got.Codex)
+		}
+		if got.Codex.BindingRemainingPct == nil || *got.Codex.BindingRemainingPct != 48 {
+			t.Fatalf("codex quota mismatch: %+v", got.Codex)
+		}
+		if got.Codex.ResetIn != "3d15h" || got.Codex.Status != "ok" || got.Codex.TotalAccounts != 1 {
+			t.Fatalf("codex metadata mismatch: %+v", got.Codex)
+		}
+		if cell := formatCodexCell(got.Codex); cell != "codex@example.com (48%, 3d15h)" {
+			t.Fatalf("formatCodexCell = %q, want %q", cell, "codex@example.com (48%, 3d15h)")
+		}
+	})
+
+	t.Run("codex absent on older subhop without poisoning host error", func(t *testing.T) {
+		raw := buildProbeOutputWithCodex(
+			"old-box", "Linux", "x86_64",
+			`{"version":"v0.2.3"}`,
+			`{"ok":true,"providers":[{"provider":"agy","logged_in":true,"email":"a@e.com","account_id":"a1"}]}`,
+			`{"ok":true,"accounts":[]}`,
+			`unknown provider "codex"`,
+			2,
+			`{"ok":true,"summary":{"ok":25,"warn":0,"fail":0},"checks":[]}`,
+			`{"dry_run":true,"mux":"rex","ok":true,"results":[],"summary":{"agy_panes":0}}`,
+		)
+		got := parseProbeOutput("old-box", hostCommandResult{Stdout: raw}, now)
+		if got.Error != "" {
+			t.Fatalf("unexpected host error on older subhop: %q", got.Error)
+		}
+		if got.Codex.LoggedIn || got.Codex.Status != "not logged in" {
+			t.Fatalf("expected codex not logged in, got %+v", got.Codex)
+		}
+		if cell := formatCodexCell(got.Codex); cell != "(not logged in)" {
+			t.Fatalf("formatCodexCell = %q, want (not logged in)", cell)
+		}
+	})
+}
+
+func TestSubhopStatuslineArgsAndSummary(t *testing.T) {
+	opts, err := parseSubhopStatuslineArgs(nil)
+	if err != nil || opts.lowBelowPct != 20 || opts.asJSON {
+		t.Fatalf("default statusline opts = (%+v, %v)", opts, err)
+	}
+	opts, err = parseSubhopStatuslineArgs([]string{"--low-below", "15%", "--json", "--host", "h1,h2"})
+	if err != nil || opts.lowBelowPct != 15 || !opts.asJSON || len(opts.hosts) != 2 {
+		t.Fatalf("parsed statusline opts = (%+v, %v)", opts, err)
+	}
+	if _, err := parseSubhopStatuslineArgs([]string{"--low-below", "150"}); err == nil {
+		t.Fatal("expected invalid --low-below error")
+	}
+
+	fleet := SubhopFleetStatus{
+		GeneratedAt: "2026-12-09T05:45:00Z",
+		OK:          true,
+		Hosts: []HostSubhopStatus{
+			{
+				Host: "h1", Reachable: true, SubhopPresent: true,
+				Agy:    SubhopAgyStatus{LoggedIn: true, Email: "a@e.com", BindingRemainingPct: ptrFloat(63)},
+				Claude: SubhopClaudeStatus{LoggedIn: true, Email: "c@e.com", Status: "ok"},
+				Codex:  SubhopCodexStatus{LoggedIn: true, Email: "x@e.com", BindingRemainingPct: ptrFloat(48), Status: "ok"},
+				Panes:  SubhopPanesStatus{Available: true, Idle: 10, Busy: 5, Total: 20},
+				Doctor: SubhopDoctorStatus{Available: true, OK: 33, Warn: 0, Fail: 0},
+			},
+			{
+				Host: "h2", Reachable: true, SubhopPresent: true,
+				Agy:    SubhopAgyStatus{LoggedIn: true, Email: "b@e.com", BindingRemainingPct: ptrFloat(15)},
+				Codex:  SubhopCodexStatus{LoggedIn: true, Email: "y@e.com", BindingRemainingPct: ptrFloat(98), Status: "ok"},
+				Panes:  SubhopPanesStatus{Available: true, Idle: 15, Busy: 0, Total: 15},
+				Doctor: SubhopDoctorStatus{Available: true, OK: 32, Warn: 1, Fail: 0},
+			},
+			{
+				Host: "h3", Reachable: true, SubhopPresent: true,
+				Agy:    SubhopAgyStatus{LoggedIn: true, Email: "b@e.com", BindingRemainingPct: ptrFloat(18)},
+				Codex:  SubhopCodexStatus{LoggedIn: false, Status: "not logged in"},
+				Panes:  SubhopPanesStatus{Available: true, Idle: 10, Busy: 0, Total: 10},
+				Doctor: SubhopDoctorStatus{Available: true, OK: 31, Warn: 1, Fail: 0},
+			},
+		},
+	}
+
+	sum := summarizeSubhopStatusline(fleet, 20)
+	want := "fleet: 3/3 ok \u00b7 min agy 15% (2 low) \u00b7 codex 48% \u00b7 45 panes"
+	if sum.Summary != want {
+		t.Fatalf("statusline summary = %q, want %q", sum.Summary, want)
+	}
+	if !sum.OK || sum.HostsOK != 3 || sum.HostsTotal != 3 || sum.LowAgyHosts != 2 || sum.MinAgyHost != "h2" || sum.MinCodexHost != "h1" || sum.TotalPanes != 45 {
+		t.Fatalf("unexpected statusline fields: %+v", sum)
+	}
+
+	// Degraded fleet without codex and with 1 pane (singular).
+	degraded := SubhopFleetStatus{
+		OK: false,
+		Hosts: []HostSubhopStatus{
+			{
+				Host: "ok-1", Reachable: true, SubhopPresent: true,
+				Agy:    SubhopAgyStatus{LoggedIn: true, Email: "a@e.com", BindingRemainingPct: ptrFloat(75)},
+				Panes:  SubhopPanesStatus{Available: true, Idle: 1, Total: 1},
+				Doctor: SubhopDoctorStatus{Available: true, OK: 25},
+			},
+			{Host: "down-1", Reachable: false, Error: "timeout"},
+			{
+				Host: "fail-1", Reachable: true, SubhopPresent: true,
+				Doctor: SubhopDoctorStatus{Available: true, OK: 20, Fail: 1},
+			},
+		},
+	}
+	degSum := summarizeSubhopStatusline(degraded, 20)
+	wantDeg := "fleet: 1/3 ok (1 down, 1 fail) \u00b7 min agy 75% \u00b7 1 pane"
+	if degSum.Summary != wantDeg {
+		t.Fatalf("degraded statusline = %q, want %q", degSum.Summary, wantDeg)
+	}
+	if strings.Contains(degSum.Summary, "\n") {
+		t.Fatalf("statusline must be single-line: %q", degSum.Summary)
+	}
+}
+
+func TestSubhopWatchArgsValidation(t *testing.T) {
+	opts, err := parseSubhopWatchArgs(nil)
+	if err != nil || opts.interval != 30*time.Second || opts.lowBelowPct != 20 {
+		t.Fatalf("default watch opts = (%+v, %v)", opts, err)
+	}
+	opts, err = parseSubhopWatchArgs([]string{"--interval", "15s", "--low-below=15%", "--no-alt-screen", "h1"})
+	if err != nil || opts.interval != 15*time.Second || opts.lowBelowPct != 15 || !opts.noAltScreen || len(opts.hosts) != 1 {
+		t.Fatalf("custom watch opts = (%+v, %v)", opts, err)
+	}
+	for _, bad := range [][]string{
+		{"--interval", "14s"},
+		{"--interval=5s"},
+		{"--interval", "0s"},
+		{"--interval", "-10s"},
+		{"--interval", "bogus"},
+		{"--interval"},
+	} {
+		if _, err := parseSubhopWatchArgs(bad); err == nil {
+			t.Errorf("parseSubhopWatchArgs(%q) unexpectedly succeeded", bad)
+		}
+	}
+}
+
+func TestDiffSubhopFleetAndWatchLoop(t *testing.T) {
+	tick := 0
+	t0 := time.Date(2026, 12, 9, 5, 45, 0, 0, time.UTC)
+
+	makeFrameProbe := func(host, agyEmail string, agyPct float64, codexEmail string, codexPct float64) string {
+		return buildProbeOutputWithCodex(
+			host, "Linux", "x86_64",
+			`{"version":"v0.3.0"}`,
+			fmt.Sprintf(`{"ok":true,"providers":[{"provider":"agy","logged_in":true,"email":%q,"account_id":"a1"},{"provider":"claude","logged_in":true,"email":"c@e.com","account_id":"c1"},{"provider":"codex","logged_in":true,"email":%q,"account_id":"x1"}]}`, agyEmail, codexEmail),
+			fmt.Sprintf(`{"ok":true,"accounts":[{"number":1,"record":{"id":"a1","provider":"agy","email":%q},"active":true,"quota":{"binding_remaining_pct":%.1f,"buckets":[{"id":"5h","group":"Gemini","remaining_pct":%.1f,"resets_at":"2026-12-09T09:45:00Z"}]}}]}`, agyEmail, agyPct, agyPct),
+			fmt.Sprintf(`{"ok":true,"accounts":[{"number":1,"record":{"id":"x1","provider":"codex","email":%q},"active":true,"quota":{"source":"cache","binding_remaining_pct":%.1f,"buckets":[{"id":"7d","group":"Codex","remaining_pct":%.1f,"resets_at":"2026-12-12T20:45:00Z"}]}}]}`, codexEmail, codexPct, codexPct),
+			0,
+			`{"ok":true,"summary":{"ok":33,"warn":0,"fail":0},"checks":[]}`,
+			`{"dry_run":true,"mux":"rex","ok":true,"results":[],"summary":{"agy_panes":4}}`,
+		)
+	}
+
+	runner := &fakeSubhopRunner{
+		fn: func(ctx context.Context, host, script string) hostCommandResult {
+			switch tick {
+			case 0:
+				return hostCommandResult{Stdout: makeFrameProbe(host, "old@e.com", 60, "cx@e.com", 50)}
+			case 1:
+				return hostCommandResult{Stdout: makeFrameProbe(host, "new@e.com", 85, "cx@e.com", 45)}
+			default:
+				return hostCommandResult{Stdout: makeFrameProbe(host, "new@e.com", 85, "cx@e.com", 45)}
+			}
+		},
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var out bytes.Buffer
+	err := runSubhopWatch(ctx, subhopWatchConfig{
+		runner:       runner,
+		hosts:        []string{"box-1"},
+		opts:         subhopWatchOptions{interval: 30 * time.Second, lowBelowPct: 20, concurrency: 2},
+		out:          &out,
+		useAltScreen: true,
+		useColor:     false,
+		now: func() time.Time {
+			return t0.Add(time.Duration(tick) * 30 * time.Second)
+		},
+		waitTick: func(ctx context.Context, d time.Duration) bool {
+			if d != 30*time.Second {
+				t.Errorf("waitTick interval = %s, want 30s", d)
+			}
+			tick++
+			if tick >= 3 {
+				cancel()
+				return false
+			}
+			return true
+		},
+	})
+	if err != nil {
+		t.Fatalf("runSubhopWatch error: %v", err)
+	}
+
+	rendered := out.String()
+	for _, want := range []string{
+		"\x1b[?1049h\x1b[?25l", // alt-screen enter + hide cursor
+		"\x1b[?25h\x1b[?1049l", // restore cursor + leave alt-screen
+		"\x1b[H\x1b[2J",        // clear + home redraw
+		"agy-fleet subhop watch",
+		"read-only (cache)",
+		"ACTIVE CODEX (RO)",
+		"* box-1",
+		"[acct! +25%]",
+		"[-5%]",
+		"CHANGES SINCE 05:45:00 (1):",
+		"agy account old@e.com -> new@e.com",
+		"agy 60% -> 85% (+25%)",
+		"codex 50% -> 45% (-5%)",
+		"CHANGES SINCE 05:45:30: none (last change at 05:45:30):",
+	} {
+		if !strings.Contains(rendered, want) {
+			t.Errorf("watch output missing %q:\n%s", want, rendered)
+		}
+	}
+
+	calls := runner.allCalls()
+	if len(calls) != 3 {
+		t.Fatalf("expected exactly 3 batched probes (1 per host per tick), got %d", len(calls))
+	}
+	for _, c := range calls {
+		if strings.Contains(c.script, "--refresh") {
+			t.Fatalf("watch probe must NEVER pass --refresh: %s", c.script)
+		}
+	}
+
+	// Direct guard against interval below minimum.
+	if err := runSubhopWatch(context.Background(), subhopWatchConfig{
+		runner: runner,
+		hosts:  []string{"box-1"},
+		opts:   subhopWatchOptions{interval: 5 * time.Second},
+		out:    &bytes.Buffer{},
+	}); err == nil {
+		t.Fatal("expected runSubhopWatch to reject interval < 15s")
 	}
 }

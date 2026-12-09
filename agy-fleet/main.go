@@ -75,24 +75,36 @@ Flags:
   --json          emit raw JSON parity report
   --stale-mb=N    session size threshold in MB for stale warning (default 5)
   --strict-stale  exit 1 when stale sessions are detected`, cmdParity},
-		{"subhop", "[status|switch] [FLAGS]", "fleet-wide subhop status and AGY-only account switching",
+		{"subhop", "[status|watch|statusline|switch] [FLAGS]", "fleet-wide subhop status, watch, statusline, and AGY-only switching",
 			`Inspect subhop state across all fleet hosts or switch AGY accounts across
 targeted or low-headroom hosts.
 
 Subcommands:
   status [--json] [--host H] [--concurrency N] [--timeout SEC] [HOST...]
     Default when running "agy-fleet subhop". Queries fleet hosts read-only in
-    parallel via subhop version, whoami, list --provider agy, doctor, and
-    reload --dry-run.
+    parallel via subhop version, whoami, list --provider agy, list --provider
+    codex, doctor, and reload --dry-run in one batched SSH probe per host.
+
+  watch [--interval 30s] [--low-below 20] [--no-alt-screen] [--host H] [HOST...]
+    Live read-only fleet dashboard (alt-screen on TTY) polling on --interval
+    (default 30s, minimum 15s, cache-respecting, never passes --refresh).
+    Shows timestamp, compact statusline, and delta highlights when active
+    accounts or quotas change. Handles SIGINT/SIGTERM cleanly.
+
+  statusline [--low-below 20] [--json] [--host H] [--concurrency N] [HOST...]
+    Compact 1-line fleet health summary for status bars and tmux
+    (e.g. "fleet: 8/8 ok · min agy 15% (2 low) · codex 48% · 45 panes").
 
   switch <agy-email-or-best> [--host H | --low-below PCT | --all] [--reload] [--dry-run] [--json]
-    Strictly AGY-ONLY: hard-refuses claude to protect single-use Anthropic
+    Strictly AGY-ONLY: hard-refuses claude and codex to protect single-use
     refresh tokens. Pass an AGY email/alias or "best" (uses "subhop best agy"
     on v0.3.0+, with automatic list+use fallback on v0.2.x).
 
 Examples:
   agy-fleet subhop
   agy-fleet subhop status --json
+  agy-fleet subhop watch --interval 30s
+  agy-fleet subhop statusline --low-below 20
   agy-fleet subhop switch best --low-below 15% --reload --dry-run
   agy-fleet subhop switch user@gmail.com --host gpu-box --reload`, cmdSubhop},
 	}

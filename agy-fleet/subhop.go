@@ -4,8 +4,8 @@ package main
 //
 // Read-only status queries subhop directly over local exec or SSH (bounded
 // concurrency, short ConnectTimeout) without copying binaries or mutating
-// credentials. Switching is strictly AGY-only and hard-refuses Claude to
-// protect single-use Anthropic refresh tokens.
+// credentials. Switching is strictly AGY-only and hard-refuses Claude and
+// Codex to protect single-use refresh tokens.
 
 import (
 	"bytes"
@@ -17,10 +17,12 @@ import (
 	"math"
 	"os"
 	"os/exec"
+	"os/signal"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"text/tabwriter"
 	"time"
 )
@@ -29,6 +31,9 @@ const (
 	defaultSubhopConcurrency    = 8
 	defaultSubhopConnectTimeout = 5
 	defaultSubhopCmdTimeout     = 35 * time.Second
+	defaultSubhopWatchInterval  = 30 * time.Second
+	minSubhopWatchInterval      = 15 * time.Second
+	defaultStatuslineLowBelow   = 20.0
 )
 
 const (
@@ -39,9 +44,9 @@ const (
 	secEnd     = "__AGY_SUBHOP_END__"
 )
 
-// subhopStatusProbeScript runs all 5 read-only subhop checks in a single SSH
-// round-trip so unreachable hosts fail fast and reachable hosts avoid repeated
-// connection setup.
+// subhopStatusProbeScript runs all 6 read-only, cache-respecting subhop checks
+// in a single SSH round-trip so unreachable hosts fail fast and reachable hosts
+// avoid repeated connection setup. Never passes --refresh to claude or codex.
 const subhopPathSetup = `export PATH="$HOME/.local/bin:$HOME/.bun/bin:$HOME/.npm-global/bin:/opt/homebrew/bin:/home/linuxbrew/.linuxbrew/bin:/usr/local/bin:$PATH"
 for _d in "$HOME/.nvm/versions/node"/*/bin; do [ -d "$_d" ] && PATH="$PATH:$_d"; done
 export PATH`
@@ -61,6 +66,9 @@ subhop whoami --json 2>&1
 printf '\n__AGY_SUBHOP_RC__:%d\n' "$?"
 printf '__AGY_SUBHOP_SEC__:list_agy\n'
 subhop list --provider agy --json 2>&1
+printf '\n__AGY_SUBHOP_RC__:%d\n' "$?"
+printf '__AGY_SUBHOP_SEC__:list_codex\n'
+subhop list --provider codex --json 2>&1
 printf '\n__AGY_SUBHOP_RC__:%d\n' "$?"
 printf '__AGY_SUBHOP_SEC__:doctor\n'
 subhop doctor --json 2>&1
@@ -166,6 +174,21 @@ type SubhopClaudeStatus struct {
 	Issues    []string `json:"issues,omitempty"`
 }
 
+type SubhopCodexStatus struct {
+	LoggedIn            bool     `json:"logged_in"`
+	Email               string   `json:"email,omitempty"`
+	AccountID           string   `json:"account_id,omitempty"`
+	Plan                string   `json:"plan,omitempty"`
+	BindingRemainingPct *float64 `json:"binding_remaining_pct,omitempty"`
+	LimitingGroup       string   `json:"limiting_group,omitempty"`
+	ResetAt             string   `json:"reset_at,omitempty"`
+	ResetIn             string   `json:"reset_in,omitempty"`
+	TotalAccounts       int      `json:"total_accounts"`
+	QuotaError          string   `json:"quota_error,omitempty"`
+	Status              string   `json:"status"`
+	Issues              []string `json:"issues,omitempty"`
+}
+
 type SubhopPanesStatus struct {
 	Available   bool   `json:"available"`
 	Mux         string `json:"mux,omitempty"`
@@ -199,6 +222,8 @@ type HostSubhopStatus struct {
 	Agy           SubhopAgyStatus        `json:"agy"`
 	AgyAccounts   []SubhopAccountSummary `json:"agy_accounts,omitempty"`
 	Claude        SubhopClaudeStatus     `json:"claude"`
+	Codex         SubhopCodexStatus      `json:"codex"`
+	CodexAccounts []SubhopAccountSummary `json:"codex_accounts,omitempty"`
 	Panes         SubhopPanesStatus      `json:"panes"`
 	Doctor        SubhopDoctorStatus     `json:"doctor"`
 	Error         string                 `json:"error,omitempty"`
@@ -208,6 +233,40 @@ type SubhopFleetStatus struct {
 	GeneratedAt string             `json:"generated_at"`
 	Hosts       []HostSubhopStatus `json:"hosts"`
 	OK          bool               `json:"ok"`
+}
+
+type SubhopStatuslineSummary struct {
+	GeneratedAt    string   `json:"generated_at"`
+	OK             bool     `json:"ok"`
+	HostsOK        int      `json:"hosts_ok"`
+	HostsTotal     int      `json:"hosts_total"`
+	LowBelowPct    float64  `json:"low_below_pct"`
+	MinAgyPct      *float64 `json:"min_agy_pct,omitempty"`
+	MinAgyHost     string   `json:"min_agy_host,omitempty"`
+	LowAgyHosts    int      `json:"low_agy_hosts"`
+	LowAgyNames    []string `json:"low_agy_names,omitempty"`
+	MinCodexPct    *float64 `json:"min_codex_pct,omitempty"`
+	MinCodexHost   string   `json:"min_codex_host,omitempty"`
+	LowCodexHosts  int      `json:"low_codex_hosts"`
+	CodexLoggedIn  int      `json:"codex_logged_in"`
+	ClaudeLoggedIn int      `json:"claude_logged_in"`
+	TotalPanes     int      `json:"total_panes"`
+	IdlePanes      int      `json:"idle_panes"`
+	BusyPanes      int      `json:"busy_panes"`
+	DoctorWarns    int      `json:"doctor_warns"`
+	DoctorFails    int      `json:"doctor_fails"`
+	Unreachable    []string `json:"unreachable,omitempty"`
+	Summary        string   `json:"summary"`
+}
+
+type SubhopWatchDelta struct {
+	Host             string
+	Messages         []string
+	AgyAccountChange bool
+	AgyQuotaDelta    *int
+	CodexAcctChange  bool
+	CodexQuotaDelta  *int
+	Severity         string // "info", "gain", "warn", "crit"
 }
 
 type SubhopReloadSummary struct {
@@ -346,6 +405,23 @@ type subhopStatusOptions struct {
 	connectTimeoutSec int
 }
 
+type subhopWatchOptions struct {
+	interval          time.Duration
+	lowBelowPct       float64
+	noAltScreen       bool
+	hosts             []string
+	concurrency       int
+	connectTimeoutSec int
+}
+
+type subhopStatuslineOptions struct {
+	lowBelowPct       float64
+	asJSON            bool
+	hosts             []string
+	concurrency       int
+	connectTimeoutSec int
+}
+
 type subhopSwitchOptions struct {
 	target            string
 	hosts             []string
@@ -365,13 +441,17 @@ func cmdSubhop(args []string) int {
 	switch args[0] {
 	case "status":
 		return cmdSubhopStatus(args[1:])
+	case "watch":
+		return cmdSubhopWatch(args[1:])
+	case "statusline":
+		return cmdSubhopStatusline(args[1:])
 	case "switch":
 		return cmdSubhopSwitch(args[1:])
 	default:
 		if strings.HasPrefix(args[0], "-") {
 			return cmdSubhopStatus(args)
 		}
-		fmt.Fprintf(os.Stderr, "agy-fleet subhop: unknown subcommand %q (expected status or switch)\n", args[0])
+		fmt.Fprintf(os.Stderr, "agy-fleet subhop: unknown subcommand %q (expected status, watch, statusline, or switch)\n", args[0])
 		return 2
 	}
 }
@@ -386,6 +466,202 @@ func parseSubhopStatusArgs(args []string) (subhopStatusOptions, error) {
 		switch {
 		case a == "--json":
 			opts.asJSON = true
+		case a == "--host":
+			if i+1 >= len(args) {
+				return opts, errors.New("--host requires a value")
+			}
+			opts.hosts = appendSplitHosts(opts.hosts, args[i+1])
+			i++
+		case strings.HasPrefix(a, "--host="):
+			opts.hosts = appendSplitHosts(opts.hosts, strings.TrimPrefix(a, "--host="))
+		case a == "--concurrency":
+			if i+1 >= len(args) {
+				return opts, errors.New("--concurrency requires a value")
+			}
+			v, err := strconv.Atoi(args[i+1])
+			if err != nil || v < 1 {
+				return opts, fmt.Errorf("invalid --concurrency %q", args[i+1])
+			}
+			opts.concurrency = v
+			i++
+		case strings.HasPrefix(a, "--concurrency="):
+			raw := strings.TrimPrefix(a, "--concurrency=")
+			v, err := strconv.Atoi(raw)
+			if err != nil || v < 1 {
+				return opts, fmt.Errorf("invalid --concurrency %q", raw)
+			}
+			opts.concurrency = v
+		case a == "--timeout":
+			if i+1 >= len(args) {
+				return opts, errors.New("--timeout requires a value")
+			}
+			v, err := strconv.Atoi(args[i+1])
+			if err != nil || v < 1 {
+				return opts, fmt.Errorf("invalid --timeout %q", args[i+1])
+			}
+			opts.connectTimeoutSec = v
+			i++
+		case strings.HasPrefix(a, "--timeout="):
+			raw := strings.TrimPrefix(a, "--timeout=")
+			v, err := strconv.Atoi(raw)
+			if err != nil || v < 1 {
+				return opts, fmt.Errorf("invalid --timeout %q", raw)
+			}
+			opts.connectTimeoutSec = v
+		case strings.HasPrefix(a, "-"):
+			return opts, fmt.Errorf("unknown flag %q", a)
+		default:
+			opts.hosts = appendSplitHosts(opts.hosts, a)
+		}
+	}
+	return opts, nil
+}
+
+func parseSubhopWatchArgs(args []string) (subhopWatchOptions, error) {
+	opts := subhopWatchOptions{
+		interval:          defaultSubhopWatchInterval,
+		lowBelowPct:       defaultStatuslineLowBelow,
+		concurrency:       defaultSubhopConcurrency,
+		connectTimeoutSec: defaultSubhopConnectTimeout,
+	}
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case a == "--no-alt-screen":
+			opts.noAltScreen = true
+		case a == "--interval" || a == "-n":
+			if i+1 >= len(args) {
+				return opts, fmt.Errorf("%s requires a duration (e.g. 30s)", a)
+			}
+			d, err := parseWatchInterval(args[i+1])
+			if err != nil {
+				return opts, err
+			}
+			opts.interval = d
+			i++
+		case strings.HasPrefix(a, "--interval="):
+			d, err := parseWatchInterval(strings.TrimPrefix(a, "--interval="))
+			if err != nil {
+				return opts, err
+			}
+			opts.interval = d
+		case strings.HasPrefix(a, "-n="):
+			d, err := parseWatchInterval(strings.TrimPrefix(a, "-n="))
+			if err != nil {
+				return opts, err
+			}
+			opts.interval = d
+		case a == "--low-below":
+			if i+1 >= len(args) {
+				return opts, errors.New("--low-below requires a percentage value (e.g. 20 or 20%)")
+			}
+			pct, err := parsePercentFlag(args[i+1])
+			if err != nil {
+				return opts, fmt.Errorf("invalid --low-below %q: %w", args[i+1], err)
+			}
+			opts.lowBelowPct = pct
+			i++
+		case strings.HasPrefix(a, "--low-below="):
+			raw := strings.TrimPrefix(a, "--low-below=")
+			pct, err := parsePercentFlag(raw)
+			if err != nil {
+				return opts, fmt.Errorf("invalid --low-below %q: %w", raw, err)
+			}
+			opts.lowBelowPct = pct
+		case a == "--host":
+			if i+1 >= len(args) {
+				return opts, errors.New("--host requires a value")
+			}
+			opts.hosts = appendSplitHosts(opts.hosts, args[i+1])
+			i++
+		case strings.HasPrefix(a, "--host="):
+			opts.hosts = appendSplitHosts(opts.hosts, strings.TrimPrefix(a, "--host="))
+		case a == "--concurrency":
+			if i+1 >= len(args) {
+				return opts, errors.New("--concurrency requires a value")
+			}
+			v, err := strconv.Atoi(args[i+1])
+			if err != nil || v < 1 {
+				return opts, fmt.Errorf("invalid --concurrency %q", args[i+1])
+			}
+			opts.concurrency = v
+			i++
+		case strings.HasPrefix(a, "--concurrency="):
+			raw := strings.TrimPrefix(a, "--concurrency=")
+			v, err := strconv.Atoi(raw)
+			if err != nil || v < 1 {
+				return opts, fmt.Errorf("invalid --concurrency %q", raw)
+			}
+			opts.concurrency = v
+		case a == "--timeout":
+			if i+1 >= len(args) {
+				return opts, errors.New("--timeout requires a value")
+			}
+			v, err := strconv.Atoi(args[i+1])
+			if err != nil || v < 1 {
+				return opts, fmt.Errorf("invalid --timeout %q", args[i+1])
+			}
+			opts.connectTimeoutSec = v
+			i++
+		case strings.HasPrefix(a, "--timeout="):
+			raw := strings.TrimPrefix(a, "--timeout=")
+			v, err := strconv.Atoi(raw)
+			if err != nil || v < 1 {
+				return opts, fmt.Errorf("invalid --timeout %q", raw)
+			}
+			opts.connectTimeoutSec = v
+		case strings.HasPrefix(a, "-"):
+			return opts, fmt.Errorf("unknown flag %q", a)
+		default:
+			opts.hosts = appendSplitHosts(opts.hosts, a)
+		}
+	}
+	return opts, nil
+}
+
+func parseWatchInterval(raw string) (time.Duration, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, errors.New("invalid --interval: empty duration")
+	}
+	d, err := time.ParseDuration(s)
+	if err != nil {
+		return 0, fmt.Errorf("invalid --interval %q: %w", raw, err)
+	}
+	if d < minSubhopWatchInterval {
+		return 0, fmt.Errorf("invalid --interval %q: minimum interval is %s (read-only cache-respecting floor)", raw, minSubhopWatchInterval)
+	}
+	return d, nil
+}
+
+func parseSubhopStatuslineArgs(args []string) (subhopStatuslineOptions, error) {
+	opts := subhopStatuslineOptions{
+		lowBelowPct:       defaultStatuslineLowBelow,
+		concurrency:       defaultSubhopConcurrency,
+		connectTimeoutSec: defaultSubhopConnectTimeout,
+	}
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case a == "--json":
+			opts.asJSON = true
+		case a == "--low-below":
+			if i+1 >= len(args) {
+				return opts, errors.New("--low-below requires a percentage value (e.g. 20 or 20%)")
+			}
+			pct, err := parsePercentFlag(args[i+1])
+			if err != nil {
+				return opts, fmt.Errorf("invalid --low-below %q: %w", args[i+1], err)
+			}
+			opts.lowBelowPct = pct
+			i++
+		case strings.HasPrefix(a, "--low-below="):
+			raw := strings.TrimPrefix(a, "--low-below=")
+			pct, err := parsePercentFlag(raw)
+			if err != nil {
+				return opts, fmt.Errorf("invalid --low-below %q: %w", raw, err)
+			}
+			opts.lowBelowPct = pct
 		case a == "--host":
 			if i+1 >= len(args) {
 				return opts, errors.New("--host requires a value")
@@ -458,6 +734,8 @@ func parseSubhopSwitchArgs(args []string) (subhopSwitchOptions, error) {
 			opts.allHosts = true
 		case a == "--claude":
 			return opts, refuseNonAgyProvider("claude")
+		case a == "--codex":
+			return opts, refuseNonAgyProvider("codex")
 		case a == "--provider" || a == "-p":
 			if i+1 >= len(args) {
 				return opts, fmt.Errorf("%s requires a value", a)
@@ -575,7 +853,7 @@ func parsePercentFlag(raw string) (float64, error) {
 
 func refuseNonAgyProvider(provider string) error {
 	return fmt.Errorf(
-		"agy-fleet subhop switch is AGY-ONLY: refusing provider %q (Claude Anthropic refresh tokens are single-use and must never be switched or cloned across machines via fleet automation)",
+		"agy-fleet subhop switch is AGY-ONLY: refusing provider %q (Claude and Codex refresh tokens are single-use and must never be switched or cloned across machines via fleet automation)",
 		provider,
 	)
 }
@@ -656,6 +934,69 @@ func cmdSubhopStatus(args []string) int {
 	return 0
 }
 
+func cmdSubhopWatch(args []string) int {
+	opts, err := parseSubhopWatchArgs(args)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "agy-fleet subhop watch: %v\n", err)
+		return 2
+	}
+	hs := resolveSubhopHosts(opts.hosts)
+	runner := sshSubhopRunner{
+		connectTimeoutSec: opts.connectTimeoutSec,
+		cmdTimeout:        defaultSubhopCmdTimeout,
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	tty := isTTY(os.Stdout)
+	cfg := subhopWatchConfig{
+		runner:       runner,
+		hosts:        hs,
+		opts:         opts,
+		out:          os.Stdout,
+		useAltScreen: tty && !opts.noAltScreen,
+		useColor:     tty && os.Getenv("NO_COLOR") == "",
+		now:          time.Now,
+		waitTick:     waitForWatchTick,
+	}
+	if err := runSubhopWatch(ctx, cfg); err != nil {
+		fmt.Fprintf(os.Stderr, "agy-fleet subhop watch: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+func cmdSubhopStatusline(args []string) int {
+	opts, err := parseSubhopStatuslineArgs(args)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "agy-fleet subhop statusline: %v\n", err)
+		return 2
+	}
+	hs := resolveSubhopHosts(opts.hosts)
+	runner := sshSubhopRunner{
+		connectTimeoutSec: opts.connectTimeoutSec,
+		cmdTimeout:        defaultSubhopCmdTimeout,
+	}
+	report := querySubhopFleet(context.Background(), runner, hs, opts.concurrency, time.Now().UTC())
+	summary := summarizeSubhopStatusline(report, opts.lowBelowPct)
+
+	if opts.asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(summary); err != nil {
+			fmt.Fprintf(os.Stderr, "agy-fleet subhop statusline: encode json: %v\n", err)
+			return 1
+		}
+	} else {
+		fmt.Fprintln(os.Stdout, summary.Summary)
+	}
+	if !summary.OK {
+		return 1
+	}
+	return 0
+}
+
 func cmdSubhopSwitch(args []string) int {
 	opts, err := parseSubhopSwitchArgs(args)
 	if err != nil {
@@ -710,7 +1051,7 @@ func querySubhopFleet(ctx context.Context, runner subhopRunner, hs []string, con
 
 	allOK := len(results) > 0
 	for _, r := range results {
-		if !r.Reachable || !r.SubhopPresent || r.Error != "" || (r.Doctor.Available && r.Doctor.Fail > 0) {
+		if !isHostSubhopOK(r) {
 			allOK = false
 			break
 		}
@@ -719,6 +1060,357 @@ func querySubhopFleet(ctx context.Context, runner subhopRunner, hs []string, con
 		GeneratedAt: now.UTC().Format(time.RFC3339),
 		Hosts:       results,
 		OK:          allOK,
+	}
+}
+
+func isHostSubhopOK(r HostSubhopStatus) bool {
+	return r.Reachable && r.SubhopPresent && r.Error == "" && (!r.Doctor.Available || r.Doctor.Fail == 0)
+}
+
+type subhopWatchConfig struct {
+	runner       subhopRunner
+	hosts        []string
+	opts         subhopWatchOptions
+	out          io.Writer
+	useAltScreen bool
+	useColor     bool
+	now          func() time.Time
+	waitTick     func(ctx context.Context, d time.Duration) bool
+}
+
+func waitForWatchTick(ctx context.Context, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+func runSubhopWatch(ctx context.Context, cfg subhopWatchConfig) error {
+	if cfg.opts.interval < minSubhopWatchInterval {
+		return fmt.Errorf("interval %s is below minimum %s", cfg.opts.interval, minSubhopWatchInterval)
+	}
+	if cfg.now == nil {
+		cfg.now = time.Now
+	}
+	if cfg.waitTick == nil {
+		cfg.waitTick = waitForWatchTick
+	}
+	if cfg.useAltScreen {
+		// Enter alternate screen buffer and hide cursor; always restore on exit.
+		_, _ = io.WriteString(cfg.out, "\x1b[?1049h\x1b[?25l")
+		defer func() {
+			_, _ = io.WriteString(cfg.out, "\x1b[?25h\x1b[?1049l")
+		}()
+	}
+
+	var prev *SubhopFleetStatus
+	var prevAt time.Time
+	var lastDeltas []SubhopWatchDelta
+	var lastChangeAt time.Time
+
+	for frame := 0; ; frame++ {
+		if ctx.Err() != nil {
+			return nil
+		}
+		now := cfg.now()
+		report := querySubhopFleet(ctx, cfg.runner, cfg.hosts, cfg.opts.concurrency, now.UTC())
+		if ctx.Err() != nil {
+			return nil
+		}
+
+		var deltas []SubhopWatchDelta
+		if prev != nil {
+			deltas = diffSubhopFleet(*prev, report)
+			if len(deltas) > 0 {
+				lastDeltas = deltas
+				lastChangeAt = now
+			}
+		}
+
+		var buf bytes.Buffer
+		if cfg.useAltScreen {
+			buf.WriteString("\x1b[H\x1b[2J")
+		} else if frame > 0 {
+			buf.WriteString("\n")
+		}
+		renderSubhopWatchFrame(&buf, watchFrameInput{
+			report:       report,
+			now:          now,
+			prevAt:       prevAt,
+			interval:     cfg.opts.interval,
+			lowBelowPct:  cfg.opts.lowBelowPct,
+			deltas:       deltas,
+			lastDeltas:   lastDeltas,
+			lastChangeAt: lastChangeAt,
+			hasPrev:      prev != nil,
+			useColor:     cfg.useColor,
+		})
+		if _, err := cfg.out.Write(buf.Bytes()); err != nil {
+			return err
+		}
+
+		snapshot := report
+		prev = &snapshot
+		prevAt = now
+
+		if !cfg.waitTick(ctx, cfg.opts.interval) {
+			return nil
+		}
+	}
+}
+
+func summarizeSubhopStatusline(report SubhopFleetStatus, lowBelowPct float64) SubhopStatuslineSummary {
+	s := SubhopStatuslineSummary{
+		GeneratedAt: report.GeneratedAt,
+		OK:          report.OK,
+		HostsTotal:  len(report.Hosts),
+		LowBelowPct: lowBelowPct,
+	}
+
+	for _, h := range report.Hosts {
+		if isHostSubhopOK(h) {
+			s.HostsOK++
+		}
+		if !h.Reachable {
+			s.Unreachable = append(s.Unreachable, h.Host)
+			continue
+		}
+		if !h.SubhopPresent {
+			continue
+		}
+		if h.Claude.LoggedIn {
+			s.ClaudeLoggedIn++
+		}
+		if h.Codex.LoggedIn {
+			s.CodexLoggedIn++
+			if h.Codex.BindingRemainingPct != nil {
+				v := *h.Codex.BindingRemainingPct
+				if s.MinCodexPct == nil || v < *s.MinCodexPct {
+					cp := v
+					s.MinCodexPct = &cp
+					s.MinCodexHost = h.Host
+				}
+				if v < lowBelowPct {
+					s.LowCodexHosts++
+				}
+			}
+		}
+		if h.Agy.LoggedIn && h.Agy.BindingRemainingPct != nil {
+			v := *h.Agy.BindingRemainingPct
+			if s.MinAgyPct == nil || v < *s.MinAgyPct {
+				cp := v
+				s.MinAgyPct = &cp
+				s.MinAgyHost = h.Host
+			}
+			if v < lowBelowPct {
+				s.LowAgyHosts++
+				s.LowAgyNames = append(s.LowAgyNames, h.Host)
+			}
+		}
+		if h.Panes.Available {
+			s.TotalPanes += h.Panes.Total
+			s.IdlePanes += h.Panes.Idle
+			s.BusyPanes += h.Panes.Busy
+		}
+		if h.Doctor.Available {
+			s.DoctorWarns += h.Doctor.Warn
+			s.DoctorFails += h.Doctor.Fail
+		}
+	}
+
+	s.Summary = formatSubhopStatusline(s)
+	return s
+}
+
+func formatSubhopStatusline(s SubhopStatuslineSummary) string {
+	hostPart := fmt.Sprintf("fleet: %d/%d ok", s.HostsOK, s.HostsTotal)
+	if s.HostsOK < s.HostsTotal {
+		var issues []string
+		if len(s.Unreachable) > 0 {
+			issues = append(issues, fmt.Sprintf("%d down", len(s.Unreachable)))
+		}
+		if s.DoctorFails > 0 {
+			issues = append(issues, fmt.Sprintf("%d fail", s.DoctorFails))
+		}
+		if len(issues) > 0 {
+			hostPart += " (" + strings.Join(issues, ", ") + ")"
+		}
+	}
+
+	agyPart := "min agy n/a"
+	if s.MinAgyPct != nil {
+		if s.LowAgyHosts > 0 {
+			agyPart = fmt.Sprintf("min agy %.0f%% (%d low)", *s.MinAgyPct, s.LowAgyHosts)
+		} else {
+			agyPart = fmt.Sprintf("min agy %.0f%%", *s.MinAgyPct)
+		}
+	}
+
+	parts := []string{hostPart, agyPart}
+	if s.MinCodexPct != nil {
+		if s.LowCodexHosts > 0 {
+			parts = append(parts, fmt.Sprintf("codex %.0f%% (%d low)", *s.MinCodexPct, s.LowCodexHosts))
+		} else {
+			parts = append(parts, fmt.Sprintf("codex %.0f%%", *s.MinCodexPct))
+		}
+	}
+
+	paneUnit := "panes"
+	if s.TotalPanes == 1 {
+		paneUnit = "pane"
+	}
+	parts = append(parts, fmt.Sprintf("%d %s", s.TotalPanes, paneUnit))
+	return strings.Join(parts, " \u00b7 ")
+}
+
+func diffSubhopFleet(prev, cur SubhopFleetStatus) []SubhopWatchDelta {
+	prevByHost := make(map[string]HostSubhopStatus, len(prev.Hosts))
+	for _, h := range prev.Hosts {
+		prevByHost[h.Host] = h
+	}
+
+	var deltas []SubhopWatchDelta
+	for _, curH := range cur.Hosts {
+		prevH, ok := prevByHost[curH.Host]
+		if !ok {
+			continue
+		}
+		d := SubhopWatchDelta{Host: curH.Host, Severity: "info"}
+		bumpSeverity := func(lvl string) {
+			rank := map[string]int{"info": 0, "gain": 1, "warn": 2, "crit": 3}
+			if rank[lvl] > rank[d.Severity] {
+				d.Severity = lvl
+			}
+		}
+
+		if prevH.Reachable != curH.Reachable {
+			if curH.Reachable {
+				d.Messages = append(d.Messages, "back online")
+				bumpSeverity("gain")
+			} else {
+				d.Messages = append(d.Messages, "unreachable")
+				bumpSeverity("crit")
+			}
+		}
+		if curH.Reachable && prevH.Reachable {
+			if prevH.SubhopPresent != curH.SubhopPresent {
+				if curH.SubhopPresent {
+					d.Messages = append(d.Messages, "subhop installed")
+					bumpSeverity("gain")
+				} else {
+					d.Messages = append(d.Messages, "subhop missing")
+					bumpSeverity("crit")
+				}
+			}
+			if prevH.SubhopPresent && curH.SubhopPresent {
+				if prevH.SubhopVersion != curH.SubhopVersion {
+					d.Messages = append(d.Messages, fmt.Sprintf("version %s -> %s", emptyDash(prevH.SubhopVersion), emptyDash(curH.SubhopVersion)))
+					bumpSeverity("info")
+				}
+
+				prevAgy := providerIdentity(prevH.Agy.LoggedIn, prevH.Agy.Email, prevH.Agy.AccountID)
+				curAgy := providerIdentity(curH.Agy.LoggedIn, curH.Agy.Email, curH.Agy.AccountID)
+				if prevAgy != curAgy {
+					d.AgyAccountChange = true
+					d.Messages = append(d.Messages, fmt.Sprintf("agy account %s -> %s", prevAgy, curAgy))
+					bumpSeverity("warn")
+				}
+				if msg, delta, changed := diffQuotaPct("agy", prevH.Agy.BindingRemainingPct, curH.Agy.BindingRemainingPct); changed {
+					d.AgyQuotaDelta = delta
+					d.Messages = append(d.Messages, msg)
+					if delta != nil && *delta > 0 {
+						bumpSeverity("gain")
+					} else {
+						bumpSeverity("warn")
+					}
+				}
+
+				prevClaude := providerIdentity(prevH.Claude.LoggedIn, prevH.Claude.Email, prevH.Claude.AccountID)
+				curClaude := providerIdentity(curH.Claude.LoggedIn, curH.Claude.Email, curH.Claude.AccountID)
+				if prevClaude != curClaude {
+					d.Messages = append(d.Messages, fmt.Sprintf("claude account %s -> %s", prevClaude, curClaude))
+					bumpSeverity("warn")
+				} else if curH.Claude.LoggedIn && prevH.Claude.Status != curH.Claude.Status {
+					d.Messages = append(d.Messages, fmt.Sprintf("claude status %s -> %s", prevH.Claude.Status, curH.Claude.Status))
+					if curH.Claude.Status == "fail" {
+						bumpSeverity("crit")
+					} else {
+						bumpSeverity("warn")
+					}
+				}
+
+				prevCodex := providerIdentity(prevH.Codex.LoggedIn, prevH.Codex.Email, prevH.Codex.AccountID)
+				curCodex := providerIdentity(curH.Codex.LoggedIn, curH.Codex.Email, curH.Codex.AccountID)
+				if prevCodex != curCodex {
+					d.CodexAcctChange = true
+					d.Messages = append(d.Messages, fmt.Sprintf("codex account %s -> %s", prevCodex, curCodex))
+					bumpSeverity("warn")
+				}
+				if msg, delta, changed := diffQuotaPct("codex", prevH.Codex.BindingRemainingPct, curH.Codex.BindingRemainingPct); changed {
+					d.CodexQuotaDelta = delta
+					d.Messages = append(d.Messages, msg)
+					if delta != nil && *delta > 0 {
+						bumpSeverity("gain")
+					} else {
+						bumpSeverity("warn")
+					}
+				}
+
+				if prevH.Doctor.Available && curH.Doctor.Available && prevH.Doctor.Fail != curH.Doctor.Fail {
+					d.Messages = append(d.Messages, fmt.Sprintf("doctor fail %d -> %d", prevH.Doctor.Fail, curH.Doctor.Fail))
+					if curH.Doctor.Fail > prevH.Doctor.Fail {
+						bumpSeverity("crit")
+					} else {
+						bumpSeverity("gain")
+					}
+				}
+			}
+		}
+
+		if len(d.Messages) > 0 {
+			deltas = append(deltas, d)
+		}
+	}
+	return deltas
+}
+
+func providerIdentity(loggedIn bool, email, accountID string) string {
+	if !loggedIn {
+		return "(not logged in)"
+	}
+	if email != "" {
+		return email
+	}
+	return emptyDash(accountID)
+}
+
+func roundPctPtr(p *float64) (int, bool) {
+	if p == nil {
+		return 0, false
+	}
+	return int(math.Round(*p)), true
+}
+
+func diffQuotaPct(label string, prev, cur *float64) (string, *int, bool) {
+	pv, pok := roundPctPtr(prev)
+	cv, cok := roundPctPtr(cur)
+	switch {
+	case !pok && !cok:
+		return "", nil, false
+	case pok && cok:
+		if pv == cv {
+			return "", nil, false
+		}
+		delta := cv - pv
+		return fmt.Sprintf("%s %d%% -> %d%% (%+d%%)", label, pv, cv, delta), &delta, true
+	case !pok && cok:
+		return fmt.Sprintf("%s ?%% -> %d%%", label, cv), nil, true
+	default:
+		return fmt.Sprintf("%s %d%% -> ?%%", label, pv), nil, true
 	}
 }
 
@@ -1004,6 +1696,9 @@ func parseProbeOutput(host string, res hostCommandResult, now time.Time) HostSub
 		Claude: SubhopClaudeStatus{
 			Status: "unknown",
 		},
+		Codex: SubhopCodexStatus{
+			Status: "unknown",
+		},
 	}
 
 	if res.Err != nil && !strings.Contains(res.Stdout, secMeta) {
@@ -1045,6 +1740,11 @@ func parseProbeOutput(host string, res hostCommandResult, now time.Time) HostSub
 					st.Claude.Email = p.Email
 					st.Claude.AccountID = p.AccountID
 					st.Claude.Plan = p.Plan
+				case "codex":
+					st.Codex.LoggedIn = p.LoggedIn
+					st.Codex.Email = p.Email
+					st.Codex.AccountID = p.AccountID
+					st.Codex.Plan = p.Plan
 				}
 			}
 		} else if st.Error == "" {
@@ -1080,7 +1780,35 @@ func parseProbeOutput(host string, res hostCommandResult, now time.Time) HostSub
 		}
 	}
 
-	// 4. doctor
+	// 4. list --provider codex (read-only, cache-respecting)
+	if sec, ok := sections["list_codex"]; ok {
+		var l rawSubhopList
+		if err := decodeJSONFragment(sec.body, &l); err == nil {
+			st.CodexAccounts = summarizeAgyAccounts(l)
+			st.Codex.TotalAccounts = len(st.CodexAccounts)
+			for _, acct := range st.CodexAccounts {
+				if acct.Active || (st.Codex.AccountID != "" && acct.ID == st.Codex.AccountID) {
+					st.Codex.LoggedIn = true
+					if st.Codex.Email == "" {
+						st.Codex.Email = acct.Email
+					}
+					if st.Codex.AccountID == "" {
+						st.Codex.AccountID = acct.ID
+					}
+					st.Codex.BindingRemainingPct = acct.BindingRemainingPct
+					st.Codex.LimitingGroup = acct.LimitingGroup
+					st.Codex.ResetAt = acct.ResetAt
+					st.Codex.ResetIn = formatResetCountdown(acct.ResetAt, now)
+					st.Codex.QuotaError = acct.QuotaError
+					break
+				}
+			}
+		} else if st.Codex.LoggedIn && st.Codex.QuotaError == "" {
+			st.Codex.QuotaError = fmt.Sprintf("list parse: %v", err)
+		}
+	}
+
+	// 5. doctor
 	if sec, ok := sections["doctor"]; ok {
 		var d rawSubhopDoctor
 		if err := decodeJSONFragment(sec.body, &d); err == nil {
@@ -1089,6 +1817,7 @@ func parseProbeOutput(host string, res hostCommandResult, now time.Time) HostSub
 			st.Doctor.Warn = d.Summary.Warn
 			st.Doctor.Fail = d.Summary.Fail
 			var claudeWarn, claudeFail bool
+			var codexWarn, codexFail bool
 			for _, c := range d.Checks {
 				status := strings.ToLower(c.Status)
 				switch status {
@@ -1097,41 +1826,34 @@ func parseProbeOutput(host string, res hostCommandResult, now time.Time) HostSub
 					if strings.HasPrefix(c.Name, "claude.") {
 						claudeWarn = true
 						st.Claude.Issues = append(st.Claude.Issues, c.Name)
+					} else if strings.HasPrefix(c.Name, "codex.") {
+						codexWarn = true
+						st.Codex.Issues = append(st.Codex.Issues, c.Name)
 					}
 				case "fail":
 					st.Doctor.Failures = append(st.Doctor.Failures, c.Name)
 					if strings.HasPrefix(c.Name, "claude.") {
 						claudeFail = true
 						st.Claude.Issues = append(st.Claude.Issues, c.Name)
+					} else if strings.HasPrefix(c.Name, "codex.") {
+						codexFail = true
+						st.Codex.Issues = append(st.Codex.Issues, c.Name)
 					}
 				}
 			}
-			if !st.Claude.LoggedIn {
-				st.Claude.Status = "not logged in"
-			} else if claudeFail {
-				st.Claude.Status = "fail"
-			} else if claudeWarn {
-				st.Claude.Status = "warn"
-			} else {
-				st.Claude.Status = "ok"
-			}
+			st.Claude.Status = resolveProviderDoctorStatus(st.Claude.LoggedIn, claudeWarn, claudeFail)
+			st.Codex.Status = resolveProviderDoctorStatus(st.Codex.LoggedIn, codexWarn, codexFail)
 		} else {
 			st.Doctor.Error = fmt.Sprintf("doctor parse: %v", err)
-			if !st.Claude.LoggedIn {
-				st.Claude.Status = "not logged in"
-			} else {
-				st.Claude.Status = "logged-in"
-			}
+			st.Claude.Status = fallbackProviderDoctorStatus(st.Claude.LoggedIn)
+			st.Codex.Status = fallbackProviderDoctorStatus(st.Codex.LoggedIn)
 		}
 	} else {
-		if !st.Claude.LoggedIn {
-			st.Claude.Status = "not logged in"
-		} else {
-			st.Claude.Status = "logged-in"
-		}
+		st.Claude.Status = fallbackProviderDoctorStatus(st.Claude.LoggedIn)
+		st.Codex.Status = fallbackProviderDoctorStatus(st.Codex.LoggedIn)
 	}
 
-	// 5. reload --dry-run
+	// 6. reload --dry-run
 	if sec, ok := sections["reload"]; ok {
 		var r rawSubhopReload
 		if err := decodeJSONFragment(sec.body, &r); err == nil {
@@ -1533,27 +2255,63 @@ func summarizeCmdError(label string, res hostCommandResult) string {
 
 // ---- Pure Table Rendering --------------------------------------------------
 
+func resolveProviderDoctorStatus(loggedIn, warn, fail bool) string {
+	if !loggedIn {
+		return "not logged in"
+	}
+	if fail {
+		return "fail"
+	}
+	if warn {
+		return "warn"
+	}
+	return "ok"
+}
+
+func fallbackProviderDoctorStatus(loggedIn bool) string {
+	if !loggedIn {
+		return "not logged in"
+	}
+	return "logged-in"
+}
+
 func renderSubhopStatusTable(w io.Writer, report SubhopFleetStatus) {
+	renderSubhopStatusTableWithDeltas(w, report, nil)
+}
+
+func renderSubhopStatusTableWithDeltas(w io.Writer, report SubhopFleetStatus, deltas map[string]SubhopWatchDelta) {
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, "HOST\tSUBHOP\tACTIVE AGY\tACTIVE CLAUDE (RO)\tAGY PANES (I/B/T)\tDOCTOR (OK/W/F)")
+	fmt.Fprintln(tw, "HOST\tSUBHOP\tACTIVE AGY\tACTIVE CLAUDE (RO)\tACTIVE CODEX (RO)\tAGY PANES (I/B/T)\tDOCTOR (OK/W/F)")
 	var notes []string
 	for _, h := range report.Hosts {
+		delta, hasDelta := deltas[h.Host]
+		hostLabel := h.Host
+		if hasDelta {
+			hostLabel = "* " + h.Host
+		}
 		if !h.Reachable {
-			fmt.Fprintf(tw, "%s\t-\t(unreachable)\t-\t-\t-\n", h.Host)
+			fmt.Fprintf(tw, "%s\t-\t(unreachable)\t-\t-\t-\t-\n", hostLabel)
 			notes = append(notes, fmt.Sprintf("%s: unreachable (%s)", h.Host, emptyDash(h.Error)))
 			continue
 		}
 		if !h.SubhopPresent {
-			fmt.Fprintf(tw, "%s\tmissing\t-\t-\t-\t-\n", h.Host)
+			fmt.Fprintf(tw, "%s\tmissing\t-\t-\t-\t-\t-\n", hostLabel)
 			notes = append(notes, fmt.Sprintf("%s: subhop binary missing", h.Host))
 			continue
 		}
 		ver := emptyDash(h.SubhopVersion)
 		agyCell := formatAgyCell(h.Agy)
+		if hasDelta {
+			agyCell = appendCellDelta(agyCell, delta.AgyAccountChange, delta.AgyQuotaDelta)
+		}
 		claudeCell := formatClaudeCell(h.Claude)
+		codexCell := formatCodexCell(h.Codex)
+		if hasDelta {
+			codexCell = appendCellDelta(codexCell, delta.CodexAcctChange, delta.CodexQuotaDelta)
+		}
 		panesCell := formatPanesCell(h.Panes)
 		docCell := formatDoctorCell(h.Doctor)
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", h.Host, ver, agyCell, claudeCell, panesCell, docCell)
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", hostLabel, ver, agyCell, claudeCell, codexCell, panesCell, docCell)
 
 		if h.Error != "" {
 			notes = append(notes, fmt.Sprintf("%s: error: %s", h.Host, h.Error))
@@ -1573,6 +2331,88 @@ func renderSubhopStatusTable(w io.Writer, report SubhopFleetStatus) {
 		for _, n := range notes {
 			fmt.Fprintf(w, "  - %s\n", n)
 		}
+	}
+}
+
+func appendCellDelta(cell string, acctChanged bool, quotaDelta *int) string {
+	var tags []string
+	if acctChanged {
+		tags = append(tags, "acct!")
+	}
+	if quotaDelta != nil {
+		tags = append(tags, fmt.Sprintf("%+d%%", *quotaDelta))
+	}
+	if len(tags) == 0 {
+		return cell
+	}
+	return fmt.Sprintf("%s [%s]", cell, strings.Join(tags, " "))
+}
+
+type watchFrameInput struct {
+	report       SubhopFleetStatus
+	now          time.Time
+	prevAt       time.Time
+	interval     time.Duration
+	lowBelowPct  float64
+	deltas       []SubhopWatchDelta
+	lastDeltas   []SubhopWatchDelta
+	lastChangeAt time.Time
+	hasPrev      bool
+	useColor     bool
+}
+
+func renderSubhopWatchFrame(w io.Writer, in watchFrameInput) {
+	ts := in.now.Format("2006-01-02 15:04:05 MST")
+	header := fmt.Sprintf("agy-fleet subhop watch  |  %s  |  every %s  |  read-only (cache)  |  Ctrl-C to quit", ts, in.interval)
+	if in.useColor {
+		fmt.Fprintf(w, "\x1b[1m%s\x1b[0m\n", header)
+	} else {
+		fmt.Fprintln(w, header)
+	}
+
+	summary := summarizeSubhopStatusline(in.report, in.lowBelowPct)
+	fmt.Fprintln(w, summary.Summary)
+	fmt.Fprintln(w)
+
+	deltaMap := make(map[string]SubhopWatchDelta, len(in.deltas))
+	for _, d := range in.deltas {
+		deltaMap[d.Host] = d
+	}
+	renderSubhopStatusTableWithDeltas(w, in.report, deltaMap)
+
+	if len(in.deltas) > 0 {
+		fmt.Fprintln(w)
+		fmt.Fprintf(w, "CHANGES SINCE %s (%d):\n", in.prevAt.Format("15:04:05"), len(in.deltas))
+		for _, d := range in.deltas {
+			line := fmt.Sprintf("  * %s: %s", d.Host, strings.Join(d.Messages, "; "))
+			fmt.Fprintln(w, colorizeWatchDelta(line, d.Severity, in.useColor))
+		}
+	} else if in.hasPrev {
+		fmt.Fprintln(w)
+		if len(in.lastDeltas) > 0 {
+			fmt.Fprintf(w, "CHANGES SINCE %s: none (last change at %s):\n", in.prevAt.Format("15:04:05"), in.lastChangeAt.Format("15:04:05"))
+			for _, d := range in.lastDeltas {
+				fmt.Fprintf(w, "  - %s: %s\n", d.Host, strings.Join(d.Messages, "; "))
+			}
+		} else {
+			fmt.Fprintf(w, "CHANGES SINCE %s: none\n", in.prevAt.Format("15:04:05"))
+		}
+	}
+}
+
+func colorizeWatchDelta(line, severity string, useColor bool) string {
+	if !useColor {
+		return line
+	}
+	switch severity {
+	case "crit":
+		return "\x1b[31m" + line + "\x1b[0m"
+	case "warn":
+		return "\x1b[33m" + line + "\x1b[0m"
+	case "gain":
+		return "\x1b[32m" + line + "\x1b[0m"
+	default:
+		return "\x1b[36m" + line + "\x1b[0m"
 	}
 }
 
@@ -1609,6 +2449,30 @@ func formatClaudeCell(c SubhopClaudeStatus) string {
 		return name
 	}
 	return fmt.Sprintf("%s (%s)", name, c.Status)
+}
+
+func formatCodexCell(c SubhopCodexStatus) string {
+	if !c.LoggedIn {
+		return "(not logged in)"
+	}
+	name := c.Email
+	if name == "" {
+		name = emptyDash(c.AccountID)
+	}
+	if c.BindingRemainingPct == nil {
+		if c.QuotaError != "" {
+			return fmt.Sprintf("%s (quota err)", name)
+		}
+		if c.Status != "" && c.Status != "unknown" {
+			return fmt.Sprintf("%s (%s)", name, c.Status)
+		}
+		return fmt.Sprintf("%s (?%%)", name)
+	}
+	pct := fmt.Sprintf("%.0f%%", *c.BindingRemainingPct)
+	if c.ResetIn != "" {
+		return fmt.Sprintf("%s (%s, %s)", name, pct, c.ResetIn)
+	}
+	return fmt.Sprintf("%s (%s)", name, pct)
 }
 
 func formatPanesCell(p SubhopPanesStatus) string {
