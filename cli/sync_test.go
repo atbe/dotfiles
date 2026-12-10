@@ -340,20 +340,48 @@ func TestRunAgentGuardSelfHealBuildsAndInstallsHooks(t *testing.T) {
 	}
 }
 
-func TestBuildAgyFleetBinariesAtomic(t *testing.T) {
-	repo, err := filepath.Abs("..")
-	if err != nil {
-		t.Fatalf("resolve repo: %v", err)
-	}
+func TestCleanupLegacyAgyFleetIdempotent(t *testing.T) {
 	home := t.TempDir()
-	if err := buildAgyFleetBinaries(repo, home); err != nil {
-		t.Fatalf("buildAgyFleetBinaries: %v", err)
+	binDir := filepath.Join(home, ".local", "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
 	}
 	for _, name := range []string{"agy-fleet", "agy-fleet-linux-amd64", "agy-fleet-linux-arm64"} {
-		p := filepath.Join(home, ".local", "bin", name)
-		info, err := os.Stat(p)
-		if err != nil || info.Mode()&0o111 == 0 || info.Size() == 0 {
-			t.Fatalf("expected executable %s, err=%v info=%v", p, err, info)
+		if err := os.WriteFile(filepath.Join(binDir, name), []byte("stub"), 0o755); err != nil {
+			t.Fatal(err)
 		}
+	}
+	unitDir := filepath.Join(home, ".config", "systemd", "user")
+	if err := os.MkdirAll(unitDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(unitDir, "agy-auto-resume.timer"), []byte("[Timer]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(unitDir, "agy-auto-resume.service"), []byte("[Service]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var calls int
+	runner := func(name string, args ...string) error {
+		calls++
+		return nil
+	}
+
+	if !hasLegacyAgyFleetArtifacts(home) {
+		t.Fatalf("expected legacy agy-fleet artifacts to be detected")
+	}
+	if !cleanupLegacyAgyFleetWithRunner(home, runner) {
+		t.Fatalf("expected first cleanup to report cleaned=true")
+	}
+	if hasLegacyAgyFleetArtifacts(home) {
+		t.Fatalf("expected all legacy agy-fleet artifacts removed")
+	}
+	firstCalls := calls
+	if cleanupLegacyAgyFleetWithRunner(home, runner) {
+		t.Fatalf("expected second cleanup to be a clean no-op")
+	}
+	if calls != firstCalls {
+		t.Fatalf("expected zero subprocesses on clean steady state, got %d extra calls", calls-firstCalls)
 	}
 }

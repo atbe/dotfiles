@@ -476,9 +476,9 @@ func gcStaleStopRetryStates(dir string, now time.Time) {
 
 // HandleAgyStop evaluates an AGY Stop hook payload, updates per-conversation
 // retry state under an exclusive flock, sleeps bounded backoff after releasing
-// the lock, and returns the StopDecision. For long quota resets (>12s or
-// unknown duration), it writes a durable quota-wait state file for the host
-// `agy-fleet auto-resume` watcher instead of blocking the Stop hook.
+// the lock, and returns the StopDecision. Transient upstream errors and short
+// quota resets (<=12s) retry inline; long quota resets allow stop so subhop
+// auto can handle account failover without blocking the hook.
 func HandleAgyStop(ctx *EvalContext, in *HookInput, sleepFn func(time.Duration)) StopDecision {
 	if ctx == nil || in == nil {
 		return StopDecision{}
@@ -494,26 +494,14 @@ func HandleAgyStop(ctx *EvalContext, in *HookInput, sleepFn func(time.Duration))
 	var shortQuotaWait time.Duration
 
 	if !retryable {
-		isQuota, kind, group, resetDur, hasReset := ClassifyAgyQuotaError(in.TerminationReason, in.ToolError, in.ModelName)
-		if !isQuota {
+		isQuota, kind, _, resetDur, hasReset := ClassifyAgyQuotaError(in.TerminationReason, in.ToolError, in.ModelName)
+		if !isQuota || !hasReset || resetDur > shortQuotaInlineMaxSec*time.Second {
 			return StopDecision{}
 		}
-		progressStep, progressKnown := ReadTranscriptProgressStep(in.TranscriptPath)
-		if hasReset && resetDur <= shortQuotaInlineMaxSec*time.Second {
-			retryable = true
-			shortQuota = true
-			errClass = kind
-			shortQuotaWait = resetDur + time.Second
-		} else {
-			if scheduleQuotaWait(ctx, in, kind, group, resetDur, hasReset, progressStep, progressKnown) {
-				return StopDecision{
-					Continue: false,
-					Rule:     ruleAgyStopQuotaScheduled,
-					ErrClass: kind,
-				}
-			}
-			return StopDecision{}
-		}
+		retryable = true
+		shortQuota = true
+		errClass = kind
+		shortQuotaWait = resetDur + time.Second
 	}
 
 	progressStep, progressKnown := ReadTranscriptProgressStep(in.TranscriptPath)

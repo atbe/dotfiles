@@ -60,8 +60,8 @@ Steps:
        ~/.codex/AGENTS.md    -> agents/<profile>/AGENTS.md   (codex)
        ~/.gemini/AGENTS.md   -> agents/<profile>/AGENTS.md   (agy)
        ~/.ai-docs            -> agents/<profile>/ai-docs     (progressive docs)
-  4. Runs best-effort post-steps: k9s namespace lock, agy-fleet build,
-     macOS LaunchAgents reload, and git pre-commit hook install.
+  4. Runs best-effort post-steps: k9s namespace lock, subhop/xagent/ws installs,
+     agent-guard & rex-resume builds, macOS LaunchAgents reload, and git pre-commit hook install.
 
 Flags:
   -n, --dry-run                show planned changes without modifying files
@@ -272,6 +272,26 @@ Flags:
   -n, --dry-run      show planned patches without modifying files
       --home DIR     override home directory (defaults to $HOME)`,
 			run: cmdPatchPonytail,
+		},
+		{
+			name:  "parity",
+			args:  "[--json] [--local] [HOST...]",
+			short: "read-only audit of dotfiles, sync daemon, and binaries across hosts",
+			long: `Fans out in parallel across configured hosts (explicit args, $DOTFILES_HOSTS,
+~/.config/dotfiles/hosts, or local) and verifies cross-host parity without
+mutating any host or session.
+
+Checks:
+  - ~/dotfiles branch (main), commit match across hosts, dirty count == 0
+  - dotfiles verify, symlinks, manifest SHA-256 match, sync-daemon, cached key
+  - ~/.local/bin/{dotfiles,agent-guard,rex-resume,subhop,xagent} presence & versions
+  - zero lingering legacy agy-fleet binaries or timer units
+
+Flags:
+      --json     emit structured JSON parity report
+      --local    emit single-host JSON snapshot for this machine (used over SSH)
+      --repo P   dotfiles repository path`,
+			run: cmdParity,
 		},
 		{
 			name:  "hook-check",
@@ -577,8 +597,7 @@ func cmdSetup(args []string) int {
 
 	// 4. Best-effort post steps + git pre-commit hook
 	lockK9s(repo, dryRun, col)
-	buildAgyFleet(repo, home, dryRun, col)
-	installAgyAutoResumeDaemon(home, dryRun, col)
+	cleanupLegacyAgyFleet(home, dryRun, col)
 	installXagent(home, dryRun, col)
 	installSubhop(home, dryRun, col)
 	installWorkspaces(repo, home, dryRun, col)

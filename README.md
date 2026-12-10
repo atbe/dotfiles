@@ -122,33 +122,20 @@ or `subhop upgrade && subhop verify`.
 into `~/.local/bin/agent-guard` for Claude Code, Codex, and AGY (`PreToolUse`,
 `PostToolUse`, and AGY `Stop`): shell-safety AST rules, `git commit`/`gh pr`
 em-dash checks, dirty `git reset --hard` protection, optional policy-driven
-pre-merge gates (`~/.config/agent-guardrails/policy.json`), and bounded
+pre-merge gates (`~/.config/agent-guardrails/policy.json`), and bounded inline
 auto-resume for transient AGY upstream API errors (such as HTTP 404
-`NOT_FOUND: Requested entity was not found`, 5xx, and stream resets) plus
-quota/rate-limit reset scheduling (`quota-wait` handoff to `agy-fleet auto-resume`). Run
-`agent-guard install-hooks`.
+`NOT_FOUND: Requested entity was not found`, 5xx, stream resets, and short
+`<=12s` rate-limit resets). Run `agent-guard install-hooks`.
 
-## agy-fleet
+## Multi-host parity (`dotfiles parity`)
 
-`agy-fleet/` is a small Go CLI for running many `agy` (Antigravity CLI)
-sessions in tmux across machines: sign every machine in to a new Google
-account, finish Slack MCP sign-ins over SSH, check plugins, restart
-sessions back onto their own conversations, audit cross-host parity, and
-inspect or switch `subhop` accounts fleet-wide (`agy-fleet subhop status`
-and AGY-only `agy-fleet subhop switch <email|best> [--host H | --low-below 15%] [--reload] [--dry-run]`),
-and auto-resume quota/rate-limited `agy` sessions once their reset window clears
-(`agy-fleet auto-resume install|status|tick`, backed by a 30s systemd user timer
-or LaunchAgent; disable via `AGY_AUTO_RESUME_DISABLE=1`). `./setup.sh` and `task cli:build`
-build it into `~/.local/bin` (along with Linux amd64/arm64 binaries). Run
-`agy-fleet --help`.
-
-Machines come from `$AGY_FLEET_HOSTS` or `~/.config/agy-fleet/hosts` (one ssh
-host per line, `local` for this machine); host names stay out of this repo.
-`cd agy-fleet && go test ./...` runs it end to end against real tmux and checks
-the recorded traces against TLA+ models with
-[everystate](https://github.com/mattzcarey/everystate); see
-`agy-fleet/spec/README.md`. `agy-fleet/sim/run.sh` runs it over real ssh
-against a simulated two-machine fleet (arm64 and amd64) in Docker.
+`dotfiles parity [--json] [HOST...]` runs a read-only parallel audit across
+hosts configured in `$DOTFILES_HOSTS` or `~/.config/dotfiles/hosts` (defaults
+to `local`): verifies `main` branch and clean git state, `dotfiles verify`
+manifest SHA-256 parity, `sync-daemon` health, installed CLI versions
+(`dotfiles`, `agent-guard`, `rex-resume`, `subhop`, `xagent`), and flags any
+lingering retired binaries. Multi-account switching and live session reload
+are handled directly by `subhop` (`atbe/subhop`).
 
 ## Linux
 

@@ -6,8 +6,6 @@ agents/*
 
 # Local build outputs
 cli/dotfiles
-agy-fleet/agy-fleet
-agy-fleet/agy-fleet-*
 
 # OS / editor noise
 .DS_Store

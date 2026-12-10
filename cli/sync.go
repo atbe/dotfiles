@@ -63,7 +63,7 @@ type SyncResult struct {
 	WtPluginsInstalled   int    `json:"wt_plugins_installed,omitempty"`
 	SubhopInstalled      bool   `json:"subhop_installed,omitempty"`
 	AgentGuardUpdated    bool   `json:"agent_guard_updated,omitempty"`
-	AgyAutoResumeUpdated bool   `json:"agy_auto_resume_updated,omitempty"`
+	LegacyAgyFleetCleaned bool  `json:"legacy_agy_fleet_cleaned,omitempty"`
 	HarnessesChanged     int    `json:"harnesses_changed,omitempty"`
 	PonytailPatched      int    `json:"ponytail_patched,omitempty"`
 	Warning              string `json:"warning,omitempty"`
@@ -275,7 +275,7 @@ func RunSync(opts SyncOptions) (SyncResult, error) {
 				res.WorktrunkInstalled, res.WtPluginsInstalled = runWorktrunkSelfHeal(opts.Repo, home)
 				res.SubhopInstalled = runSubhopSelfHeal(home)
 				res.AgentGuardUpdated = runAgentGuardSelfHeal(opts.Repo, home, res.GitUpdated)
-				res.AgyAutoResumeUpdated = runAgyAutoResumeSelfHeal(opts.Repo, home, res.GitUpdated)
+				res.LegacyAgyFleetCleaned = cleanupLegacyAgyFleetWithRunner(home, nil)
 				res.PonytailPatched = runPonytailSelfHeal(home)
 			}
 		}
@@ -323,7 +323,7 @@ func RunSync(opts SyncOptions) (SyncResult, error) {
 						res.WorktrunkInstalled, res.WtPluginsInstalled = runWorktrunkSelfHeal(opts.Repo, home)
 						res.SubhopInstalled = runSubhopSelfHeal(home)
 						res.AgentGuardUpdated = runAgentGuardSelfHeal(opts.Repo, home, res.GitUpdated)
-						res.AgyAutoResumeUpdated = runAgyAutoResumeSelfHeal(opts.Repo, home, res.GitUpdated)
+						res.LegacyAgyFleetCleaned = cleanupLegacyAgyFleetWithRunner(home, nil)
 						res.PonytailPatched = runPonytailSelfHeal(home)
 					}
 				}
@@ -376,7 +376,7 @@ func RunSync(opts SyncOptions) (SyncResult, error) {
 		res.WorktrunkInstalled, res.WtPluginsInstalled = runWorktrunkSelfHeal(opts.Repo, home)
 		res.SubhopInstalled = runSubhopSelfHeal(home)
 		res.AgentGuardUpdated = runAgentGuardSelfHeal(opts.Repo, home, res.GitUpdated)
-		res.AgyAutoResumeUpdated = runAgyAutoResumeSelfHeal(opts.Repo, home, res.GitUpdated)
+		res.LegacyAgyFleetCleaned = cleanupLegacyAgyFleetWithRunner(home, nil)
 		res.HarnessesChanged = runHarnessesSelfHeal(home)
 		res.PonytailPatched = runPonytailSelfHeal(home)
 	}
@@ -466,37 +466,6 @@ func runAgentGuardSelfHeal(repo, home string, gitUpdated bool) bool {
 	}
 	s := string(out)
 	if strings.Contains(s, " installed ") || strings.Contains(s, " updated ") {
-		updated = true
-	}
-	return updated
-}
-
-func runAgyAutoResumeSelfHeal(repo, home string, gitUpdated bool) bool {
-	updated := false
-	bin := filepath.Join(home, ".local", "bin", "agy-fleet")
-	if (gitUpdated || !fileExists(bin)) && fileExists(filepath.Join(repo, "agy-fleet", "go.mod")) {
-		if err := buildAgyFleetBinaries(repo, home); err == nil {
-			updated = true
-		}
-	}
-	if !fileExists(bin) || !dirExists(filepath.Join(home, ".gemini")) {
-		return updated
-	}
-	var unitPath string
-	switch runtime.GOOS {
-	case "linux":
-		unitPath = filepath.Join(home, ".config", "systemd", "user", "agy-auto-resume.timer")
-	case "darwin":
-		unitPath = filepath.Join(home, "Library", "LaunchAgents", "dev.atbe.agy-auto-resume.plist")
-	default:
-		return updated
-	}
-	if fileExists(unitPath) {
-		return updated
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	if err := exec.CommandContext(ctx, bin, "auto-resume", "install").Run(); err == nil {
 		updated = true
 	}
 	return updated

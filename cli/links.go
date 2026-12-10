@@ -189,100 +189,69 @@ func lockK9s(repo string, dryRun bool, col colors) {
 	}
 }
 
-func buildAgyFleetBinaries(repo, home string) error {
-	fleetDir := filepath.Join(repo, "agy-fleet")
-	if !fileExists(filepath.Join(fleetDir, "go.mod")) {
-		return nil
+// cleanupLegacyAgyFleetWithRunner disables and removes the retired
+// agy-auto-resume daemon unit files and legacy agy-fleet binaries idempotently.
+// Spawns zero subprocesses once cleaned.
+func cleanupLegacyAgyFleetWithRunner(home string, runCmd func(name string, args ...string) error) bool {
+	cleaned := false
+	if runCmd == nil {
+		runCmd = func(name string, args ...string) error {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			return exec.CommandContext(ctx, name, args...).Run()
+		}
 	}
-	goBin, err := exec.LookPath("go")
-	if err != nil {
-		return err
+
+	switch runtime.GOOS {
+	case "linux":
+		unitDir := filepath.Join(home, ".config", "systemd", "user")
+		timerPath := filepath.Join(unitDir, "agy-auto-resume.timer")
+		svcPath := filepath.Join(unitDir, "agy-auto-resume.service")
+		hasTimer := fileExists(timerPath)
+		hasSvc := fileExists(svcPath)
+		if hasTimer || hasSvc {
+			_ = runCmd("systemctl", "--user", "disable", "--now", "agy-auto-resume.timer", "agy-auto-resume.service")
+			if hasTimer && os.Remove(timerPath) == nil {
+				cleaned = true
+			}
+			if hasSvc && os.Remove(svcPath) == nil {
+				cleaned = true
+			}
+			_ = runCmd("systemctl", "--user", "daemon-reload")
+		}
+	case "darwin":
+		plistPath := filepath.Join(home, "Library", "LaunchAgents", "dev.atbe.agy-auto-resume.plist")
+		if fileExists(plistPath) {
+			domain := fmt.Sprintf("gui/%d/dev.atbe.agy-auto-resume", os.Getuid())
+			_ = runCmd("launchctl", "bootout", domain)
+			if os.Remove(plistPath) == nil {
+				cleaned = true
+			}
+		}
 	}
+
 	binDir := filepath.Join(home, ".local", "bin")
-	if err := os.MkdirAll(binDir, 0o755); err != nil {
-		return err
-	}
-
-	buildAtomic := func(goos, goarch, outPath string) error {
-		tmpFile, err := os.CreateTemp(binDir, ".tmp-agy-fleet-*")
-		if err != nil {
-			return err
-		}
-		tmpPath := tmpFile.Name()
-		_ = tmpFile.Close()
-		defer os.Remove(tmpPath)
-
-		cmd := exec.Command(goBin, "build", "-trimpath", "-ldflags=-s -w", "-o", tmpPath, ".")
-		cmd.Dir = fleetDir
-		env := append(os.Environ(), "CGO_ENABLED=0")
-		if goos != "" {
-			env = append(env, "GOOS="+goos)
-		}
-		if goarch != "" {
-			env = append(env, "GOARCH="+goarch)
-		}
-		cmd.Env = env
-		if out, err := cmd.CombinedOutput(); err != nil {
-			return fmt.Errorf("%v: %s", err, strings.TrimSpace(string(out)))
-		}
-		if err := os.Chmod(tmpPath, 0o755); err != nil {
-			return err
-		}
-		return os.Rename(tmpPath, outPath)
-	}
-
-	if err := buildAtomic("", "", filepath.Join(binDir, "agy-fleet")); err != nil {
-		return err
-	}
-	for _, arch := range []string{"amd64", "arm64"} {
-		outPath := filepath.Join(binDir, "agy-fleet-linux-"+arch)
-		if err := buildAtomic("linux", arch, outPath); err != nil {
-			return fmt.Errorf("linux/%s: %w", arch, err)
+	for _, name := range []string{"agy-fleet", "agy-fleet-linux-amd64", "agy-fleet-linux-arm64"} {
+		p := filepath.Join(binDir, name)
+		if _, err := os.Lstat(p); err == nil {
+			if os.Remove(p) == nil {
+				cleaned = true
+			}
 		}
 	}
-	return nil
+	return cleaned
 }
 
-func buildAgyFleet(repo, home string, dryRun bool, col colors) {
-	fleetDir := filepath.Join(repo, "agy-fleet")
-	if !fileExists(filepath.Join(fleetDir, "go.mod")) {
+func cleanupLegacyAgyFleet(home string, dryRun bool, col colors) {
+	if !hasLegacyAgyFleetArtifacts(home) {
 		return
 	}
-	if _, err := exec.LookPath("go"); err != nil {
-		fmt.Printf("%s(agy-fleet not built: no go)%s\n", col.skip, col.reset)
-		return
-	}
-	binDir := filepath.Join(home, ".local", "bin")
 	if dryRun {
-		fmt.Printf("%s plan build agy-fleet -> %s%s\n", col.ok, binDir, col.reset)
+		fmt.Printf("%s plan cleanup legacy agy-fleet binaries and agy-auto-resume timer%s\n", col.ok, col.reset)
 		return
 	}
-	if err := buildAgyFleetBinaries(repo, home); err != nil {
-		fmt.Printf("%s(agy-fleet build failed: %v)%s\n", col.warn, err, col.reset)
-		return
-	}
-	fmt.Printf("%s  built agy-fleet (+ linux amd64/arm64)%s\n", col.ok, col.reset)
-}
-
-func installAgyAutoResumeDaemon(home string, dryRun bool, col colors) {
-	bin := filepath.Join(home, ".local", "bin", "agy-fleet")
-	if dryRun {
-		fmt.Printf("%s plan agy-fleet: install auto-resume timer (30s)%s\n", col.ok, col.reset)
-		return
-	}
-	if !fileExists(bin) {
-		return
-	}
-	if !dirExists(filepath.Join(home, ".gemini")) {
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, bin, "auto-resume", "install")
-	if out, err := cmd.CombinedOutput(); err == nil {
-		fmt.Printf("%s install agy-auto-resume timer (30s)%s\n", col.ok, col.reset)
-	} else {
-		fmt.Printf("%s(agy-auto-resume install skipped: %v: %s)%s\n", col.warn, err, strings.TrimSpace(string(out)), col.reset)
+	if cleanupLegacyAgyFleetWithRunner(home, nil) {
+		fmt.Printf("%s cleaned legacy agy-fleet binaries and agy-auto-resume timer%s\n", col.ok, col.reset)
 	}
 }
 

@@ -588,7 +588,7 @@ func makeStopPayloadFull(t *testing.T, fields map[string]any) string {
 	return string(b)
 }
 
-func TestAgyStopQuotaShortInlineAndLongSchedule(t *testing.T) {
+func TestAgyStopQuotaShortInlineAndLongAllow(t *testing.T) {
 	home := t.TempDir()
 	stateDir := filepath.Join(t.TempDir(), "state")
 	t.Setenv("AGENT_GUARD_STATE_DIR", stateDir)
@@ -620,7 +620,7 @@ func TestAgyStopQuotaShortInlineAndLongSchedule(t *testing.T) {
 		t.Fatalf("short quota expected continue, got %+v", dec)
 	}
 
-	// 2. Long reset (>12s) returns decision=allow and persists quota-wait state.
+	// 2. Long reset (>12s) returns decision=allow without writing quota-wait files.
 	longConv := "quota-long-2"
 	longPayload := makeStopPayloadFull(t, map[string]any{
 		"conversationId":     longConv,
@@ -637,68 +637,9 @@ func TestAgyStopQuotaShortInlineAndLongSchedule(t *testing.T) {
 		t.Fatalf("long quota: code=%d err=%q", code, errOut)
 	}
 	if dec := parseAgyDecision(t, out); dec.Decision != "allow" {
-		t.Fatalf("long quota must allow stop (delegated to watcher), got %+v", dec)
+		t.Fatalf("long quota must allow stop, got %+v", dec)
 	}
-
-	waitPath := filepath.Join(stateDir, "quota-wait", longConv+".json")
-	st, ok := readQuotaWaitState(waitPath)
-	if !ok {
-		t.Fatalf("expected quota-wait state at %s", waitPath)
-	}
-	if st.QuotaKind != "quota_429_third_party" || st.QuotaGroup != "3p" {
-		t.Fatalf("unexpected kind/group: %+v", st)
-	}
-	if st.ProgressStep != 12 || !st.HasProgressStep {
-		t.Fatalf("unexpected progress step: %+v", st)
-	}
-	minResume := now.Unix() + 42*60 + 7 + quotaResetSafetyBufferSec
-	maxResume := minResume + quotaResetMaxJitterSec
-	if st.ResumeAtUnix < minResume || st.ResumeAtUnix > maxResume {
-		t.Fatalf("resume_at_unix=%d outside [%d, %d]", st.ResumeAtUnix, minResume, maxResume)
-	}
-
-	// 3. Same-step re-429 preserves Attempts count written by watcher.
-	st.Attempts = 2
-	st.LastAttemptUnix = now.Unix() + 3000
-	if err := writeQuotaWaitState(waitPath, st); err != nil {
-		t.Fatal(err)
-	}
-	_, _, _ = runHookCLI(t, home, "agy", "stop", longPayload, now.Add(time.Hour))
-	st2, ok := readQuotaWaitState(waitPath)
-	if !ok || st2.Attempts != 2 || st2.LastAttemptUnix != now.Unix()+3000 {
-		t.Fatalf("same-step re-429 must preserve attempts=2, got %+v", st2)
-	}
-
-	// 4. Background subagent (rootConversationId != conversationId) must NOT schedule.
-	subPayload := makeStopPayloadFull(t, map[string]any{
-		"conversationId":     "subagent-child-99",
-		"rootConversationId": "root-parent-11",
-		"terminationReason":  "ERROR",
-		"error":              "RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 30m.",
-		"transcriptPath":     transcriptPath,
-		"cwd":                "/tmp",
-		"modelName":          "gemini-4-neon-high",
-		"hookEventName":      "Stop",
-	})
-	_, _, _ = runHookCLI(t, home, "agy", "stop", subPayload, now)
-	if _, exists := readQuotaWaitState(filepath.Join(stateDir, "quota-wait", "subagent-child-99.json")); exists {
-		t.Fatalf("subagent must not schedule quota-wait")
-	}
-
-	// 5. AGY_AUTO_RESUME_DISABLE=1 disables quota scheduling too.
-	t.Setenv("AGY_AUTO_RESUME_DISABLE", "1")
-	disPayload := makeStopPayloadFull(t, map[string]any{
-		"conversationId":     "quota-disabled-3",
-		"rootConversationId": "quota-disabled-3",
-		"terminationReason":  "ERROR",
-		"error":              "RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 30m.",
-		"transcriptPath":     transcriptPath,
-		"cwd":                "/tmp",
-		"modelName":          "gemini-4-neon-high",
-		"hookEventName":      "Stop",
-	})
-	_, _, _ = runHookCLI(t, home, "agy", "stop", disPayload, now)
-	if _, exists := readQuotaWaitState(filepath.Join(stateDir, "quota-wait", "quota-disabled-3.json")); exists {
-		t.Fatalf("AGY_AUTO_RESUME_DISABLE=1 must suppress quota-wait scheduling")
+	if _, err := os.Stat(filepath.Join(stateDir, "quota-wait")); !os.IsNotExist(err) {
+		t.Fatalf("expected no quota-wait directory to be created, got err=%v", err)
 	}
 }
