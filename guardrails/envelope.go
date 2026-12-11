@@ -26,6 +26,8 @@ type FileOp struct {
 	NewPath      string
 	EditPairs    [][2]string
 	WriteContent string
+	Append       bool
+	ReplaceAll   bool
 }
 
 // HookInput is the normalized representation of a hook payload across Claude,
@@ -36,6 +38,7 @@ type HookInput struct {
 	ToolName           string
 	Command            string
 	CWD                string
+	WorkspacePaths     []string
 	MCPServer          string
 	MCPTool            string
 	MCPArgs            map[string]any
@@ -119,6 +122,7 @@ type agyPayload struct {
 	CWD                string          `json:"cwd"`
 	WorkspacePaths     []string        `json:"workspacePaths"`
 	Error              string          `json:"error"`
+	Result             json.RawMessage `json:"result"`
 	ToolResponse       json.RawMessage `json:"toolResponse"`
 	ToolResult         json.RawMessage `json:"toolResult"`
 }
@@ -184,6 +188,7 @@ func ParseHookInput(cli, event string, data []byte) (*HookInput, error) {
 			CLI:                cli,
 			Event:              event,
 			CWD:                cwd,
+			WorkspacePaths:     p.WorkspacePaths,
 			ToolError:          p.Error,
 			ConversationID:     p.ConversationID,
 			RootConversationID: p.RootConversationID,
@@ -197,6 +202,8 @@ func ParseHookInput(cli, event string, data []byte) (*HookInput, error) {
 			populateToolResponseFields(in, p.ToolResponse)
 		} else if len(bytes.TrimSpace(p.ToolResult)) > 0 {
 			populateToolResponseFields(in, p.ToolResult)
+		} else if len(bytes.TrimSpace(p.Result)) > 0 {
+			populateToolResponseFields(in, p.Result)
 		}
 		if p.ToolCall == nil {
 			return in, nil
@@ -360,6 +367,20 @@ func populateToolResponseFields(in *HookInput, raw json.RawMessage) {
 	}
 }
 
+func boolFromMap(m map[string]any, keys ...string) bool {
+	if m == nil {
+		return false
+	}
+	for _, k := range keys {
+		if v, ok := m[k]; ok {
+			if b, ok := v.(bool); ok {
+				return b
+			}
+		}
+	}
+	return false
+}
+
 func populateFileToolFields(in *HookInput, cli, toolName string, argsMap map[string]any) {
 	if in == nil || argsMap == nil || toolName == "" {
 		return
@@ -384,7 +405,7 @@ func populateFileToolFields(in *HookInput, cli, toolName string, argsMap map[str
 			in.ReadEndLine = start + limit - 1
 			in.ReadHasEnd = true
 		}
-		if v, ok := intFromMap(argsMap, "ByteOffset", "byte_offset"); ok {
+		if v, ok := intFromMap(argsMap, "ByteOffset", "byte_offset", "ContentOffset", "content_offset"); ok {
 			in.ReadByteOffset = v
 			in.ReadHasOffset = true
 		}
@@ -392,8 +413,28 @@ func populateFileToolFields(in *HookInput, cli, toolName string, argsMap map[str
 	case lower == "edit_file" || lower == "edit" || lower == "multiedit" || lower == "replace_file_content" || lower == "multi_replace_file_content":
 		in.FileToolKind = "edit"
 		in.FilePath = stringFromMap(argsMap, "Path", "file_path", "TargetFile", "path")
-		switch lower {
-		case "multiedit":
+		replaceAll := boolFromMap(argsMap, "AllowMultiple", "allow_multiple", "replace_all", "replaceAll")
+		if lower == "edit_file" || lower == "edit" {
+			// edit_file accepts either single Target/Replacement or an Edits array.
+			if rawEdits, ok := argsMap["Edits"].([]any); ok && len(rawEdits) > 0 {
+				for _, item := range rawEdits {
+					em, ok := item.(map[string]any)
+					if !ok {
+						continue
+					}
+					oldStr := stringFromMap(em, "Target", "old_string", "oldString")
+					newStr := stringFromMap(em, "Replacement", "new_string", "newString")
+					if boolFromMap(em, "AllowMultiple", "allow_multiple") {
+						replaceAll = true
+					}
+					in.EditPairs = append(in.EditPairs, [2]string{oldStr, newStr})
+				}
+			} else {
+				in.EditOld = stringFromMap(argsMap, "Target", "old_string", "TargetContent", "oldString")
+				in.EditNew = stringFromMap(argsMap, "Replacement", "new_string", "ReplacementContent", "newString")
+				in.EditPairs = [][2]string{{in.EditOld, in.EditNew}}
+			}
+		} else if lower == "multiedit" {
 			if rawEdits, ok := argsMap["edits"].([]any); ok {
 				for _, item := range rawEdits {
 					em, ok := item.(map[string]any)
@@ -405,7 +446,7 @@ func populateFileToolFields(in *HookInput, cli, toolName string, argsMap map[str
 					in.EditPairs = append(in.EditPairs, [2]string{oldStr, newStr})
 				}
 			}
-		case "multi_replace_file_content":
+		} else if lower == "multi_replace_file_content" {
 			if rawChunks, ok := argsMap["ReplacementChunks"].([]any); ok {
 				for _, item := range rawChunks {
 					em, ok := item.(map[string]any)
@@ -414,13 +455,56 @@ func populateFileToolFields(in *HookInput, cli, toolName string, argsMap map[str
 					}
 					oldStr := stringFromMap(em, "TargetContent", "old_string", "Target")
 					newStr := stringFromMap(em, "ReplacementContent", "new_string", "Replacement")
+					if boolFromMap(em, "AllowMultiple", "allow_multiple") {
+						replaceAll = true
+					}
 					in.EditPairs = append(in.EditPairs, [2]string{oldStr, newStr})
 				}
 			}
-		default:
+		} else {
 			in.EditOld = stringFromMap(argsMap, "Target", "old_string", "TargetContent", "oldString")
 			in.EditNew = stringFromMap(argsMap, "Replacement", "new_string", "ReplacementContent", "newString")
 			in.EditPairs = [][2]string{{in.EditOld, in.EditNew}}
+		}
+		if in.FilePath != "" {
+			in.FileOps = []FileOp{{
+				Kind:       "edit",
+				Path:       in.FilePath,
+				EditPairs:  in.EditPairs,
+				ReplaceAll: replaceAll,
+			}}
+		}
+
+	case lower == "notebookedit" || lower == "notebook_edit":
+		rawPath := stringFromMap(argsMap, "NotebookPath", "notebook_path", "absolutePathUri", "Path", "file_path", "path")
+		rawPath = strings.TrimPrefix(rawPath, "file://")
+		action := strings.ToLower(strings.TrimSpace(stringFromMap(argsMap, "Action", "action", "operation", "edit_mode", "editMode")))
+		if action == "list" || action == "get" || action == "get_with_outputs" {
+			// Read-only notebook inspection actions must not be gated as edits.
+			return
+		}
+		in.FilePath = rawPath
+		in.FileToolKind = "edit"
+		if action == "delete" || action == "delete_cells" {
+			if in.FilePath != "" {
+				in.FileOps = []FileOp{{Kind: "delete", Path: in.FilePath}}
+			}
+			return
+		}
+		if newSource := stringFromMap(argsMap, "new_source", "newSource", "Content", "content", "Replacement"); newSource != "" {
+			in.EditNew = newSource
+			in.EditPairs = append(in.EditPairs, [2]string{"", newSource})
+		}
+		for _, cellKey := range []string{"Cells", "cells"} {
+			if rawCells, ok := argsMap[cellKey].([]any); ok {
+				for _, item := range rawCells {
+					if cm, ok := item.(map[string]any); ok {
+						if txt := stringFromMap(cm, "content", "Content", "source"); txt != "" {
+							in.EditPairs = append(in.EditPairs, [2]string{"", txt})
+						}
+					}
+				}
+			}
 		}
 		if in.FilePath != "" {
 			in.FileOps = []FileOp{{
@@ -430,39 +514,29 @@ func populateFileToolFields(in *HookInput, cli, toolName string, argsMap map[str
 			}}
 		}
 
-	case lower == "notebookedit" || lower == "notebook_edit":
-		in.FilePath = stringFromMap(argsMap, "notebook_path", "Path", "file_path", "path")
-		editMode := strings.ToLower(strings.TrimSpace(stringFromMap(argsMap, "edit_mode", "editMode")))
-		newSource := stringFromMap(argsMap, "new_source", "newSource", "Content", "content", "Replacement")
-		if editMode == "delete" {
-			in.FileToolKind = "edit"
-			if in.FilePath != "" {
-				in.FileOps = []FileOp{{Kind: "delete", Path: in.FilePath}}
-			}
-		} else {
-			in.FileToolKind = "edit"
-			if newSource != "" {
-				in.EditNew = newSource
-				in.EditPairs = [][2]string{{"", newSource}}
-			}
-			if in.FilePath != "" {
-				in.FileOps = []FileOp{{
-					Kind:      "edit",
-					Path:      in.FilePath,
-					EditPairs: in.EditPairs,
-				}}
-			}
-		}
-
 	case lower == "sed_file":
 		in.FileToolKind = "edit"
-		in.FilePath = stringFromMap(argsMap, "Path", "file_path", "TargetFile", "path")
+		in.FilePath = stringFromMap(argsMap, "target_file", "Path", "file_path", "TargetFile", "path")
 		oldStr := stringFromMap(argsMap, "Pattern", "pattern", "Target", "old_string")
 		newStr := stringFromMap(argsMap, "Replacement", "replacement", "new_string")
 		if oldStr != "" || newStr != "" {
 			in.EditOld = oldStr
 			in.EditNew = newStr
-			in.EditPairs = [][2]string{{oldStr, newStr}}
+			in.EditPairs = append(in.EditPairs, [2]string{oldStr, newStr})
+		}
+		if exprs, ok := argsMap["expressions"].([]any); ok {
+			for _, item := range exprs {
+				if s, ok := item.(string); ok && s != "" {
+					in.EditPairs = append(in.EditPairs, [2]string{"", s})
+				}
+			}
+		}
+		if fc, ok := argsMap["file_content"].(map[string]any); ok {
+			for _, v := range fc {
+				if s, ok := v.(string); ok && s != "" {
+					in.EditPairs = append(in.EditPairs, [2]string{"", s})
+				}
+			}
 		}
 		if in.FilePath != "" {
 			in.FileOps = []FileOp{{
@@ -476,11 +550,13 @@ func populateFileToolFields(in *HookInput, cli, toolName string, argsMap map[str
 		in.FileToolKind = "write"
 		in.FilePath = stringFromMap(argsMap, "Path", "file_path", "TargetFile", "path")
 		in.WriteContent = stringFromMap(argsMap, "Content", "content", "CodeContent")
+		appendMode := boolFromMap(argsMap, "Append", "append")
 		if in.FilePath != "" {
 			in.FileOps = []FileOp{{
 				Kind:         "write",
 				Path:         in.FilePath,
 				WriteContent: in.WriteContent,
+				Append:       appendMode,
 			}}
 		}
 

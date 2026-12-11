@@ -24,7 +24,8 @@ const (
 	ruleReadRetentionSeconds       = 7 * 24 * 3600
 	ruleReadFreshnessSeconds       = 4 * 3600 // 4h per-session stamp freshness cap
 	codexProjectDocDefaultMaxBytes = 32768
-	agyPerFileRuleMaxBytes         = 24000
+	agyPerFileRuleMaxBytes         = 22000 // conservative safety margin below 24,000B hard cap
+	agyAggregateRulesSafeBytes     = 48000 // conservative ~14k-token margin below 20,000-token budget
 	ruleScopesRelPath              = ".agents/rule-scopes.json"
 	defaultFeedbackRelPath         = ".agents/feedback-rules.json"
 	maxSnippetLength               = 140
@@ -461,6 +462,8 @@ func isCandidateRuleDocPath(ctx *EvalContext, absPath string) bool {
 	return false
 }
 
+var agyShowingLinesRe = regexp.MustCompile(`Showing lines (\d+)-(\d+) of (\d+)`)
+
 func isFullFileRead(in *HookInput, content []byte) bool {
 	if in.ReadHasOffset && in.ReadByteOffset > 0 {
 		return false
@@ -480,6 +483,19 @@ func isFullFileRead(in *HookInput, content []byte) bool {
 		}
 		if in.ReadRespTotalLines > 0 && in.ReadRespNumLines < in.ReadRespTotalLines {
 			return false
+		}
+	}
+	if in.CLI == CLIAgy && in.ToolResponseText != "" {
+		if strings.Contains(in.ToolResponseText, "Partial read") {
+			return false
+		}
+		if m := agyShowingLinesRe.FindStringSubmatch(in.ToolResponseText); len(m) == 4 {
+			s, err1 := strconv.Atoi(m[1])
+			e, err2 := strconv.Atoi(m[2])
+			tot, err3 := strconv.Atoi(m[3])
+			if err1 == nil && err2 == nil && err3 == nil && (s > 1 || e < tot) {
+				return false
+			}
 		}
 	}
 	return true
@@ -810,15 +826,32 @@ func computeAutoLoadedAgentsDocs(ctx *EvalContext, in *HookInput, repoRoot strin
 
 	switch in.CLI {
 	case CLIAgy:
+		var cumBytes int64
+		if ctx != nil && ctx.Home != "" {
+			cumBytes += agyRuleFileExpandedBytes(filepath.Join(ctx.Home, ".gemini", "AGENTS.md"), 0)
+			cumBytes += dirMarkdownBytes(filepath.Join(ctx.Home, ".gemini", ".agents", "rules"))
+		}
+		// Account for extra --add-dir workspace roots sharing the same 20k-token budget.
+		for _, wp := range in.WorkspacePaths {
+			wpCanon := canonicalPath(wp, "")
+			if wpCanon == "" || wpCanon == cwdCanon {
+				continue
+			}
+			if otherRoot := findGitRoot(wpCanon); otherRoot != "" {
+				cumBytes += agyChainRuleBytes(otherRoot, wpCanon)
+			}
+		}
 		for _, dir := range dirs {
 			cand := filepath.Join(dir, "AGENTS.md")
 			info, err := os.Stat(cand)
 			if err != nil || info.IsDir() {
 				continue
 			}
-			if info.Size() <= agyPerFileRuleMaxBytes {
+			expBytes := agyRuleFileExpandedBytes(cand, 0)
+			if expBytes <= agyPerFileRuleMaxBytes && cumBytes+expBytes <= agyAggregateRulesSafeBytes {
 				loaded[canonicalPath(cand, "")] = true
 			}
+			cumBytes += expBytes
 		}
 
 	case CLICodex:
@@ -856,6 +889,74 @@ func computeAutoLoadedAgentsDocs(ctx *EvalContext, in *HookInput, repoRoot strin
 	}
 
 	return loaded
+}
+
+var agyIncludeRe = regexp.MustCompile(`@\[[^\]]*\]\(([^)]+)\)`)
+
+func agyRuleFileExpandedBytes(path string, depth int) int64 {
+	if depth > 3 {
+		return 0
+	}
+	info, err := os.Stat(path)
+	if err != nil || info.IsDir() {
+		return 0
+	}
+	total := info.Size()
+	if info.Size() > maxRuleDocBytes {
+		return total
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return total
+	}
+	baseDir := filepath.Dir(path)
+	for _, m := range agyIncludeRe.FindAllStringSubmatch(string(data), 16) {
+		if len(m) < 2 {
+			continue
+		}
+		ref := strings.TrimSpace(m[1])
+		if ref == "" || strings.HasPrefix(ref, "http://") || strings.HasPrefix(ref, "https://") {
+			continue
+		}
+		incPath := canonicalPath(ref, baseDir)
+		if incPath != "" && incPath != path {
+			total += agyRuleFileExpandedBytes(incPath, depth+1)
+		}
+	}
+	return total
+}
+
+func dirMarkdownBytes(dir string) int64 {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return 0
+	}
+	var total int64
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(strings.ToLower(e.Name()), ".md") {
+			continue
+		}
+		if info, err := e.Info(); err == nil {
+			total += info.Size()
+		}
+	}
+	return total
+}
+
+func agyChainRuleBytes(repoRoot, startDir string) int64 {
+	var total int64
+	for cur := startDir; ; {
+		total += agyRuleFileExpandedBytes(filepath.Join(cur, "AGENTS.md"), 0)
+		if cur == repoRoot {
+			break
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	return total
 }
 
 func claudeCoversAgentsMd(claudePath, agentsPath string) bool {
@@ -1009,6 +1110,9 @@ func reconstructPostContent(op FileOp, preContent string) (postContent string, r
 		return "", true, nil, ""
 	case "write":
 		norm := strings.ReplaceAll(op.WriteContent, "\r\n", "\n")
+		if op.Append && preContent != "" {
+			return preContent + norm, true, nil, norm
+		}
 		return norm, true, nil, norm
 	default:
 		cur := preContent
@@ -1029,7 +1133,11 @@ func reconstructPostContent(op FileOp, preContent string) (postContent string, r
 				continue
 			}
 			if strings.Contains(cur, oldNorm) {
-				cur = strings.Replace(cur, oldNorm, newNorm, 1)
+				if op.ReplaceAll {
+					cur = strings.ReplaceAll(cur, oldNorm, newNorm)
+				} else {
+					cur = strings.Replace(cur, oldNorm, newNorm, 1)
+				}
 			} else {
 				allMatched = false
 				fallbackAdded = append(fallbackAdded, multisetAddedLines(oldNorm, newNorm)...)

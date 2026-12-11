@@ -665,4 +665,118 @@ func TestHardenedRuleGateAndBypassCloses(t *testing.T) {
 			t.Fatalf("subagent must not inherit parent read stamp, got %q", out)
 		}
 	})
+
+	t.Run("agy_binary_schemas_sed_file_edits_array_notebook_append_truncation", func(t *testing.T) {
+		home := t.TempDir()
+		repo := setupRuleGateTestRepo(t)
+		pkgCWD := filepath.Join(repo, "pkg")
+		target := filepath.Join(repo, "pkg", "web", "src", "Page.tsx")
+		nbTarget := filepath.Join(repo, "pkg", "web", "src", "demo.ipynb")
+		if err := os.WriteFile(nbTarget, []byte(`{"cells":[]}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		// 1. sed_file uses target_file (snake_case) -> must hit rule gate.
+		sedFilePayload, _ := json.Marshal(map[string]any{
+			"conversationId": "conv-agy-bin",
+			"cwd":            pkgCWD,
+			"toolCall": map[string]any{
+				"name": "sed_file",
+				"args": map[string]any{
+					"target_file": target,
+					"expressions": []string{`s/<div\/>/<input type="checkbox" \/>/`},
+				},
+			},
+		})
+		_, out, _ := runHookCLI(t, home, "agy", "pre-tool", string(sedFilePayload), now)
+		if !strings.Contains(out, `"decision":"deny"`) || !strings.Contains(out, "pkg/web/AGENTS.md") {
+			t.Fatalf("sed_file target_file must hit rule gate, got %q", out)
+		}
+
+		// 2. AGY read_file truncated at 800 lines ("Showing lines 1-800 of 1200") must NOT stamp.
+		truncAgyRead, _ := json.Marshal(map[string]any{
+			"conversationId": "conv-agy-bin",
+			"cwd":            pkgCWD,
+			"toolCall": map[string]any{
+				"name": "read_file",
+				"args": map[string]any{"Path": filepath.Join(repo, "pkg", ".agents", "compiled", "web.md")},
+			},
+			"result": "Showing lines 1-800 of 1200\n# Compiled Web Rules\n",
+		})
+		runHookCLI(t, home, "agy", "post-tool", string(truncAgyRead), now)
+
+		// 3. view_file with ContentOffset > 0 must NOT stamp.
+		offsetViewRead, _ := json.Marshal(map[string]any{
+			"conversationId": "conv-agy-bin",
+			"cwd":            pkgCWD,
+			"toolCall": map[string]any{
+				"name": "view_file",
+				"args": map[string]any{
+					"AbsolutePath":  filepath.Join(repo, "pkg", "web", "AGENTS.md"),
+					"ContentOffset": 120,
+				},
+			},
+		})
+		runHookCLI(t, home, "agy", "post-tool", string(offsetViewRead), now)
+
+		// Neither doc should be stamped yet.
+		_, out, _ = runHookCLI(t, home, "agy", "pre-tool", string(sedFilePayload), now)
+		if !strings.Contains(out, "pkg/web/AGENTS.md") || !strings.Contains(out, "compiled/web.md") {
+			t.Fatalf("truncated read_file and offset view_file must not stamp, got %q", out)
+		}
+
+		// Now perform full reads cleanly.
+		runHookCLI(t, home, "agy", "post-tool", makeAgyReadPayload(t, "conv-agy-bin", pkgCWD, filepath.Join(repo, "pkg", "web", "AGENTS.md"), 0, 0), now)
+		runHookCLI(t, home, "agy", "post-tool", makeAgyReadPayload(t, "conv-agy-bin", pkgCWD, filepath.Join(repo, "pkg", ".agents", "compiled", "web.md"), 0, 0), now)
+
+		// 4. edit_file with Edits[] array must catch WEB-001.
+		multiHunkEdit, _ := json.Marshal(map[string]any{
+			"conversationId": "conv-agy-bin",
+			"cwd":            pkgCWD,
+			"toolCall": map[string]any{
+				"name": "edit_file",
+				"args": map[string]any{
+					"Path": target,
+					"Edits": []map[string]any{
+						{"Target": "<div/>", "Replacement": `<input type="checkbox" />`},
+					},
+				},
+			},
+		})
+		_, out, _ = runHookCLI(t, home, "agy", "pre-tool", string(multiHunkEdit), now)
+		if !strings.Contains(out, `"decision":"deny"`) || !strings.Contains(out, "[WEB-001]") {
+			t.Fatalf("edit_file Edits[] must trigger WEB-001, got %q", out)
+		}
+
+		// 5. notebook_edit read Action="list" must be allowed without edit gating,
+		//    while mutate Action="replace_cells" with Cells must be checked.
+		nbRead, _ := json.Marshal(map[string]any{
+			"conversationId": "conv-nb-read",
+			"cwd":            pkgCWD,
+			"toolCall": map[string]any{
+				"name": "notebook_edit",
+				"args": map[string]any{"NotebookPath": nbTarget, "Action": "list"},
+			},
+		})
+		_, out, _ = runHookCLI(t, home, "agy", "pre-tool", string(nbRead), now)
+		if strings.TrimSpace(out) != `{"decision":"allow"}` {
+			t.Fatalf("notebook_edit Action=list must allow, got %q", out)
+		}
+		nbMutate, _ := json.Marshal(map[string]any{
+			"conversationId": "conv-agy-bin",
+			"cwd":            pkgCWD,
+			"toolCall": map[string]any{
+				"name": "notebook_edit",
+				"args": map[string]any{
+					"NotebookPath": nbTarget,
+					"Action":       "replace_cells",
+					"Cells":        []map[string]any{{"kind": "code", "content": `<input type="checkbox" />`}},
+				},
+			},
+		})
+		_, out, _ = runHookCLI(t, home, "agy", "pre-tool", string(nbMutate), now)
+		if !strings.Contains(out, `"decision":"deny"`) || !strings.Contains(out, "[WEB-001]") {
+			t.Fatalf("notebook_edit mutate Cells must trigger WEB-001, got %q", out)
+		}
+	})
 }
