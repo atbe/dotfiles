@@ -56,7 +56,7 @@ func InstallHooks(home, binPath string, dryRun bool, now func() time.Time) ([]In
 			name: "claude",
 			path: filepath.Join(home, ".claude", "settings.json"),
 			merge: func(doc map[string]any) error {
-				return mergeClaudeOrCodexHooks(doc, CLIClaude, binPath, "Bash", "mcp__.*slack.*|.*slack.*")
+				return mergeClaudeOrCodexHooks(doc, CLIClaude, binPath, "Bash|Edit|Write|MultiEdit", "mcp__.*slack.*|.*slack.*|Read")
 			},
 		},
 	}
@@ -207,10 +207,10 @@ func mergeAgyHooks(doc map[string]any, binPath string) error {
 
 	doc["agent-guard"] = map[string]any{
 		"PreToolUse": []any{
-			hookEntry("run_command", preCmd),
+			hookEntry("run_command|edit_file|write_file", preCmd),
 		},
 		"PostToolUse": []any{
-			hookEntry("call_mcp_tool|.*slack.*", postCmd),
+			hookEntry("call_mcp_tool|.*slack.*|read_file", postCmd),
 		},
 		"Stop": []any{
 			map[string]any{

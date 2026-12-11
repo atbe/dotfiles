@@ -156,6 +156,16 @@ func cmdHook(args []string, stdin io.Reader, stdout, stderr io.Writer, home stri
 				Repo:     resolveRepoFast(in.CWD),
 			}, stderr)
 		}
+		if stampedRepo, ok := HandleRuleReadPostToolUse(ctx, in); ok {
+			recordStatsBestEffort(ctx.StatsPath, StatsRecord{
+				TS:       now().Unix(),
+				CLI:      cliVal,
+				Event:    EventPostTool,
+				Decision: statsDecisionStamp,
+				Rule:     ruleReadStamp,
+				Repo:     stampedRepo,
+			}, stderr)
+		}
 		if err := WriteHookOutput(stdout, cliVal, eventVal, allowDecision()); err != nil {
 			fmt.Fprintf(stderr, "agent-guard: warn: write output: %v\n", err)
 		}
@@ -165,6 +175,8 @@ func cmdHook(args []string, stdin io.Reader, stdout, stderr io.Writer, home stri
 	dec := allowDecision()
 	if in.Command != "" {
 		dec = EvaluateCommand(ctx, in.Command)
+	} else if in.FileToolKind == "edit" || in.FileToolKind == "write" {
+		dec = EvaluateFileEdit(ctx, in)
 	}
 	if !dec.Allow {
 		repo := dec.Repo

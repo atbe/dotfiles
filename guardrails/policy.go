@@ -26,6 +26,7 @@ type Policy struct {
 	MergeBlocksTTLSec      int                  `json:"mergeBlocksTtlSec"`
 	NoSquashRepos          []string             `json:"noSquashRepos"`
 	AgyAutoResume          *AgyAutoResumePolicy `json:"agyAutoResume,omitempty"`
+	RuleGate               *RuleGatePolicy      `json:"ruleGate,omitempty"`
 }
 
 func (p *Policy) ttlSec() int {

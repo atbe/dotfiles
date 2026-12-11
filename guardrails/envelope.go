@@ -37,6 +37,20 @@ type HookInput struct {
 	ExecutionNum       int
 	TranscriptPath     string
 	ModelName          string
+
+	// File tool fields populated for read/edit/write tools across CLIs.
+	FilePath       string
+	FileToolKind   string // "read", "edit", "write", or ""
+	EditOld        string
+	EditNew        string
+	EditPairs      [][2]string
+	WriteContent   string
+	ReadStartLine  int
+	ReadEndLine    int
+	ReadByteOffset int
+	ReadHasStart   bool
+	ReadHasEnd     bool
+	ReadHasOffset  bool
 }
 
 // Decision is the result of evaluating a PreToolUse hook.
@@ -60,6 +74,7 @@ func denyDecisionWithRepo(rule, reason, repo string) Decision {
 }
 
 type claudeCodexPayload struct {
+	SessionID    string          `json:"session_id"`
 	ToolName     string          `json:"tool_name"`
 	ToolInput    json.RawMessage `json:"tool_input"`
 	Arguments    json.RawMessage `json:"arguments"`
@@ -101,11 +116,12 @@ func ParseHookInput(cli, event string, data []byte) (*HookInput, error) {
 			return nil, fmt.Errorf("invalid %s JSON: %w", cli, err)
 		}
 		in := &HookInput{
-			CLI:       cli,
-			Event:     event,
-			ToolName:  p.ToolName,
-			CWD:       p.CWD,
-			ToolError: p.Error,
+			CLI:            cli,
+			Event:          event,
+			ToolName:       p.ToolName,
+			CWD:            p.CWD,
+			ToolError:      p.Error,
+			ConversationID: p.SessionID,
 		}
 		rawArgs := p.ToolInput
 		if len(bytes.TrimSpace(rawArgs)) == 0 || bytes.Equal(bytes.TrimSpace(rawArgs), []byte("null")) {
@@ -119,6 +135,7 @@ func ParseHookInput(cli, event string, data []byte) (*HookInput, error) {
 		if isShellTool(cli, p.ToolName) {
 			in.Command = extractCommandFromMap(argsMap)
 		}
+		populateFileToolFields(in, cli, p.ToolName, argsMap)
 		in.MCPServer, in.MCPTool = splitMCPToolName(p.ToolName)
 		if in.MCPServer == "" && p.ToolName == "call_mcp_tool" && argsMap != nil {
 			in.MCPServer = stringFromMap(argsMap, "ServerName", "server_name", "serverName")
@@ -163,6 +180,7 @@ func ParseHookInput(cli, event string, data []byte) (*HookInput, error) {
 		if isShellTool(cli, in.ToolName) {
 			in.Command = stringFromMap(argsMap, "CommandLine", "command_line", "command")
 		}
+		populateFileToolFields(in, cli, in.ToolName, argsMap)
 		if in.ToolName == "call_mcp_tool" && argsMap != nil {
 			in.MCPServer = stringFromMap(argsMap, "ServerName", "server_name", "serverName")
 			in.MCPTool = stringFromMap(argsMap, "ToolName", "tool_name", "toolName")
@@ -253,6 +271,85 @@ func anyToMap(v any) map[string]any {
 		}
 	}
 	return nil
+}
+
+func intFromMap(m map[string]any, keys ...string) (int, bool) {
+	if m == nil {
+		return 0, false
+	}
+	for _, k := range keys {
+		v, ok := m[k]
+		if !ok || v == nil {
+			continue
+		}
+		switch x := v.(type) {
+		case float64:
+			return int(x), true
+		case int:
+			return x, true
+		case int64:
+			return int(x), true
+		}
+	}
+	return 0, false
+}
+
+func populateFileToolFields(in *HookInput, cli, toolName string, argsMap map[string]any) {
+	if in == nil || argsMap == nil || toolName == "" {
+		return
+	}
+	lower := strings.ToLower(toolName)
+	switch {
+	case lower == "read_file" || lower == "view_file" || lower == "read":
+		in.FileToolKind = "read"
+		in.FilePath = stringFromMap(argsMap, "Path", "file_path", "AbsolutePath", "path")
+		if v, ok := intFromMap(argsMap, "StartLine", "offset", "start_line"); ok {
+			in.ReadStartLine = v
+			in.ReadHasStart = true
+		}
+		if v, ok := intFromMap(argsMap, "EndLine", "end_line"); ok {
+			in.ReadEndLine = v
+			in.ReadHasEnd = true
+		} else if limit, ok := intFromMap(argsMap, "limit"); ok {
+			start := 1
+			if in.ReadHasStart && in.ReadStartLine > 0 {
+				start = in.ReadStartLine
+			}
+			in.ReadEndLine = start + limit - 1
+			in.ReadHasEnd = true
+		}
+		if v, ok := intFromMap(argsMap, "ByteOffset", "byte_offset"); ok {
+			in.ReadByteOffset = v
+			in.ReadHasOffset = true
+		}
+
+	case lower == "edit_file" || lower == "edit" || lower == "multiedit" || lower == "replace_file_content":
+		in.FileToolKind = "edit"
+		in.FilePath = stringFromMap(argsMap, "Path", "file_path", "TargetFile", "path")
+		if lower == "multiedit" {
+			if rawEdits, ok := argsMap["edits"].([]any); ok {
+				for _, item := range rawEdits {
+					em, ok := item.(map[string]any)
+					if !ok {
+						continue
+					}
+					oldStr := stringFromMap(em, "old_string", "Target", "oldString")
+					newStr := stringFromMap(em, "new_string", "Replacement", "newString")
+					in.EditPairs = append(in.EditPairs, [2]string{oldStr, newStr})
+				}
+			}
+		} else {
+			in.EditOld = stringFromMap(argsMap, "Target", "old_string", "TargetContent", "oldString")
+			in.EditNew = stringFromMap(argsMap, "Replacement", "new_string", "ReplacementContent", "newString")
+			in.EditPairs = [][2]string{{in.EditOld, in.EditNew}}
+		}
+
+	case lower == "write_file" || lower == "write" || lower == "write_to_file":
+		in.FileToolKind = "write"
+		in.FilePath = stringFromMap(argsMap, "Path", "file_path", "TargetFile", "path")
+		in.WriteContent = stringFromMap(argsMap, "Content", "content", "CodeContent")
+	}
+	_ = cli
 }
 
 func stringFromMap(m map[string]any, keys ...string) string {

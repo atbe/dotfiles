@@ -27,6 +27,9 @@ const (
 	ruleMergeBlocksStamp      = "merge.blocks-stamp"
 	ruleAgyStopAutoResume     = "agy.stop-auto-resume"
 	ruleAgyStopRetryExhausted = "agy.stop-retry-exhausted"
+	ruleReadGate              = "rule.read-gate"
+	ruleReadStamp             = "rule.read-stamp"
+	ruleFeedbackPrefix        = "feedback."
 
 	statsDecisionDeny     = "deny"
 	statsDecisionStamp    = "stamp"
