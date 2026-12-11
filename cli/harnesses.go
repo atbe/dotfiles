@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -353,8 +354,25 @@ func parseTOMLKeyName(code string) (string, bool) {
 	return strings.Join(splitTOMLDottedKey(lhs), "."), true
 }
 
-// reconcileCodexTOML ensures top-level model_reasoning_effort = "high" (when unset)
-// and, if [mcp_servers.xagent] exists, ensures tool_timeout_sec = 660 (when unset),
+const minCodexProjectDocMaxBytes = 131072
+
+func parseTOMLTopIntValue(code string) (int64, bool) {
+	eq := strings.IndexByte(code, '=')
+	if eq < 0 {
+		return 0, false
+	}
+	rhs := strings.TrimSpace(code[eq+1:])
+	rhs = strings.ReplaceAll(rhs, "_", "")
+	n, err := strconv.ParseInt(rhs, 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	return n, true
+}
+
+// reconcileCodexTOML ensures top-level model_reasoning_effort = "high" (when unset),
+// project_doc_max_bytes >= 131072 (when unset or below 131072), and, if
+// [mcp_servers.xagent] exists, ensures tool_timeout_sec = 660 (when unset),
 // preserving all other sections, keys, formatting, and comments cleanly.
 func reconcileCodexTOML(content string) (string, []string) {
 	eol := "\n"
@@ -375,6 +393,9 @@ func reconcileCodexTOML(content string) (string, []string) {
 	firstSectionIdx := -1
 	lastTopKeyIdx := -1
 	hasTopModelReasoning := false
+	hasTopProjectDocMaxBytes := false
+	projectDocMaxBytesIdx := -1
+	projectDocMaxBytesTooSmall := false
 
 	xagentStartIdx := -1
 	xagentLastContentIdx := -1
@@ -420,6 +441,13 @@ func reconcileCodexTOML(content string) (string, []string) {
 				if keyName == "model_reasoning_effort" {
 					hasTopModelReasoning = true
 				}
+				if keyName == "project_doc_max_bytes" {
+					hasTopProjectDocMaxBytes = true
+					projectDocMaxBytesIdx = i
+					if v, ok := parseTOMLTopIntValue(code); ok && v < minCodexProjectDocMaxBytes {
+						projectDocMaxBytesTooSmall = true
+					}
+				}
 				if keyName == "mcp_servers.xagent.tool_timeout_sec" {
 					hasXagentTimeout = true
 				}
@@ -431,29 +459,50 @@ func reconcileCodexTOML(content string) (string, []string) {
 		}
 	}
 
-	needTop := !hasTopModelReasoning
+	needTopEffort := !hasTopModelReasoning
+	needInsertDocMax := !hasTopProjectDocMaxBytes
+	needBumpDocMax := hasTopProjectDocMaxBytes && projectDocMaxBytesTooSmall && projectDocMaxBytesIdx >= 0
 	needXagentTimeout := xagentStartIdx >= 0 && !hasXagentTimeout
 
-	if !needTop && !needXagentTimeout {
+	if !needTopEffort && !needInsertDocMax && !needBumpDocMax && !needXagentTimeout {
 		return content, nil
 	}
 
 	var changes []string
+	// Upgrade an undersized project_doc_max_bytes in place before index-shifting insertions.
+	if needBumpDocMax {
+		origLine := lines[projectDocMaxBytesIdx]
+		comment := ""
+		if idx := strings.IndexByte(origLine, '#'); idx >= 0 {
+			comment = " " + strings.TrimSpace(origLine[idx:])
+		}
+		lines[projectDocMaxBytesIdx] = fmt.Sprintf("project_doc_max_bytes = %d%s", minCodexProjectDocMaxBytes, comment)
+		changes = append(changes, fmt.Sprintf("project_doc_max_bytes=%d", minCodexProjectDocMaxBytes))
+	}
+
 	// Insert bottom-up so earlier line indices remain valid.
 	if needXagentTimeout {
 		insertAt := xagentLastContentIdx + 1
 		lines = insertLinesAt(lines, insertAt, "tool_timeout_sec = 660")
 	}
 
-	if needTop {
-		const lineVal = `model_reasoning_effort = "high"`
+	var topInserts []string
+	if needTopEffort {
+		topInserts = append(topInserts, `model_reasoning_effort = "high"`)
+		changes = append(changes, `model_reasoning_effort="high"`)
+	}
+	if needInsertDocMax {
+		topInserts = append(topInserts, fmt.Sprintf("project_doc_max_bytes = %d", minCodexProjectDocMaxBytes))
+		changes = append(changes, fmt.Sprintf("project_doc_max_bytes=%d", minCodexProjectDocMaxBytes))
+	}
+
+	if len(topInserts) > 0 {
 		switch {
 		case len(lines) == 0:
-			lines = []string{lineVal}
+			lines = append([]string(nil), topInserts...)
 		case lastTopKeyIdx >= 0:
-			lines = insertLinesAt(lines, lastTopKeyIdx+1, lineVal)
+			lines = insertLinesAt(lines, lastTopKeyIdx+1, topInserts...)
 		case firstSectionIdx == -1:
-			// Only comments or blank lines exist in the file.
 			lastNonBlank := -1
 			for i := len(lines) - 1; i >= 0; i-- {
 				if strings.TrimSpace(lines[i]) != "" {
@@ -462,16 +511,13 @@ func reconcileCodexTOML(content string) (string, []string) {
 				}
 			}
 			if lastNonBlank >= 0 {
-				lines = insertLinesAt(lines, lastNonBlank+1, lineVal)
+				lines = insertLinesAt(lines, lastNonBlank+1, topInserts...)
 			} else {
-				lines = []string{lineVal}
+				lines = append([]string(nil), topInserts...)
 			}
 		case firstSectionIdx == 0:
-			lines = insertLinesAt(lines, 0, lineVal, "")
+			lines = insertLinesAt(lines, 0, append(topInserts, "")...)
 		default:
-			// There is a section header at firstSectionIdx > 0 and no top-level keys yet.
-			// If there is a blank line before the section header, place under any leading
-			// header comments; otherwise insert at top so comments attached to the section stay with it.
 			if strings.TrimSpace(lines[firstSectionIdx-1]) == "" {
 				lastNonBlank := -1
 				for i := firstSectionIdx - 1; i >= 0; i-- {
@@ -481,15 +527,14 @@ func reconcileCodexTOML(content string) (string, []string) {
 					}
 				}
 				if lastNonBlank >= 0 {
-					lines = insertLinesAt(lines, lastNonBlank+1, lineVal)
+					lines = insertLinesAt(lines, lastNonBlank+1, topInserts...)
 				} else {
-					lines = insertLinesAt(lines, 0, lineVal)
+					lines = insertLinesAt(lines, 0, topInserts...)
 				}
 			} else {
-				lines = insertLinesAt(lines, 0, lineVal, "")
+				lines = insertLinesAt(lines, 0, append(topInserts, "")...)
 			}
 		}
-		changes = append(changes, `model_reasoning_effort="high"`)
 	}
 	if needXagentTimeout {
 		changes = append(changes, "mcp_servers.xagent.tool_timeout_sec=660")

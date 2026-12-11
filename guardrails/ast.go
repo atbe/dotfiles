@@ -21,6 +21,7 @@ const (
 	denyReasonPkillFull   = "Never run 'pkill -f'; target an exact PID with 'kill <pid>'."
 	denyReasonNestedShell = "Write a script with Write/write_file/apply_patch and run 'bash /path/to/script.sh'."
 	denyReasonGitReset    = "Refusing 'git reset --hard' over uncommitted work; stash or commit first."
+	denyReasonGitNoVerify = "Never bypass git hooks with --no-verify / -n; fix the underlying check."
 )
 
 const maxNestedDepth = 4
@@ -30,6 +31,7 @@ type EvalContext struct {
 	CLI       string
 	CWD       string
 	Home      string
+	Input     *HookInput
 	Policy    *Policy
 	CachePath string
 	StatsPath string
@@ -89,7 +91,10 @@ func evaluateFile(ctx *EvalContext, file *syntax.File, depth int) Decision {
 		}
 		return true
 	})
-	return dec
+	if !dec.Allow {
+		return dec
+	}
+	return evaluateShellFileWrites(ctx, file)
 }
 
 func evaluateCallStmt(ctx *EvalContext, stmt *syntax.Stmt, call *syntax.CallExpr, depth int) Decision {
@@ -122,6 +127,9 @@ func evaluateCallStmt(ctx *EvalContext, stmt *syntax.Stmt, call *syntax.CallExpr
 		}
 	case cmdName == "git":
 		if d := checkGitResetHard(ctx, args[1:]); !d.Allow {
+			return d
+		}
+		if d := checkGitNoVerify(ctx, args[1:]); !d.Allow {
 			return d
 		}
 		if d := checkGitCommitEmDash(ctx, args[1:], stmt); !d.Allow {
@@ -213,7 +221,11 @@ func unwrapCommandArgs(args []*syntax.Word) []*syntax.Word {
 					break
 				}
 				if s == "-u" || s == "-C" || s == "-S" || s == "--unset" || s == "--chdir" || s == "--split-string" {
-					i += 2
+					if i+1 < len(cur) {
+						i += 2
+					} else {
+						i = len(cur)
+					}
 					continue
 				}
 				if strings.HasPrefix(s, "-") && s != "-" {
@@ -245,7 +257,11 @@ func unwrapCommandArgs(args []*syntax.Word) []*syntax.Word {
 				}
 				if s == "-u" || s == "-g" || s == "-C" || s == "-p" || s == "-h" || s == "-r" || s == "-t" || s == "-T" || s == "-D" || s == "-R" ||
 					s == "--user" || s == "--group" || s == "--chdir" || s == "--prompt" {
-					i += 2
+					if i+1 < len(cur) {
+						i += 2
+					} else {
+						i = len(cur)
+					}
 					continue
 				}
 				if strings.HasPrefix(s, "-") && s != "-" {
@@ -272,7 +288,11 @@ func unwrapCommandArgs(args []*syntax.Word) []*syntax.Word {
 					break
 				}
 				if s == "-s" || s == "--signal" || s == "-k" || s == "--kill-after" {
-					i += 2
+					if i+1 < len(cur) {
+						i += 2
+					} else {
+						i = len(cur)
+					}
 					continue
 				}
 				if strings.HasPrefix(s, "-") && s != "-" {
@@ -880,6 +900,49 @@ func checkGitResetHard(ctx *EvalContext, args []*syntax.Word) Decision {
 	}
 	if dirty {
 		return denyDecisionWithRepo(ruleGitResetHardDirty, denyReasonGitReset, resolveRepoFast(effectiveDir))
+	}
+	return allowDecision()
+}
+
+// Rule A7: block git commit --no-verify / -n and git push --no-verify.
+func checkGitNoVerify(ctx *EvalContext, args []*syntax.Word) Decision {
+	effectiveDir, subcmd, subArgs := parseGitCommand(ctx.CWD, args)
+	if subcmd != "commit" && subcmd != "push" {
+		return allowDecision()
+	}
+	for i := 0; i < len(subArgs); i++ {
+		s, ok := staticWord(subArgs[i])
+		if !ok {
+			continue
+		}
+		if s == "--" {
+			break
+		}
+		if s == "--no-verify" {
+			return denyDecisionWithRepo(ruleGitNoVerify, denyReasonGitNoVerify, resolveRepoFast(effectiveDir))
+		}
+		if subcmd == "commit" {
+			if s == "-m" || s == "-F" || s == "-C" || s == "-c" || s == "-t" || s == "--message" || s == "--file" ||
+				s == "--author" || s == "--date" || s == "--cleanup" || s == "--fixup" || s == "--squash" || s == "--trailer" {
+				i++
+				continue
+			}
+			if strings.HasPrefix(s, "-") && !strings.HasPrefix(s, "--") && len(s) > 1 {
+				flags := s[1:]
+				for idx := 0; idx < len(flags); idx++ {
+					ch := flags[idx]
+					if ch == 'n' {
+						return denyDecisionWithRepo(ruleGitNoVerify, denyReasonGitNoVerify, resolveRepoFast(effectiveDir))
+					}
+					if strings.ContainsRune("mFCct", rune(ch)) {
+						if idx == len(flags)-1 {
+							i++
+						}
+						break
+					}
+				}
+			}
+		}
 	}
 	return allowDecision()
 }

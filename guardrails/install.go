@@ -47,16 +47,28 @@ func InstallHooks(home, binPath string, dryRun bool, now func() time.Time) ([]In
 		},
 		{
 			name: "codex",
-			path: filepath.Join(home, ".codex", "hooks.json"),
+			path: resolveCodexHooksPath(home),
 			merge: func(doc map[string]any) error {
-				return mergeClaudeOrCodexHooks(doc, CLICodex, binPath, "Bash|shell|exec_command|shell_command", ".*slack.*|call_mcp_tool")
+				return mergeClaudeOrCodexHooks(
+					doc,
+					CLICodex,
+					binPath,
+					"Bash|shell|exec_command|shell_command|apply_patch",
+					".*slack.*|call_mcp_tool|Bash|shell|exec_command|shell_command",
+				)
 			},
 		},
 		{
 			name: "claude",
 			path: filepath.Join(home, ".claude", "settings.json"),
 			merge: func(doc map[string]any) error {
-				return mergeClaudeOrCodexHooks(doc, CLIClaude, binPath, "Bash|Edit|Write|MultiEdit", "mcp__.*slack.*|.*slack.*|Read")
+				return mergeClaudeOrCodexHooks(
+					doc,
+					CLIClaude,
+					binPath,
+					"Bash|Edit|Write|MultiEdit|NotebookEdit",
+					"mcp__.*slack.*|.*slack.*|Read",
+				)
 			},
 		},
 	}
@@ -200,17 +212,34 @@ func hookEntry(matcher, command string) map[string]any {
 	}
 }
 
+func resolveCodexHooksPath(home string) string {
+	if envDir := strings.TrimSpace(os.Getenv("CODEX_HOME")); envDir != "" {
+		if userHome, err := os.UserHomeDir(); err == nil && filepath.Clean(home) == filepath.Clean(userHome) {
+			return filepath.Join(envDir, "hooks.json")
+		}
+	}
+	return filepath.Join(home, ".codex", "hooks.json")
+}
+
+func quoteBinPathForCommand(binPath string) string {
+	if strings.ContainsAny(binPath, " \t\n'\"\\$`|&;<>()!*?") {
+		return "'" + strings.ReplaceAll(binPath, "'", `'\''`) + "'"
+	}
+	return binPath
+}
+
 func mergeAgyHooks(doc map[string]any, binPath string) error {
-	preCmd := fmt.Sprintf("%s hook --cli %s --event %s", binPath, CLIAgy, EventPreTool)
-	postCmd := fmt.Sprintf("%s hook --cli %s --event %s", binPath, CLIAgy, EventPostTool)
-	stopCmd := fmt.Sprintf("%s hook --cli %s --event %s", binPath, CLIAgy, EventStop)
+	quotedBin := quoteBinPathForCommand(binPath)
+	preCmd := fmt.Sprintf("%s hook --cli %s --event %s", quotedBin, CLIAgy, EventPreTool)
+	postCmd := fmt.Sprintf("%s hook --cli %s --event %s", quotedBin, CLIAgy, EventPostTool)
+	stopCmd := fmt.Sprintf("%s hook --cli %s --event %s", quotedBin, CLIAgy, EventStop)
 
 	doc["agent-guard"] = map[string]any{
 		"PreToolUse": []any{
-			hookEntry("run_command|edit_file|write_file", preCmd),
+			hookEntry("run_command|edit_file|write_file|replace_file_content|multi_replace_file_content|write_to_file|notebook_edit|sed_file", preCmd),
 		},
 		"PostToolUse": []any{
-			hookEntry("call_mcp_tool|.*slack.*|read_file", postCmd),
+			hookEntry("call_mcp_tool|.*slack.*|read_file|view_file", postCmd),
 		},
 		"Stop": []any{
 			map[string]any{
@@ -236,8 +265,9 @@ func mergeClaudeOrCodexHooks(doc map[string]any, cli, binPath, preMatcher, postM
 		doc["hooks"] = hooksObj
 	}
 
-	preCmd := fmt.Sprintf("%s hook --cli %s --event %s", binPath, cli, EventPreTool)
-	postCmd := fmt.Sprintf("%s hook --cli %s --event %s", binPath, cli, EventPostTool)
+	quotedBin := quoteBinPathForCommand(binPath)
+	preCmd := fmt.Sprintf("%s hook --cli %s --event %s", quotedBin, cli, EventPreTool)
+	postCmd := fmt.Sprintf("%s hook --cli %s --event %s", quotedBin, cli, EventPostTool)
 
 	preList, err := upsertHookGroup(hooksObj["PreToolUse"], hookEntry(preMatcher, preCmd), EventPreTool)
 	if err != nil {
@@ -255,52 +285,66 @@ func mergeClaudeOrCodexHooks(doc map[string]any, cli, binPath, preMatcher, postM
 }
 
 func upsertHookGroup(existing any, desired map[string]any, event string) ([]any, error) {
-	var list []any
-	if existing != nil {
-		arr, ok := existing.([]any)
+	if existing == nil {
+		return []any{desired}, nil
+	}
+	arr, ok := existing.([]any)
+	if !ok {
+		return nil, fmt.Errorf("expected array of hook groups")
+	}
+	list := make([]any, 0, len(arr)+1)
+	replaced := false
+	for _, item := range arr {
+		group, ok := item.(map[string]any)
 		if !ok {
-			return nil, fmt.Errorf("expected array of hook groups")
+			list = append(list, item)
+			continue
 		}
-		list = make([]any, 0, len(arr)+1)
-		replaced := false
-		for _, item := range arr {
-			if isAgentGuardGroup(item, event) {
-				if !replaced {
-					list = append(list, desired)
-					replaced = true
-				}
+		hooksRaw, hasHooks := group["hooks"].([]any)
+		if !hasHooks {
+			list = append(list, item)
+			continue
+		}
+		var kept []any
+		hadGuard := false
+		for _, h := range hooksRaw {
+			if isAgentGuardHookEntry(h, event) {
+				hadGuard = true
 				continue
 			}
+			kept = append(kept, h)
+		}
+		if !hadGuard {
 			list = append(list, item)
+			continue
+		}
+		// Preserve any unrelated sibling hooks that shared the same group.
+		if len(kept) > 0 {
+			clone := make(map[string]any, len(group))
+			for k, v := range group {
+				clone[k] = v
+			}
+			clone["hooks"] = kept
+			list = append(list, clone)
 		}
 		if !replaced {
 			list = append(list, desired)
+			replaced = true
 		}
-		return list, nil
 	}
-	return []any{desired}, nil
+	if !replaced {
+		list = append(list, desired)
+	}
+	return list, nil
 }
 
-func isAgentGuardGroup(item any, event string) bool {
-	group, ok := item.(map[string]any)
+func isAgentGuardHookEntry(h any, event string) bool {
+	hm, ok := h.(map[string]any)
 	if !ok {
 		return false
 	}
-	hooksRaw, ok := group["hooks"].([]any)
-	if !ok {
-		return false
-	}
-	for _, h := range hooksRaw {
-		hm, ok := h.(map[string]any)
-		if !ok {
-			continue
-		}
-		cmd, _ := hm["command"].(string)
-		if strings.Contains(cmd, "agent-guard") && strings.Contains(cmd, "hook") && strings.Contains(cmd, "--event "+event) {
-			return true
-		}
-	}
-	return false
+	cmd, _ := hm["command"].(string)
+	return strings.Contains(cmd, "agent-guard") && strings.Contains(cmd, "hook") && strings.Contains(cmd, "--event "+event)
 }
 
 func writeFileAtomic(path string, data []byte, perm os.FileMode) error {

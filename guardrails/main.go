@@ -76,9 +76,18 @@ func cmdHook(args []string, stdin io.Reader, stdout, stderr io.Writer, home stri
 		return 2
 	}
 
-	raw, err := io.ReadAll(io.LimitReader(stdin, maxHookStdinBytes))
+	raw, err := io.ReadAll(io.LimitReader(stdin, maxHookStdinBytes+1))
 	if err != nil {
 		fmt.Fprintf(stderr, "agent-guard: warn: read stdin (failing open): %v\n", err)
+		if eventVal == EventStop {
+			_ = WriteStopHookOutput(stdout, cliVal, StopDecision{})
+		} else {
+			_ = WriteHookOutput(stdout, cliVal, eventVal, allowDecision())
+		}
+		return 0
+	}
+	if len(raw) > maxHookStdinBytes {
+		fmt.Fprintf(stderr, "agent-guard: warn: hook stdin exceeded %d bytes (failing open)\n", maxHookStdinBytes)
 		if eventVal == EventStop {
 			_ = WriteStopHookOutput(stdout, cliVal, StopDecision{})
 		} else {
@@ -108,6 +117,7 @@ func cmdHook(args []string, stdin io.Reader, stdout, stderr io.Writer, home stri
 		CLI:       cliVal,
 		CWD:       in.CWD,
 		Home:      home,
+		Input:     in,
 		Policy:    policy,
 		CachePath: defaultCachePath(home),
 		StatsPath: defaultStatsPath(home),
@@ -175,7 +185,7 @@ func cmdHook(args []string, stdin io.Reader, stdout, stderr io.Writer, home stri
 	dec := allowDecision()
 	if in.Command != "" {
 		dec = EvaluateCommand(ctx, in.Command)
-	} else if in.FileToolKind == "edit" || in.FileToolKind == "write" {
+	} else if len(in.FileOps) > 0 || in.FileToolKind == "edit" || in.FileToolKind == "write" {
 		dec = EvaluateFileEdit(ctx, in)
 	}
 	if !dec.Allow {

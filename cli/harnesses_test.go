@@ -223,6 +223,7 @@ KEEP_ME = "1"
 		`# model_reasoning_effort = "low"`,
 		`model = "gpt-5.4" # inline comment`,
 		`model_reasoning_effort = "high"`,
+		`project_doc_max_bytes = 131072`,
 		`[projects."/tmp/repo"]`,
 		`trust_level = "trusted"`,
 		`# keep comment inside xagent section`,
@@ -278,12 +279,12 @@ func TestSyncHarnessesRespectsExistingOverridesAndEdgeCases(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Codex config has custom model_reasoning_effort="low" and NO [mcp_servers.xagent].
+	// Codex config has custom model_reasoning_effort="low", project_doc_max_bytes=262144, and NO [mcp_servers.xagent].
 	codexDir := filepath.Join(home, ".codex")
 	if err := os.MkdirAll(codexDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	codexOrig := "model_reasoning_effort = \"low\"\n\n[mcp_servers.other]\ncommand = \"other\"\n"
+	codexOrig := "model_reasoning_effort = \"low\"\nproject_doc_max_bytes = 262144\n\n[mcp_servers.other]\ncommand = \"other\"\n"
 	codexPath := filepath.Join(codexDir, "config.toml")
 	if err := os.WriteFile(codexPath, []byte(codexOrig), 0o600); err != nil {
 		t.Fatal(err)
@@ -323,16 +324,26 @@ func TestSyncHarnessesRespectsExistingOverridesAndEdgeCases(t *testing.T) {
 	// Verify Codex starting directly with [mcp_servers.xagent] on line 0 inserts cleanly.
 	codexStartSection := "[mcp_servers.xagent]\ncommand = \"xagent\"\n"
 	updated, changes := reconcileCodexTOML(codexStartSection)
-	if len(changes) != 2 {
-		t.Fatalf("expected 2 changes, got %v", changes)
+	if len(changes) != 3 {
+		t.Fatalf("expected 3 changes, got %v", changes)
 	}
-	want := "model_reasoning_effort = \"high\"\n\n[mcp_servers.xagent]\ncommand = \"xagent\"\ntool_timeout_sec = 660\n"
+	want := "model_reasoning_effort = \"high\"\nproject_doc_max_bytes = 131072\n\n[mcp_servers.xagent]\ncommand = \"xagent\"\ntool_timeout_sec = 660\n"
 	if updated != want {
 		t.Fatalf("unexpected codex output:\ngot:\n%s\nwant:\n%s", updated, want)
 	}
 	// Idempotent check.
 	if updated2, changes2 := reconcileCodexTOML(updated); len(changes2) != 0 || updated2 != updated {
 		t.Fatalf("reconcileCodexTOML not idempotent: changes=%v", changes2)
+	}
+
+	// Verify undersized project_doc_max_bytes is upgraded in place while preserving inline comments.
+	smallDocMax := "model_reasoning_effort = \"high\"\nproject_doc_max_bytes = 32768 # default\n"
+	bumped, bumpChanges := reconcileCodexTOML(smallDocMax)
+	if len(bumpChanges) != 1 || bumpChanges[0] != "project_doc_max_bytes=131072" {
+		t.Fatalf("expected project_doc_max_bytes bump, got %v", bumpChanges)
+	}
+	if bumped != "model_reasoning_effort = \"high\"\nproject_doc_max_bytes = 131072 # default\n" {
+		t.Fatalf("unexpected bumped TOML:\n%s", bumped)
 	}
 }
 

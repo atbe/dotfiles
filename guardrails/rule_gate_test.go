@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -57,6 +58,7 @@ func setupRuleGateTestRepo(t *testing.T) string {
 	}
 
 	mustMkdir(".git")
+	mustWrite(".git/HEAD", "ref: refs/heads/main\n")
 	mustWrite("AGENTS.md", "# Root rules\nLine 2\nLine 3\n")
 	mustWrite("pkg/AGENTS.md", "# Pkg rules\nLine 2\n")
 	mustWrite("pkg/web/AGENTS.md", "# Web rules\nLine 2\nLine 3\nLine 4\n")
@@ -303,8 +305,8 @@ func TestFeedbackRulesMechanicalEnforcementAndStats(t *testing.T) {
 		t.Fatalf("expected WEB-001 deny, got %q", out)
 	}
 
-	// 2. skipComments allows mentioning it in a comment line.
-	commentEdit := makeAgyEditPayload(t, "conv-fb", pkgCWD, targetPage, "<div/>", `// avoid type="checkbox"`)
+	// 2. skipComments allows mentioning it in a standalone comment line.
+	commentEdit := makeAgyEditPayload(t, "conv-fb", pkgCWD, targetPage, "export function Page()", "// avoid type=\"checkbox\"\nexport function Page()")
 	_, out, _ = runHookCLI(t, home, "agy", "pre-tool", commentEdit, now)
 	if strings.TrimSpace(out) != `{"decision":"allow"}` {
 		t.Fatalf("comment line should be skipped by skipComments, got %q", out)
@@ -388,4 +390,279 @@ func TestClaudeDroppedRootAgentsAndKillSwitch(t *testing.T) {
 	if out != "" {
 		t.Fatalf("expected kill switch to allow edit, got %q", out)
 	}
+}
+
+func TestHardenedRuleGateAndBypassCloses(t *testing.T) {
+	now := time.Date(2026, 12, 10, 20, 0, 0, 0, time.UTC)
+
+	t.Run("parallel_read_stamp_race_free", func(t *testing.T) {
+		home := t.TempDir()
+		repo := setupRuleGateTestRepo(t)
+		pkgCWD := filepath.Join(repo, "pkg")
+		docA := filepath.Join(repo, "pkg", "web", "AGENTS.md")
+		docB := filepath.Join(repo, "pkg", ".agents", "compiled", "web.md")
+
+		var wg sync.WaitGroup
+		for _, doc := range []string{docA, docB} {
+			doc := doc
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				payload := makeAgyReadPayload(t, "conv-race", pkgCWD, doc, 0, 0)
+				runHookCLI(t, home, "agy", "post-tool", payload, now)
+			}()
+		}
+		wg.Wait()
+
+		target := filepath.Join(repo, "pkg", "web", "src", "Page.tsx")
+		edit := makeAgyEditPayload(t, "conv-race", pkgCWD, target, "<div/>", "<main/>")
+		_, out, _ := runHookCLI(t, home, "agy", "pre-tool", edit, now)
+		if strings.TrimSpace(out) != `{"decision":"allow"}` {
+			t.Fatalf("expected allow after concurrent full reads, got %q", out)
+		}
+	})
+
+	t.Run("post_edit_reconstruction_catches_fragment_and_ratchet", func(t *testing.T) {
+		home := t.TempDir()
+		repo := setupRuleGateTestRepo(t)
+		pkgCWD := filepath.Join(repo, "pkg")
+		target := filepath.Join(repo, "pkg", "web", "src", "Page.tsx")
+		if err := os.WriteFile(target, []byte("export function Page() { return <input type=\"text\" />; }\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runHookCLI(t, home, "agy", "post-tool", makeAgyReadPayload(t, "conv-frag", pkgCWD, filepath.Join(repo, "pkg", "web", "AGENTS.md"), 0, 0), now)
+		runHookCLI(t, home, "agy", "post-tool", makeAgyReadPayload(t, "conv-frag", pkgCWD, filepath.Join(repo, "pkg", ".agents", "compiled", "web.md"), 0, 0), now)
+
+		// Replacing only "text" with "checkbox" still creates type="checkbox" on the full post-edit line.
+		edit := makeAgyEditPayload(t, "conv-frag", pkgCWD, target, `"text"`, `"checkbox"`)
+		_, out, _ := runHookCLI(t, home, "agy", "pre-tool", edit, now)
+		if !strings.Contains(out, `"decision":"deny"`) || !strings.Contains(out, "[WEB-001]") {
+			t.Fatalf("fragment edit must trigger WEB-001 via reconstructed post-edit line, got %q", out)
+		}
+	})
+
+	t.Run("markdown_hash_heading_not_skipped_as_comment", func(t *testing.T) {
+		home := t.TempDir()
+		repo := setupRuleGateTestRepo(t)
+		fbPath := filepath.Join(repo, "pkg", ".agents", "feedback-rules.json")
+		fbJSON := `{
+  "version": 1,
+  "rules": [
+    {
+      "id": "MD-001",
+      "title": "No forbidden heading token",
+      "scope": ["docs/**/*.md"],
+      "tier": "mechanical",
+      "status": "active",
+      "source": "test",
+      "addedAt": "2026-12-10",
+      "rule": "No FORBIDDEN_TOKEN in docs.",
+      "check": {
+        "kind": "added_line_regex",
+        "pattern": "FORBIDDEN_TOKEN",
+        "skipComments": true
+      }
+    }
+  ]
+}`
+		if err := os.WriteFile(fbPath, []byte(fbJSON), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		docFile := filepath.Join(repo, "docs", "guide.md")
+		if err := os.MkdirAll(filepath.Dir(docFile), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(docFile, []byte("# Title\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		edit := makeAgyEditPayload(t, "conv-md", repo, docFile, "# Title", "# FORBIDDEN_TOKEN")
+		_, out, _ := runHookCLI(t, home, "agy", "pre-tool", edit, now)
+		if !strings.Contains(out, `"decision":"deny"`) || !strings.Contains(out, "[MD-001]") {
+			t.Fatalf("markdown heading must not be skipped by skipComments, got %q", out)
+		}
+	})
+
+	t.Run("codex_apply_patch_and_bash_cat_stamp", func(t *testing.T) {
+		home := t.TempDir()
+		repo := setupRuleGateTestRepo(t)
+		pkgCWD := filepath.Join(repo, "pkg")
+		patchBody := strings.Join([]string{
+			"*** Begin Patch",
+			"*** Update File: web/src/Page.tsx",
+			"@@",
+			"-export function Page() { return <div/>; }",
+			"+export function Page() { return <input type=\"checkbox\" />; }",
+			"*** End Patch",
+		}, "\n")
+		patchPayload, _ := json.Marshal(map[string]any{
+			"session_id": "codex-s1",
+			"cwd":        pkgCWD,
+			"tool_name":  "apply_patch",
+			"tool_input": map[string]any{"command": patchBody},
+		})
+		// First blocked by rule-read gate.
+		_, out, _ := runHookCLI(t, home, "codex", "pre-tool", string(patchPayload), now)
+		if !strings.Contains(out, `"permissionDecision":"deny"`) || !strings.Contains(out, "pkg/web/AGENTS.md") {
+			t.Fatalf("codex apply_patch must hit rule gate first, got %q", out)
+		}
+		// Codex reads both docs via Bash cat; PostToolUse stamps them.
+		agentsContent, _ := os.ReadFile(filepath.Join(repo, "pkg", "web", "AGENTS.md"))
+		compiledContent, _ := os.ReadFile(filepath.Join(repo, "pkg", ".agents", "compiled", "web.md"))
+		catPayload, _ := json.Marshal(map[string]any{
+			"session_id":    "codex-s1",
+			"cwd":           pkgCWD,
+			"tool_name":     "Bash",
+			"tool_input":    map[string]any{"command": "cat web/AGENTS.md .agents/compiled/web.md"},
+			"tool_response": string(agentsContent) + "\n" + string(compiledContent),
+		})
+		runHookCLI(t, home, "codex", "post-tool", string(catPayload), now)
+
+		// Now rule gate passes and WEB-001 mechanical check blocks raw checkbox.
+		_, out, _ = runHookCLI(t, home, "codex", "pre-tool", string(patchPayload), now)
+		if !strings.Contains(out, `"permissionDecision":"deny"`) || !strings.Contains(out, "[WEB-001]") {
+			t.Fatalf("expected WEB-001 deny on codex apply_patch after cat stamps, got %q", out)
+		}
+	})
+
+	t.Run("claude_truncated_read_response_not_stamped", func(t *testing.T) {
+		home := t.TempDir()
+		repo := setupRuleGateTestRepo(t)
+		pkgCWD := filepath.Join(repo, "pkg")
+		compiledWeb := filepath.Join(repo, "pkg", ".agents", "compiled", "web.md")
+		truncRead, _ := json.Marshal(map[string]any{
+			"session_id": "claude-trunc",
+			"cwd":        pkgCWD,
+			"tool_name":  "Read",
+			"tool_input": map[string]any{"file_path": compiledWeb},
+			"tool_response": map[string]any{
+				"file": map[string]any{
+					"startLine":  1,
+					"numLines":   2000,
+					"totalLines": 2500,
+				},
+			},
+		})
+		runHookCLI(t, home, "claude", "post-tool", string(truncRead), now)
+
+		target := filepath.Join(repo, "pkg", "web", "src", "Page.tsx")
+		editPayload, _ := json.Marshal(map[string]any{
+			"session_id": "claude-trunc",
+			"cwd":        pkgCWD,
+			"tool_name":  "Edit",
+			"tool_input": map[string]any{"file_path": target, "old_string": "<div/>", "new_string": "<main/>"},
+		})
+		_, out, _ := runHookCLI(t, home, "claude", "pre-tool", string(editPayload), now)
+		if !strings.Contains(out, "compiled/web.md") {
+			t.Fatalf("truncated Claude Read response must not stamp compiled/web.md, got %q", out)
+		}
+	})
+
+	t.Run("shell_write_redirect_and_sed_i_enforced", func(t *testing.T) {
+		home := t.TempDir()
+		repo := setupRuleGateTestRepo(t)
+		pkgCWD := filepath.Join(repo, "pkg")
+
+		sedPayload, _ := json.Marshal(map[string]any{
+			"conversationId": "conv-shell",
+			"cwd":            pkgCWD,
+			"toolCall": map[string]any{
+				"name": "run_command",
+				"args": map[string]any{"CommandLine": "sed -i 's/div/main/' web/src/Page.tsx"},
+			},
+		})
+		_, out, _ := runHookCLI(t, home, "agy", "pre-tool", string(sedPayload), now)
+		if !strings.Contains(out, `"decision":"deny"`) || !strings.Contains(out, "pkg/web/AGENTS.md") {
+			t.Fatalf("sed -i shell write must hit rule gate, got %q", out)
+		}
+
+		redirPayload, _ := json.Marshal(map[string]any{
+			"conversationId": "conv-shell",
+			"cwd":            pkgCWD,
+			"toolCall": map[string]any{
+				"name": "run_command",
+				"args": map[string]any{"CommandLine": "echo hi > web/src/blog/post.mdx"},
+			},
+		})
+		_, out, _ = runHookCLI(t, home, "agy", "pre-tool", string(redirPayload), now)
+		if !strings.Contains(out, `"decision":"deny"`) {
+			t.Fatalf("shell redirect into scoped file must be denied, got %q", out)
+		}
+	})
+
+	t.Run("env_and_sudo_trailing_flag_no_panic_and_git_no_verify_denied", func(t *testing.T) {
+		ctx := &EvalContext{CLI: CLIAgy, CWD: "/tmp", Now: func() time.Time { return now }}
+		if d := EvaluateCommand(ctx, "env -u"); !d.Allow {
+			t.Fatalf("expected allow for trailing env -u without panic, got %+v", d)
+		}
+		if d := EvaluateCommand(ctx, "sudo -u"); !d.Allow {
+			t.Fatalf("expected allow for trailing sudo -u without panic, got %+v", d)
+		}
+		if d := EvaluateCommand(ctx, "git commit --no-verify -m 'bypass'"); d.Allow || d.Rule != ruleGitNoVerify {
+			t.Fatalf("expected git commit --no-verify deny, got %+v", d)
+		}
+		if d := EvaluateCommand(ctx, "git commit -nm 'bypass'"); d.Allow || d.Rule != ruleGitNoVerify {
+			t.Fatalf("expected git commit -nm deny, got %+v", d)
+		}
+		if d := EvaluateCommand(ctx, "git push -n origin main"); !d.Allow {
+			t.Fatalf("git push -n is --dry-run and must be allowed, got %+v", d)
+		}
+		if d := EvaluateCommand(ctx, "git push --no-verify origin main"); d.Allow || d.Rule != ruleGitNoVerify {
+			t.Fatalf("expected git push --no-verify deny, got %+v", d)
+		}
+	})
+
+	t.Run("invalid_empty_git_dir_ignored_and_brace_glob_and_dotdot_filename", func(t *testing.T) {
+		dir := t.TempDir()
+		// Empty .git dir without HEAD must not be treated as a git root.
+		if err := os.MkdirAll(filepath.Join(dir, ".git"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if got := findGitRoot(dir); got != "" {
+			t.Fatalf("empty .git dir without HEAD should not be a git root, got %q", got)
+		}
+		if !matchGlob("src/**/*.{ts,tsx}", "src/ui/Button.tsx") {
+			t.Fatalf("expected brace glob to match .tsx")
+		}
+		if !matchGlob("docs/café/*.md", "docs/café/readme.md") {
+			t.Fatalf("expected UTF-8 rune glob to match")
+		}
+		if _, ok := resolveRepoRelativeFile(dir, "src/foo..bar.ts"); !ok {
+			t.Fatalf("filename containing '..' inside a segment must be allowed")
+		}
+		if _, ok := resolveRepoRelativeFile(dir, "src/../outside.ts"); ok {
+			t.Fatalf("path traversal segment '..' must be rejected")
+		}
+	})
+
+	t.Run("stamp_ttl_expiry_and_subagent_isolation", func(t *testing.T) {
+		home := t.TempDir()
+		repo := setupRuleGateTestRepo(t)
+		pkgCWD := filepath.Join(repo, "pkg")
+		target := filepath.Join(repo, "pkg", "web", "src", "Page.tsx")
+		runHookCLI(t, home, "agy", "post-tool", makeAgyReadPayload(t, "conv-ttl", pkgCWD, filepath.Join(repo, "pkg", "web", "AGENTS.md"), 0, 0), now)
+		runHookCLI(t, home, "agy", "post-tool", makeAgyReadPayload(t, "conv-ttl", pkgCWD, filepath.Join(repo, "pkg", ".agents", "compiled", "web.md"), 0, 0), now)
+
+		// 5 hours later (>4h TTL) -> must re-read.
+		later := now.Add(5 * time.Hour)
+		edit := makeAgyEditPayload(t, "conv-ttl", pkgCWD, target, "<div/>", "<main/>")
+		_, out, _ := runHookCLI(t, home, "agy", "pre-tool", edit, later)
+		if !strings.Contains(out, `"decision":"deny"`) {
+			t.Fatalf("expired read stamp (>4h) must deny, got %q", out)
+		}
+
+		// Subagent with different agent_id must not inherit parent's fresh stamp.
+		subEdit, _ := json.Marshal(map[string]any{
+			"conversationId": "conv-ttl",
+			"agentId":        "subagent-7",
+			"cwd":            pkgCWD,
+			"toolCall": map[string]any{
+				"name": "edit_file",
+				"args": map[string]any{"Path": target, "Target": "<div/>", "Replacement": "<main/>"},
+			},
+		})
+		_, out, _ = runHookCLI(t, home, "agy", "pre-tool", string(subEdit), now)
+		if !strings.Contains(out, `"decision":"deny"`) {
+			t.Fatalf("subagent must not inherit parent read stamp, got %q", out)
+		}
+	})
 }

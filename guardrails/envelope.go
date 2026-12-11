@@ -18,6 +18,16 @@ const (
 	EventStop     = "stop"
 )
 
+// FileOp represents one normalized file mutation (single-file edit/write or one
+// file entry inside a multi-file patch).
+type FileOp struct {
+	Kind         string      // "edit", "write", "delete"
+	Path         string
+	NewPath      string
+	EditPairs    [][2]string
+	WriteContent string
+}
+
 // HookInput is the normalized representation of a hook payload across Claude,
 // Codex, and AGY.
 type HookInput struct {
@@ -33,24 +43,31 @@ type HookInput struct {
 	ToolError          string
 	ConversationID     string
 	RootConversationID string
+	AgentID            string
 	TerminationReason  string
 	ExecutionNum       int
 	TranscriptPath     string
 	ModelName          string
 
-	// File tool fields populated for read/edit/write tools across CLIs.
-	FilePath       string
-	FileToolKind   string // "read", "edit", "write", or ""
-	EditOld        string
-	EditNew        string
-	EditPairs      [][2]string
-	WriteContent   string
-	ReadStartLine  int
-	ReadEndLine    int
-	ReadByteOffset int
-	ReadHasStart   bool
-	ReadHasEnd     bool
-	ReadHasOffset  bool
+	// File tool fields populated for read/edit/write/patch tools across CLIs.
+	FilePath           string
+	FileToolKind       string // "read", "edit", "write", or ""
+	EditOld            string
+	EditNew            string
+	EditPairs          [][2]string
+	WriteContent       string
+	FileOps            []FileOp
+	ReadStartLine      int
+	ReadEndLine        int
+	ReadByteOffset     int
+	ReadHasStart       bool
+	ReadHasEnd         bool
+	ReadHasOffset      bool
+	ReadRespHasLines   bool
+	ReadRespStartLine  int
+	ReadRespNumLines   int
+	ReadRespTotalLines int
+	ToolResponseText   string
 }
 
 // Decision is the result of evaluating a PreToolUse hook.
@@ -75,6 +92,7 @@ func denyDecisionWithRepo(rule, reason, repo string) Decision {
 
 type claudeCodexPayload struct {
 	SessionID    string          `json:"session_id"`
+	AgentID      string          `json:"agent_id"`
 	ToolName     string          `json:"tool_name"`
 	ToolInput    json.RawMessage `json:"tool_input"`
 	Arguments    json.RawMessage `json:"arguments"`
@@ -89,17 +107,20 @@ type agyPayload struct {
 		Name string          `json:"name"`
 		Args json.RawMessage `json:"args"`
 	} `json:"toolCall"`
-	ConversationID     string   `json:"conversationId"`
-	RootConversationID string   `json:"rootConversationId"`
-	TerminationReason  string   `json:"terminationReason"`
-	ExecutionNum       int      `json:"executionNum"`
-	ContinuationActive bool     `json:"continuationActive"`
-	FullyIdle          bool     `json:"fullyIdle"`
-	TranscriptPath     string   `json:"transcriptPath"`
-	ModelName          string   `json:"modelName"`
-	CWD                string   `json:"cwd"`
-	WorkspacePaths     []string `json:"workspacePaths"`
-	Error              string   `json:"error"`
+	ConversationID     string          `json:"conversationId"`
+	RootConversationID string          `json:"rootConversationId"`
+	AgentID            string          `json:"agentId"`
+	TerminationReason  string          `json:"terminationReason"`
+	ExecutionNum       int             `json:"executionNum"`
+	ContinuationActive bool            `json:"continuationActive"`
+	FullyIdle          bool            `json:"fullyIdle"`
+	TranscriptPath     string          `json:"transcriptPath"`
+	ModelName          string          `json:"modelName"`
+	CWD                string          `json:"cwd"`
+	WorkspacePaths     []string        `json:"workspacePaths"`
+	Error              string          `json:"error"`
+	ToolResponse       json.RawMessage `json:"toolResponse"`
+	ToolResult         json.RawMessage `json:"toolResult"`
 }
 
 // ParseHookInput decodes stdin JSON according to cli and normalizes it.
@@ -122,7 +143,9 @@ func ParseHookInput(cli, event string, data []byte) (*HookInput, error) {
 			CWD:            p.CWD,
 			ToolError:      p.Error,
 			ConversationID: p.SessionID,
+			AgentID:        p.AgentID,
 		}
+		populateToolResponseFields(in, p.ToolResponse)
 		rawArgs := p.ToolInput
 		if len(bytes.TrimSpace(rawArgs)) == 0 || bytes.Equal(bytes.TrimSpace(rawArgs), []byte("null")) {
 			rawArgs = p.Arguments
@@ -164,10 +187,16 @@ func ParseHookInput(cli, event string, data []byte) (*HookInput, error) {
 			ToolError:          p.Error,
 			ConversationID:     p.ConversationID,
 			RootConversationID: p.RootConversationID,
+			AgentID:            p.AgentID,
 			TerminationReason:  p.TerminationReason,
 			ExecutionNum:       p.ExecutionNum,
 			TranscriptPath:     p.TranscriptPath,
 			ModelName:          p.ModelName,
+		}
+		if len(bytes.TrimSpace(p.ToolResponse)) > 0 {
+			populateToolResponseFields(in, p.ToolResponse)
+		} else if len(bytes.TrimSpace(p.ToolResult)) > 0 {
+			populateToolResponseFields(in, p.ToolResult)
 		}
 		if p.ToolCall == nil {
 			return in, nil
@@ -294,6 +323,43 @@ func intFromMap(m map[string]any, keys ...string) (int, bool) {
 	return 0, false
 }
 
+func populateToolResponseFields(in *HookInput, raw json.RawMessage) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return
+	}
+	var s string
+	if err := json.Unmarshal(trimmed, &s); err == nil {
+		in.ToolResponseText = s
+		return
+	}
+	m := decodeJSONMap(trimmed)
+	if m == nil {
+		return
+	}
+	if txt := stringFromMap(m, "stdout", "output", "content", "text", "result"); txt != "" {
+		in.ToolResponseText = txt
+	}
+	if fileRaw, ok := m["file"]; ok {
+		if fm := anyToMap(fileRaw); fm != nil {
+			startLine, hasStart := intFromMap(fm, "startLine", "start_line")
+			numLines, hasNum := intFromMap(fm, "numLines", "num_lines")
+			totalLines, hasTotal := intFromMap(fm, "totalLines", "total_lines")
+			if hasTotal && (hasStart || hasNum) {
+				in.ReadRespHasLines = true
+				in.ReadRespStartLine = startLine
+				in.ReadRespNumLines = numLines
+				in.ReadRespTotalLines = totalLines
+			}
+			if in.ToolResponseText == "" {
+				if txt := stringFromMap(fm, "content"); txt != "" {
+					in.ToolResponseText = txt
+				}
+			}
+		}
+	}
+}
+
 func populateFileToolFields(in *HookInput, cli, toolName string, argsMap map[string]any) {
 	if in == nil || argsMap == nil || toolName == "" {
 		return
@@ -323,10 +389,11 @@ func populateFileToolFields(in *HookInput, cli, toolName string, argsMap map[str
 			in.ReadHasOffset = true
 		}
 
-	case lower == "edit_file" || lower == "edit" || lower == "multiedit" || lower == "replace_file_content":
+	case lower == "edit_file" || lower == "edit" || lower == "multiedit" || lower == "replace_file_content" || lower == "multi_replace_file_content":
 		in.FileToolKind = "edit"
 		in.FilePath = stringFromMap(argsMap, "Path", "file_path", "TargetFile", "path")
-		if lower == "multiedit" {
+		switch lower {
+		case "multiedit":
 			if rawEdits, ok := argsMap["edits"].([]any); ok {
 				for _, item := range rawEdits {
 					em, ok := item.(map[string]any)
@@ -338,18 +405,209 @@ func populateFileToolFields(in *HookInput, cli, toolName string, argsMap map[str
 					in.EditPairs = append(in.EditPairs, [2]string{oldStr, newStr})
 				}
 			}
-		} else {
+		case "multi_replace_file_content":
+			if rawChunks, ok := argsMap["ReplacementChunks"].([]any); ok {
+				for _, item := range rawChunks {
+					em, ok := item.(map[string]any)
+					if !ok {
+						continue
+					}
+					oldStr := stringFromMap(em, "TargetContent", "old_string", "Target")
+					newStr := stringFromMap(em, "ReplacementContent", "new_string", "Replacement")
+					in.EditPairs = append(in.EditPairs, [2]string{oldStr, newStr})
+				}
+			}
+		default:
 			in.EditOld = stringFromMap(argsMap, "Target", "old_string", "TargetContent", "oldString")
 			in.EditNew = stringFromMap(argsMap, "Replacement", "new_string", "ReplacementContent", "newString")
 			in.EditPairs = [][2]string{{in.EditOld, in.EditNew}}
+		}
+		if in.FilePath != "" {
+			in.FileOps = []FileOp{{
+				Kind:      "edit",
+				Path:      in.FilePath,
+				EditPairs: in.EditPairs,
+			}}
+		}
+
+	case lower == "notebookedit" || lower == "notebook_edit":
+		in.FilePath = stringFromMap(argsMap, "notebook_path", "Path", "file_path", "path")
+		editMode := strings.ToLower(strings.TrimSpace(stringFromMap(argsMap, "edit_mode", "editMode")))
+		newSource := stringFromMap(argsMap, "new_source", "newSource", "Content", "content", "Replacement")
+		if editMode == "delete" {
+			in.FileToolKind = "edit"
+			if in.FilePath != "" {
+				in.FileOps = []FileOp{{Kind: "delete", Path: in.FilePath}}
+			}
+		} else {
+			in.FileToolKind = "edit"
+			if newSource != "" {
+				in.EditNew = newSource
+				in.EditPairs = [][2]string{{"", newSource}}
+			}
+			if in.FilePath != "" {
+				in.FileOps = []FileOp{{
+					Kind:      "edit",
+					Path:      in.FilePath,
+					EditPairs: in.EditPairs,
+				}}
+			}
+		}
+
+	case lower == "sed_file":
+		in.FileToolKind = "edit"
+		in.FilePath = stringFromMap(argsMap, "Path", "file_path", "TargetFile", "path")
+		oldStr := stringFromMap(argsMap, "Pattern", "pattern", "Target", "old_string")
+		newStr := stringFromMap(argsMap, "Replacement", "replacement", "new_string")
+		if oldStr != "" || newStr != "" {
+			in.EditOld = oldStr
+			in.EditNew = newStr
+			in.EditPairs = [][2]string{{oldStr, newStr}}
+		}
+		if in.FilePath != "" {
+			in.FileOps = []FileOp{{
+				Kind:      "edit",
+				Path:      in.FilePath,
+				EditPairs: in.EditPairs,
+			}}
 		}
 
 	case lower == "write_file" || lower == "write" || lower == "write_to_file":
 		in.FileToolKind = "write"
 		in.FilePath = stringFromMap(argsMap, "Path", "file_path", "TargetFile", "path")
 		in.WriteContent = stringFromMap(argsMap, "Content", "content", "CodeContent")
+		if in.FilePath != "" {
+			in.FileOps = []FileOp{{
+				Kind:         "write",
+				Path:         in.FilePath,
+				WriteContent: in.WriteContent,
+			}}
+		}
+
+	case lower == "apply_patch":
+		// Codex sends the patch body under tool_input.command (or input/patch).
+		patchBody := stringFromMap(argsMap, "command", "input", "patch", "Patch")
+		ops := parseApplyPatchOps(patchBody)
+		if len(ops) > 0 {
+			in.FileToolKind = "edit"
+			in.FileOps = ops
+			in.FilePath = ops[0].Path
+			if ops[0].Kind == "write" {
+				in.WriteContent = ops[0].WriteContent
+			} else {
+				in.EditPairs = ops[0].EditPairs
+			}
+		}
 	}
 	_ = cli
+}
+
+// parseApplyPatchOps parses the Codex apply_patch format (*** Begin Patch ... *** End Patch)
+// into per-file FileOp entries supporting Add File, Update File (with optional Move to), and Delete File.
+func parseApplyPatchOps(patch string) []FileOp {
+	if strings.TrimSpace(patch) == "" {
+		return nil
+	}
+	lines := strings.Split(strings.ReplaceAll(patch, "\r\n", "\n"), "\n")
+	var ops []FileOp
+	i := 0
+	for i < len(lines) {
+		line := lines[i]
+		switch {
+		case strings.HasPrefix(line, "*** Add File: "):
+			p := strings.TrimSpace(strings.TrimPrefix(line, "*** Add File: "))
+			i++
+			var bodyLines []string
+			for i < len(lines) && !isPatchDirective(lines[i]) {
+				if strings.HasPrefix(lines[i], "+") {
+					bodyLines = append(bodyLines, lines[i][1:])
+				} else {
+					bodyLines = append(bodyLines, lines[i])
+				}
+				i++
+			}
+			if p != "" {
+				ops = append(ops, FileOp{
+					Kind:         "write",
+					Path:         p,
+					WriteContent: strings.Join(bodyLines, "\n"),
+				})
+			}
+
+		case strings.HasPrefix(line, "*** Delete File: "):
+			p := strings.TrimSpace(strings.TrimPrefix(line, "*** Delete File: "))
+			i++
+			if p != "" {
+				ops = append(ops, FileOp{Kind: "delete", Path: p})
+			}
+
+		case strings.HasPrefix(line, "*** Update File: "):
+			p := strings.TrimSpace(strings.TrimPrefix(line, "*** Update File: "))
+			i++
+			newPath := ""
+			if i < len(lines) && strings.HasPrefix(lines[i], "*** Move to: ") {
+				newPath = strings.TrimSpace(strings.TrimPrefix(lines[i], "*** Move to: "))
+				i++
+			}
+			var pairs [][2]string
+			var oldLines, newLines []string
+			flushHunk := func() {
+				if len(oldLines) > 0 || len(newLines) > 0 {
+					pairs = append(pairs, [2]string{
+						strings.Join(oldLines, "\n"),
+						strings.Join(newLines, "\n"),
+					})
+					oldLines = nil
+					newLines = nil
+				}
+			}
+			for i < len(lines) && !isPatchDirective(lines[i]) {
+				cur := lines[i]
+				i++
+				if strings.HasPrefix(cur, "@@") {
+					flushHunk()
+					continue
+				}
+				if cur == "*** End of File" {
+					continue
+				}
+				if len(cur) == 0 {
+					oldLines = append(oldLines, "")
+					newLines = append(newLines, "")
+					continue
+				}
+				switch cur[0] {
+				case ' ':
+					oldLines = append(oldLines, cur[1:])
+					newLines = append(newLines, cur[1:])
+				case '-':
+					oldLines = append(oldLines, cur[1:])
+				case '+':
+					newLines = append(newLines, cur[1:])
+				}
+			}
+			flushHunk()
+			if p != "" {
+				ops = append(ops, FileOp{
+					Kind:      "edit",
+					Path:      p,
+					NewPath:   newPath,
+					EditPairs: pairs,
+				})
+			}
+
+		default:
+			i++
+		}
+	}
+	return ops
+}
+
+func isPatchDirective(line string) bool {
+	return strings.HasPrefix(line, "*** Add File: ") ||
+		strings.HasPrefix(line, "*** Delete File: ") ||
+		strings.HasPrefix(line, "*** Update File: ") ||
+		strings.HasPrefix(line, "*** End Patch")
 }
 
 func stringFromMap(m map[string]any, keys ...string) string {

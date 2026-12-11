@@ -21,6 +21,7 @@ const (
 	ruleShellPkillF           = "shell.pkill-f"
 	ruleShellNestedBashC      = "shell.nested-bash-c"
 	ruleGitResetHardDirty     = "git.reset-hard-dirty"
+	ruleGitNoVerify           = "git.no-verify"
 	ruleTextEmDash            = "text.em-dash"
 	ruleMergeBlocksGate       = "merge.blocks-gate"
 	ruleMergeNoSquash         = "merge.no-squash"
