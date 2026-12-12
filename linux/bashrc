@@ -44,6 +44,9 @@ export NVM_DIR="$HOME/.nvm"
 [ -x /home/linuxbrew/.linuxbrew/bin/brew ] && eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv bash)"
 [ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
 export PATH="$HOME/.local/bin:$PATH"
+if [ -n "${REX_BLOCK:-}" ] && [ -x "$HOME/.local/bin/rex-open" ]; then
+  export BROWSER="$HOME/.local/bin/rex-open"
+fi
 
 # >>> grok installer >>>
 export PATH="$HOME/.grok/bin:$PATH"

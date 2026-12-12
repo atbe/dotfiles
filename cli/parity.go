@@ -54,8 +54,8 @@ type ParityReport struct {
 	DriftIssues []string           `json:"drift_issues,omitempty"`
 }
 
-var parityTrackedBinaries = []string{"dotfiles", "agent-guard", "rex-resume", "subhop", "xagent"}
-var parityVCSBinaries = []string{"dotfiles", "agent-guard", "rex-resume"}
+var parityTrackedBinaries = []string{"dotfiles", "agent-guard", "rex-resume", "rex-link", "subhop", "xagent"}
+var parityVCSBinaries = []string{"dotfiles", "agent-guard", "rex-resume", "rex-link"}
 
 func parseHostsText(raw string) []string {
 	var out []string

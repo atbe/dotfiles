@@ -469,6 +469,103 @@ func installRexResume(home string, dryRun bool, col colors) {
 	}
 }
 
+func buildRexLinkBinaries(repo, home string) error {
+	linkDir := filepath.Join(repo, "rex-link")
+	if !fileExists(filepath.Join(linkDir, "go.mod")) {
+		return fmt.Errorf("rex-link/go.mod not found")
+	}
+	goBin, err := exec.LookPath("go")
+	if err != nil {
+		return fmt.Errorf("no go binary: %w", err)
+	}
+	binDir := filepath.Join(home, ".local", "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		return err
+	}
+
+	buildAtomic := func(goos, goarch, outPath string) error {
+		tmpFile, err := os.CreateTemp(binDir, ".tmp-rex-link-*")
+		if err != nil {
+			return err
+		}
+		tmpPath := tmpFile.Name()
+		_ = tmpFile.Close()
+		defer os.Remove(tmpPath)
+
+		cmd := exec.Command(goBin, "build", "-ldflags=-s -w", "-o", tmpPath, ".")
+		cmd.Dir = linkDir
+		env := append(os.Environ(), "CGO_ENABLED=0")
+		if goos != "" {
+			env = append(env, "GOOS="+goos)
+		}
+		if goarch != "" {
+			env = append(env, "GOARCH="+goarch)
+		}
+		cmd.Env = env
+		if out, err := cmd.CombinedOutput(); err != nil {
+			return fmt.Errorf("%v: %s", err, strings.TrimSpace(string(out)))
+		}
+		if err := os.Chmod(tmpPath, 0o755); err != nil {
+			return err
+		}
+		return os.Rename(tmpPath, outPath)
+	}
+
+	if err := buildAtomic("", "", filepath.Join(binDir, "rex-link")); err != nil {
+		return err
+	}
+	for _, arch := range []string{"amd64", "arm64"} {
+		outPath := filepath.Join(binDir, "rex-link-linux-"+arch)
+		if err := buildAtomic("linux", arch, outPath); err != nil {
+			return fmt.Errorf("linux/%s: %w", arch, err)
+		}
+	}
+	return nil
+}
+
+func buildRexLink(repo, home string, dryRun bool, col colors) {
+	linkDir := filepath.Join(repo, "rex-link")
+	if !fileExists(filepath.Join(linkDir, "go.mod")) {
+		return
+	}
+	if _, err := exec.LookPath("go"); err != nil {
+		fmt.Printf("%s(rex-link not built: no go)%s\n", col.skip, col.reset)
+		return
+	}
+	binDir := filepath.Join(home, ".local", "bin")
+	if dryRun {
+		fmt.Printf("%s plan build rex-link -> %s%s\n", col.ok, binDir, col.reset)
+		return
+	}
+	if err := buildRexLinkBinaries(repo, home); err != nil {
+		fmt.Printf("%s(rex-link build failed: %v)%s\n", col.warn, err, col.reset)
+		return
+	}
+	fmt.Printf("%s  built rex-link (+ linux amd64/arm64)%s\n", col.ok, col.reset)
+}
+
+func installRexLink(home string, dryRun bool, col colors) {
+	if findRexCLI(home) == "" {
+		return
+	}
+	bin := filepath.Join(home, ".local", "bin", "rex-link")
+	if dryRun {
+		fmt.Printf("%s plan rex-link: install rex-open shim (Linux) or LaunchAgent daemon (macOS)%s\n", col.ok, col.reset)
+		return
+	}
+	if !fileExists(bin) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, "install")
+	if out, err := cmd.CombinedOutput(); err == nil {
+		fmt.Printf("%s install rex-link (%s)%s\n", col.ok, strings.TrimSpace(string(out)), col.reset)
+	} else {
+		fmt.Printf("%s(rex-link install skipped: %v: %s)%s\n", col.warn, err, strings.TrimSpace(string(out)), col.reset)
+	}
+}
+
 // reloadRex makes a running Rex server re-read ~/.config/rex/init.lua. The
 // server reads its config at startup, so a link created after Rex launched
 // (e.g. a first setup on a new machine) otherwise leaves no custom bindings

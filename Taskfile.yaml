@@ -306,7 +306,7 @@ tasks:
 
   cli:build:
     aliases: [build]
-    desc: Build dotfiles, agent-guard, and rex-resume Go CLIs into ~/.local/bin
+    desc: Build dotfiles, agent-guard, rex-resume, and rex-link Go CLIs into ~/.local/bin
     cmds:
       - |
         mkdir -p "$HOME/.local/bin"
@@ -321,15 +321,21 @@ tasks:
           CGO_ENABLED=0 go build -ldflags="-s -w" -o "$HOME/.local/bin/rex-resume" . &&
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o "$HOME/.local/bin/rex-resume-linux-amd64" . &&
           CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -o "$HOME/.local/bin/rex-resume-linux-arm64" .)
-        echo "Built dotfiles, agent-guard, and rex-resume into ~/.local/bin ✅"
+        rm -f "$HOME/.local/bin/rex-link"
+        (cd rex-link &&
+          CGO_ENABLED=0 go build -ldflags="-s -w" -o "$HOME/.local/bin/rex-link" . &&
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o "$HOME/.local/bin/rex-link-linux-amd64" . &&
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -o "$HOME/.local/bin/rex-link-linux-arm64" .)
+        echo "Built dotfiles, agent-guard, rex-resume, and rex-link into ~/.local/bin ✅"
 
   cli:test:
     aliases: [test]
-    desc: Run Go unit tests for cli/, guardrails/, and rex-resume/
+    desc: Run Go unit tests for cli/, guardrails/, rex-resume/, and rex-link/
     cmds:
       - (cd cli && go test -v ./...)
       - (cd guardrails && go test -v ./...)
       - (cd rex-resume && CGO_ENABLED=1 go test -race -v ./...)
+      - (cd rex-link && CGO_ENABLED=1 go test -race -v ./...)
 
   xagent:doctor:
     desc: Check claude, codex, and agy CLIs, live auth, and MCP registration

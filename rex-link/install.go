@@ -1,0 +1,206 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"time"
+)
+
+const launchAgentLabel = "dev.atbe.rex-link"
+
+func resolvedSelfBin() string {
+	preferred := filepath.Join(homeDir(), ".local", "bin", "rex-link")
+	if info, err := os.Stat(preferred); err == nil && !info.IsDir() {
+		return preferred
+	}
+	if exe, err := os.Executable(); err == nil && exe != "" {
+		return exe
+	}
+	return preferred
+}
+
+func launchAgentPlist(home, binPath string) string {
+	stateDir := filepath.Join(home, ".local", "state", "rex-link")
+	return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>%s</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>%s</string>
+    <string>daemon</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>%s/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>5</integer>
+  <key>StandardOutPath</key>
+  <string>%s/launchd.out.log</string>
+  <key>StandardErrorPath</key>
+  <string>%s/launchd.err.log</string>
+</dict>
+</plist>
+`, launchAgentLabel, binPath, home, stateDir, stateDir)
+}
+
+func runInstall(dryRun bool) int {
+	home := homeDir()
+	binPath := resolvedSelfBin()
+
+	switch runtime.GOOS {
+	case "linux":
+		binDir := filepath.Join(home, ".local", "bin")
+		rexOpenLink := filepath.Join(binDir, "rex-open")
+		if dryRun {
+			fmt.Printf("plan: symlink %s -> %s\n", rexOpenLink, binPath)
+			return 0
+		}
+		if err := os.MkdirAll(binDir, 0o755); err != nil {
+			fmt.Fprintf(os.Stderr, "mkdir %s: %v\n", binDir, err)
+			return 1
+		}
+		if err := ensureSymlink(binPath, rexOpenLink); err != nil {
+			fmt.Fprintf(os.Stderr, "symlink %s: %v\n", rexOpenLink, err)
+			return 1
+		}
+		fmt.Printf("installed %s -> %s\n", rexOpenLink, binPath)
+		// If no system xdg-open exists, also provide ~/.local/bin/xdg-open.
+		if findSystemXDGOpen() == "" {
+			xdgLink := filepath.Join(binDir, "xdg-open")
+			if err := ensureSymlink(binPath, xdgLink); err == nil {
+				fmt.Printf("installed %s -> %s\n", xdgLink, binPath)
+			}
+		}
+		return 0
+
+	case "darwin":
+		stateDir := filepath.Join(home, ".local", "state", "rex-link")
+		plistDir := filepath.Join(home, "Library", "LaunchAgents")
+		plistPath := filepath.Join(plistDir, launchAgentLabel+".plist")
+		plistBody := launchAgentPlist(home, binPath)
+		if dryRun {
+			fmt.Printf("plan: write %s and load %s\n", plistPath, launchAgentLabel)
+			return 0
+		}
+		if err := os.MkdirAll(stateDir, 0o700); err != nil {
+			fmt.Fprintf(os.Stderr, "mkdir %s: %v\n", stateDir, err)
+			return 1
+		}
+		if err := os.MkdirAll(plistDir, 0o755); err != nil {
+			fmt.Fprintf(os.Stderr, "mkdir %s: %v\n", plistDir, err)
+			return 1
+		}
+		prev, _ := os.ReadFile(plistPath)
+		if string(prev) != plistBody {
+			if err := os.WriteFile(plistPath, []byte(plistBody), 0o644); err != nil {
+				fmt.Fprintf(os.Stderr, "write %s: %v\n", plistPath, err)
+				return 1
+			}
+		}
+		uid := fmt.Sprintf("gui/%d", os.Getuid())
+		_ = exec.Command("launchctl", "bootout", uid+"/"+launchAgentLabel).Run()
+		if out, err := exec.Command("launchctl", "bootstrap", uid, plistPath).CombinedOutput(); err != nil {
+			fmt.Fprintf(os.Stderr, "launchctl bootstrap failed: %v: %s\n", err, strings.TrimSpace(string(out)))
+			return 1
+		}
+		fmt.Printf("installed and started LaunchAgent %s (%s)\n", launchAgentLabel, plistPath)
+		return 0
+
+	default:
+		fmt.Fprintf(os.Stderr, "rex-link install: unsupported OS %s\n", runtime.GOOS)
+		return 1
+	}
+}
+
+func ensureSymlink(target, linkPath string) error {
+	if cur, err := os.Readlink(linkPath); err == nil && cur == target {
+		return nil
+	}
+	_ = os.Remove(linkPath)
+	return os.Symlink(target, linkPath)
+}
+
+func runStatus(jsonOut bool) int {
+	switch runtime.GOOS {
+	case "darwin":
+		client := &http.Client{Timeout: 2 * time.Second}
+		resp, err := client.Get("http://" + defaultListenAddr + "/api/status")
+		if err != nil {
+			if jsonOut {
+				_ = json.NewEncoder(os.Stdout).Encode(map[string]any{"running": false, "error": err.Error()})
+			} else {
+				fmt.Printf("rex-link daemon: NOT RUNNING (%v)\n", err)
+			}
+			return 1
+		}
+		defer resp.Body.Close()
+		var snap daemonStatusSnapshot
+		if err := json.NewDecoder(resp.Body).Decode(&snap); err != nil {
+			fmt.Fprintf(os.Stderr, "parse status: %v\n", err)
+			return 1
+		}
+		if jsonOut {
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			_ = enc.Encode(snap)
+			return 0
+		}
+		fmt.Printf("rex-link daemon v%s on %s (http://%s, confirm=%s)\n", snap.Version, snap.MacHost, snap.ListenAddr, snap.ConfirmMode)
+		fmt.Printf("hosts (%d):\n", len(snap.Hosts))
+		for _, h := range snap.Hosts {
+			fmt.Printf("  %-28s events=%v bridge=%v\n", h.Label, h.EventsActive, h.BridgeActive)
+		}
+		fmt.Printf("active callback forwards: %d\n", len(snap.Routes))
+		for _, rt := range snap.Routes {
+			fmt.Printf("  localhost:%d -> %s:%d state=%q hits=%d\n", rt.LocalPort, rt.HostDisplay, rt.RemotePort, rt.State, rt.HitCount)
+		}
+		return 0
+
+	default:
+		sock := defaultBridgeSockPath()
+		rexOpenTarget, _ := os.Readlink(filepath.Join(homeDir(), ".local", "bin", "rex-open"))
+		info, pingErr := pingBridge(sock)
+		st := map[string]any{
+			"platform":        runtime.GOOS,
+			"rex_open_link":   rexOpenTarget,
+			"browser_env":     os.Getenv("BROWSER"),
+			"bridge_socket":   sock,
+			"bridge_attached": pingErr == nil,
+		}
+		if pingErr == nil {
+			st["bridge_info"] = info
+		} else {
+			st["bridge_error"] = pingErr.Error()
+		}
+		if jsonOut {
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			_ = enc.Encode(st)
+			return 0
+		}
+		fmt.Printf("rex-link (%s)\n", runtime.GOOS)
+		fmt.Printf("  ~/.local/bin/rex-open -> %s\n", firstNonEmpty(rexOpenTarget, "(not installed)"))
+		fmt.Printf("  BROWSER=%s\n", firstNonEmpty(os.Getenv("BROWSER"), "(unset)"))
+		if pingErr == nil {
+			fmt.Printf("  bridge: CONNECTED (%s -> Mac %v, rex_host=%v)\n", sock, info["mac_host"], info["rex_host"])
+		} else {
+			fmt.Printf("  bridge: not connected (%s; falls back to native rex open)\n", sock)
+		}
+		return 0
+	}
+}
