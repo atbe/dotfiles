@@ -468,6 +468,39 @@ func TestLabelFromArgv(t *testing.T) {
 	}
 }
 
+func TestFindExactCaseRexBinaryAndPlist(t *testing.T) {
+	root := t.TempDir()
+	// Capitalized GUI binary must be ignored; exact lowercase "rex" must be found.
+	macOSDir := filepath.Join(root, "MacOS")
+	helperDir := filepath.Join(root, "Helpers", "Rex Server.app", "Contents", "MacOS")
+	if err := os.MkdirAll(macOSDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(helperDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(macOSDir, "Rex"), []byte("gui"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	wantBin := filepath.Join(helperDir, "rex")
+	if err := os.WriteFile(wantBin, []byte("cli"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	got := findExactCaseRexBinary(root, func(p string) bool {
+		info, err := os.Stat(p)
+		return err == nil && info.Mode()&0o111 != 0
+	})
+	if got != wantBin {
+		t.Fatalf("findExactCaseRexBinary got %q want %q", got, wantBin)
+	}
+
+	plist := launchAgentPlist("/Users/test", "/Users/test/.local/bin/rex-link", helperDir)
+	if !strings.Contains(plist, "<key>REX_BIN_DIR</key>") || !strings.Contains(plist, helperDir) {
+		t.Fatalf("expected REX_BIN_DIR in plist:\n%s", plist)
+	}
+}
+
 func TestDaemon_BridgeTrampolineCallbackAndDismiss(t *testing.T) {
 	stateDir, err := os.MkdirTemp("/tmp", "rld-")
 	if err != nil {

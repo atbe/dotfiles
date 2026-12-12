@@ -25,8 +25,14 @@ func resolvedSelfBin() string {
 	return preferred
 }
 
-func launchAgentPlist(home, binPath string) string {
+func launchAgentPlist(home, binPath, rexBinDir string) string {
 	stateDir := filepath.Join(home, ".local", "state", "rex-link")
+	pathVal := fmt.Sprintf("%s/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin", home)
+	extraEnv := ""
+	if rexBinDir != "" {
+		pathVal = rexBinDir + ":" + pathVal
+		extraEnv = fmt.Sprintf("\n    <key>REX_BIN_DIR</key>\n    <string>%s</string>", xmlEscape(rexBinDir))
+	}
 	return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -41,7 +47,7 @@ func launchAgentPlist(home, binPath string) string {
   <key>EnvironmentVariables</key>
   <dict>
     <key>PATH</key>
-    <string>%s/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <string>%s</string>%s
   </dict>
   <key>RunAtLoad</key>
   <true/>
@@ -55,7 +61,12 @@ func launchAgentPlist(home, binPath string) string {
   <string>%s/launchd.err.log</string>
 </dict>
 </plist>
-`, launchAgentLabel, binPath, home, stateDir, stateDir)
+`, launchAgentLabel, xmlEscape(binPath), xmlEscape(pathVal), extraEnv, xmlEscape(stateDir), xmlEscape(stateDir))
+}
+
+func xmlEscape(s string) string {
+	r := strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;", `"`, "&quot;", "'", "&apos;")
+	return r.Replace(s)
 }
 
 func runInstall(dryRun bool) int {
@@ -92,9 +103,15 @@ func runInstall(dryRun bool) int {
 		stateDir := filepath.Join(home, ".local", "state", "rex-link")
 		plistDir := filepath.Join(home, "Library", "LaunchAgents")
 		plistPath := filepath.Join(plistDir, launchAgentLabel+".plist")
-		plistBody := launchAgentPlist(home, binPath)
+		rexBinDir := strings.TrimSpace(os.Getenv("REX_BIN_DIR"))
+		if rexBinDir == "" {
+			if found := findRexCLI(); found != "" {
+				rexBinDir = filepath.Dir(found)
+			}
+		}
+		plistBody := launchAgentPlist(home, binPath, rexBinDir)
 		if dryRun {
-			fmt.Printf("plan: write %s and load %s\n", plistPath, launchAgentLabel)
+			fmt.Printf("plan: write %s and load %s (rex_bin_dir=%q)\n", plistPath, launchAgentLabel, rexBinDir)
 			return 0
 		}
 		if err := os.MkdirAll(stateDir, 0o700); err != nil {
@@ -118,8 +135,13 @@ func runInstall(dryRun bool) int {
 			fmt.Fprintf(os.Stderr, "launchctl bootstrap failed: %v: %s\n", err, strings.TrimSpace(string(out)))
 			return 1
 		}
-		fmt.Printf("installed and started LaunchAgent %s (%s)\n", launchAgentLabel, plistPath)
-		return 0
+		if waitForDaemonReady(3 * time.Second) {
+			fmt.Printf("installed and started LaunchAgent %s (%s)\n", launchAgentLabel, plistPath)
+			return 0
+		}
+		fmt.Fprintf(os.Stderr, "installed LaunchAgent %s (%s), but daemon did not answer on http://%s within 3s\n", launchAgentLabel, plistPath, defaultListenAddr)
+		printLaunchdErrTail(stateDir)
+		return 1
 
 	default:
 		fmt.Fprintf(os.Stderr, "rex-link install: unsupported OS %s\n", runtime.GOOS)
@@ -145,6 +167,7 @@ func runStatus(jsonOut bool) int {
 				_ = json.NewEncoder(os.Stdout).Encode(map[string]any{"running": false, "error": err.Error()})
 			} else {
 				fmt.Printf("rex-link daemon: NOT RUNNING (%v)\n", err)
+				printLaunchdErrTail(defaultStateDir())
 			}
 			return 1
 		}
@@ -202,5 +225,37 @@ func runStatus(jsonOut bool) int {
 			fmt.Printf("  bridge: not connected (%s; falls back to native rex open)\n", sock)
 		}
 		return 0
+	}
+}
+
+func waitForDaemonReady(timeout time.Duration) bool {
+	client := &http.Client{Timeout: 300 * time.Millisecond}
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		resp, err := client.Get("http://" + defaultListenAddr + "/api/status")
+		if err == nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				return true
+			}
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	return false
+}
+
+func printLaunchdErrTail(stateDir string) {
+	errLog := filepath.Join(stateDir, "launchd.err.log")
+	data, err := os.ReadFile(errLog)
+	if err != nil || len(strings.TrimSpace(string(data))) == 0 {
+		return
+	}
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	if len(lines) > 10 {
+		lines = lines[len(lines)-10:]
+	}
+	fmt.Fprintf(os.Stderr, "recent %s:\n", errLog)
+	for _, line := range lines {
+		fmt.Fprintf(os.Stderr, "  %s\n", line)
 	}
 }

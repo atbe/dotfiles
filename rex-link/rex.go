@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -106,15 +107,60 @@ func findRexCLI() string {
 		"/usr/local/bin/rex",
 		"/opt/homebrew/bin/rex",
 		"/home/linuxbrew/.linuxbrew/bin/rex",
-		filepath.Join(home, "Library", "Application Support", "com.superlogical.rex", "RexServer", "Versions", "Current", "Rex Server.app", "Contents", "MacOS", "rex"),
-		"/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex",
 		filepath.Join(home, ".local", "bin", "rex"),
 	} {
 		if isUsable(cand) {
 			return cand
 		}
 	}
+
+	// macOS fallback: scan Rex.app bundle and Application Support for an exact
+	// lowercase "rex" executable (never the capitalized "Rex" GUI binary on
+	// case-insensitive APFS).
+	for _, root := range []string{
+		filepath.Join(home, "Library", "Application Support", "com.superlogical.rex"),
+		filepath.Join(home, "Library", "Application Support", "Rex"),
+		"/Applications/Rex.app/Contents",
+		filepath.Join(home, "Applications", "Rex.app", "Contents"),
+		"/Applications/Rex Preview.app/Contents",
+		"/Applications/Rex Snapshot.app/Contents",
+	} {
+		if found := findExactCaseRexBinary(root, isUsable); found != "" {
+			return found
+		}
+	}
 	return ""
+}
+
+func findExactCaseRexBinary(root string, isUsable func(string) bool) string {
+	info, err := os.Stat(root)
+	if err != nil || !info.IsDir() {
+		return ""
+	}
+	rootDepth := strings.Count(filepath.Clean(root), string(filepath.Separator))
+	var found string
+	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || found != "" {
+			return nil
+		}
+		if d.IsDir() {
+			name := d.Name()
+			if name == "Frameworks" || name == "PlugIns" || name == "_CodeSignature" || strings.HasSuffix(name, ".lproj") {
+				return filepath.SkipDir
+			}
+			if strings.Count(filepath.Clean(p), string(filepath.Separator))-rootDepth > 6 {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		// Exact lowercase match avoids matching "Rex" GUI executable on case-insensitive APFS.
+		if d.Name() == "rex" && isUsable(p) {
+			found = p
+			return fs.SkipAll
+		}
+		return nil
+	})
+	return found
 }
 
 func (c *RexCLI) baseArgs(server string, args ...string) []string {
