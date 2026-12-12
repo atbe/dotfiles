@@ -1,0 +1,488 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+)
+
+const remoteBridgeSockRel = "~/.cache/rex-link/bridge.sock"
+
+// RexHost represents a configured remote Rex server from `rex hosts list --json`.
+type RexHost struct {
+	ID        string   `json:"id"`
+	Label     string   `json:"label"`
+	Endpoints []string `json:"endpoints"`
+	HostID    string   `json:"host_id"`
+}
+
+// RexSession represents a live session on a Rex server.
+type RexSession struct {
+	SessionID string `json:"session_id"`
+	Label     string `json:"label"`
+}
+
+// RexPortEntry represents a listening TCP port reported by `com.superlogical.terminal.ports`.
+type RexPortEntry struct {
+	Port     int    `json:"port"`
+	Address  string `json:"address"`
+	Protocol string `json:"protocol"`
+	PID      int    `json:"pid"`
+}
+
+// RexEvent represents a decoded event from `rex events --all --json`.
+type RexEvent struct {
+	Type        string
+	SessionID   string
+	BlockID     string
+	CreatorName string
+	EventName   string
+	URL         string
+}
+
+// RexCLI wraps the `rex` CLI binary.
+type RexCLI struct {
+	Bin              string
+	StateDir         string
+	RemoteBridgeSock string // defaults to remoteBridgeSockRel ("~/.cache/rex-link/bridge.sock")
+}
+
+// NewRexCLI locates the real `rex` CLI binary (never macOS Rex.app GUI or rex-link itself).
+func NewRexCLI(stateDir string) (*RexCLI, error) {
+	bin := findRexCLI()
+	if bin == "" {
+		return nil, errors.New("rex CLI binary not found")
+	}
+	return &RexCLI{Bin: bin, StateDir: stateDir}, nil
+}
+
+func findRexCLI() string {
+	selfPath, _ := os.Executable()
+	if selfPath != "" {
+		if resolved, err := filepath.EvalSymlinks(selfPath); err == nil {
+			selfPath = resolved
+		}
+	}
+	isUsable := func(p string) bool {
+		if p == "" {
+			return false
+		}
+		info, err := os.Stat(p)
+		if err != nil || info.IsDir() || info.Mode()&0o111 == 0 {
+			return false
+		}
+		if selfPath != "" {
+			if resolved, err := filepath.EvalSymlinks(p); err == nil && resolved == selfPath {
+				return false
+			}
+		}
+		return true
+	}
+
+	if envDir := strings.TrimSpace(os.Getenv("REX_BIN_DIR")); envDir != "" {
+		cand := filepath.Join(envDir, "rex")
+		if isUsable(cand) {
+			return cand
+		}
+	}
+	if p, err := exec.LookPath("rex"); err == nil && isUsable(p) {
+		return p
+	}
+	home := homeDir()
+	for _, cand := range []string{
+		"/usr/bin/rex",
+		"/usr/local/bin/rex",
+		"/opt/homebrew/bin/rex",
+		"/home/linuxbrew/.linuxbrew/bin/rex",
+		filepath.Join(home, "Library", "Application Support", "com.superlogical.rex", "RexServer", "Versions", "Current", "Rex Server.app", "Contents", "MacOS", "rex"),
+		"/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex",
+		filepath.Join(home, ".local", "bin", "rex"),
+	} {
+		if isUsable(cand) {
+			return cand
+		}
+	}
+	return ""
+}
+
+func (c *RexCLI) baseArgs(server string, args ...string) []string {
+	out := []string{"--autostart=false", "--color=never"}
+	if server != "" && server != "@local" {
+		out = append(out, "-S", server)
+	}
+	return append(out, args...)
+}
+
+func (c *RexCLI) run(ctx context.Context, server string, args ...string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, c.Bin, c.baseArgs(server, args...)...)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return out, fmt.Errorf("rex %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
+	}
+	return out, nil
+}
+
+// ListHosts queries the local Rex server's configured remote hosts.
+func (c *RexCLI) ListHosts(ctx context.Context) ([]RexHost, error) {
+	out, err := c.run(ctx, "", "hosts", "list", "--json", "--timeout", "5s")
+	if err != nil {
+		return nil, err
+	}
+	var resp struct {
+		Hosts []RexHost `json:"hosts"`
+	}
+	if err := json.Unmarshal(out, &resp); err != nil {
+		return nil, fmt.Errorf("parse hosts list: %w", err)
+	}
+	return resp.Hosts, nil
+}
+
+// ListSessions returns active sessions on the target Rex server (empty server = local).
+func (c *RexCLI) ListSessions(ctx context.Context, server string) ([]RexSession, error) {
+	out, err := c.run(ctx, server, "session", "ls", "--json", "--timeout", "5s")
+	if err != nil {
+		return nil, err
+	}
+	var resp struct {
+		Sessions []RexSession `json:"sessions"`
+	}
+	if err := json.Unmarshal(out, &resp); err != nil {
+		return nil, fmt.Errorf("parse sessions: %w", err)
+	}
+	return resp.Sessions, nil
+}
+
+// TerminalPorts returns listening loopback TCP ports for a terminal block.
+func (c *RexCLI) TerminalPorts(ctx context.Context, server, sessionID, blockID string) ([]RexPortEntry, error) {
+	args := []string{"block", "call", "--timeout", "3s"}
+	if sessionID != "" {
+		args = append(args, "-s", sessionID)
+	}
+	if blockID != "" {
+		args = append(args, "-b", blockID)
+	}
+	args = append(args, "ports", "{}")
+	out, err := c.run(ctx, server, args...)
+	if err != nil {
+		return nil, err
+	}
+	var resp struct {
+		Ports []RexPortEntry `json:"ports"`
+	}
+	if err := json.Unmarshal(out, &resp); err != nil {
+		return nil, fmt.Errorf("parse terminal ports: %w", err)
+	}
+	return resp.Ports, nil
+}
+
+// BlockContext resolves the human-readable session label for a local REX_BLOCK.
+func (c *RexCLI) BlockContext(ctx context.Context, blockID string) (sessionID, sessionLabel string) {
+	if blockID == "" {
+		return "", ""
+	}
+	out, err := c.run(ctx, "", "session", "inspect", blockID, "--json", "--timeout", "2s")
+	if err != nil {
+		return "", ""
+	}
+	var resp struct {
+		SessionID string `json:"session_id"`
+		Label     string `json:"label"`
+		Session   *struct {
+			SessionID string `json:"session_id"`
+			Label     string `json:"label"`
+		} `json:"session"`
+	}
+	if err := json.Unmarshal(out, &resp); err != nil {
+		return "", ""
+	}
+	if resp.Session != nil {
+		return resp.Session.SessionID, resp.Session.Label
+	}
+	return resp.SessionID, resp.Label
+}
+
+// rexTunnelProcess wraps a running `rex forward new` subprocess.
+type rexTunnelProcess struct {
+	cmd      *exec.Cmd
+	sockPath string
+	done     chan struct{}
+	once     sync.Once
+}
+
+func (p *rexTunnelProcess) SocketPath() string { return p.sockPath }
+func (p *rexTunnelProcess) Done() <-chan struct{} { return p.done }
+
+func (p *rexTunnelProcess) Close() error {
+	p.once.Do(func() {
+		if p.cmd != nil && p.cmd.Process != nil {
+			_ = p.cmd.Process.Signal(syscall.SIGTERM)
+			select {
+			case <-p.done:
+			case <-time.After(2 * time.Second):
+				_ = p.cmd.Process.Kill()
+				<-p.done
+			}
+		}
+		if p.sockPath != "" {
+			_ = os.Remove(p.sockPath)
+		}
+	})
+	return nil
+}
+
+// StartDialTunnel opens a `-L <localSock>:127.0.0.1:<remotePort>` tunnel to server.
+func (c *RexCLI) StartDialTunnel(ctx context.Context, server, sessionID string, remotePort int) (TunnelHandle, error) {
+	tunnelDir := filepath.Join(c.StateDir, "t")
+	if err := os.MkdirAll(tunnelDir, 0o700); err != nil {
+		return nil, err
+	}
+	// Keep Unix socket path short (<104 bytes on macOS).
+	sockName := fmt.Sprintf("%s-%d-%s.sock", shortHash(server), remotePort, randomID(3))
+	sockPath := filepath.Join(tunnelDir, sockName)
+	_ = os.Remove(sockPath)
+
+	args := []string{"forward", "new"}
+	if sessionID != "" {
+		args = append(args, "-s", sessionID)
+	}
+	args = append(args, "-L", fmt.Sprintf("%s:127.0.0.1:%d", sockPath, remotePort))
+	cmd := exec.Command(c.Bin, c.baseArgs(server, args...)...)
+	var stderrBuf limitedBuffer
+	cmd.Stderr = &stderrBuf
+
+	if err := cmd.Start(); err != nil {
+		return nil, fmt.Errorf("start rex dial tunnel: %w", err)
+	}
+
+	proc := &rexTunnelProcess{
+		cmd:      cmd,
+		sockPath: sockPath,
+		done:     make(chan struct{}),
+	}
+	go func() {
+		_ = cmd.Wait()
+		close(proc.done)
+	}()
+
+	// Wait for Rex to bind the local Unix socket.
+	deadline := time.NewTimer(5 * time.Second)
+	defer deadline.Stop()
+	tick := time.NewTicker(40 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		if _, err := os.Stat(sockPath); err == nil {
+			return proc, nil
+		}
+		select {
+		case <-proc.done:
+			return nil, fmt.Errorf("rex dial tunnel exited early: %s", strings.TrimSpace(stderrBuf.String()))
+		case <-ctx.Done():
+			_ = proc.Close()
+			return nil, ctx.Err()
+		case <-deadline.C:
+			_ = proc.Close()
+			return nil, fmt.Errorf("timed out waiting for rex dial tunnel socket (%s): %s", sockPath, strings.TrimSpace(stderrBuf.String()))
+		case <-tick.C:
+		}
+	}
+}
+
+// StartReverseBridge opens a `-R ~/.cache/rex-link/bridge.sock:<localAPISock>` tunnel on server.
+func (c *RexCLI) StartReverseBridge(ctx context.Context, server, sessionID, localAPISock string) (*rexTunnelProcess, error) {
+	remoteSock := c.RemoteBridgeSock
+	if remoteSock == "" {
+		remoteSock = remoteBridgeSockRel
+	}
+	args := []string{"forward", "new"}
+	if sessionID != "" {
+		args = append(args, "-s", sessionID)
+	}
+	args = append(args, "-R", fmt.Sprintf("%s:%s", remoteSock, localAPISock))
+	cmd := exec.CommandContext(ctx, c.Bin, c.baseArgs(server, args...)...)
+	var stderrBuf limitedBuffer
+	cmd.Stderr = &stderrBuf
+	if err := cmd.Start(); err != nil {
+		return nil, fmt.Errorf("start rex reverse bridge: %w", err)
+	}
+	proc := &rexTunnelProcess{
+		cmd:  cmd,
+		done: make(chan struct{}),
+	}
+	go func() {
+		_ = cmd.Wait()
+		close(proc.done)
+	}()
+	return proc, nil
+}
+
+// StreamEvents streams newline-delimited JSON events from `rex [-S server] events --all --json`.
+func (c *RexCLI) StreamEvents(ctx context.Context, server string, onEvent func(RexEvent)) error {
+	cmd := exec.CommandContext(ctx, c.Bin, c.baseArgs(server, "events", "--all", "--json")...)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	var stderrBuf limitedBuffer
+	cmd.Stderr = &stderrBuf
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+
+	sc := bufio.NewScanner(stdout)
+	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" {
+			continue
+		}
+		if ev, ok := parseRexEventLine([]byte(line)); ok {
+			onEvent(ev)
+		}
+	}
+	scanErr := sc.Err()
+	waitErr := cmd.Wait()
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if scanErr != nil && !errors.Is(scanErr, io.EOF) {
+		return scanErr
+	}
+	if waitErr != nil {
+		return fmt.Errorf("rex events (%s): %w: %s", server, waitErr, strings.TrimSpace(stderrBuf.String()))
+	}
+	return nil
+}
+
+// parseRexEventLine unwraps Rex's event envelopes (`session_event` -> `block_event`).
+func parseRexEventLine(raw []byte) (RexEvent, bool) {
+	var top struct {
+		Type    string          `json:"type"`
+		Payload json.RawMessage `json:"payload"`
+	}
+	if err := json.Unmarshal(raw, &top); err != nil || top.Type == "" {
+		return RexEvent{}, false
+	}
+
+	ev := RexEvent{Type: top.Type}
+	switch top.Type {
+	case "session_created", "session_destroyed":
+		var p struct {
+			SessionID string `json:"session_id"`
+			Session   *struct {
+				SessionID string `json:"session_id"`
+			} `json:"session"`
+		}
+		if json.Unmarshal(top.Payload, &p) == nil {
+			ev.SessionID = p.SessionID
+			if ev.SessionID == "" && p.Session != nil {
+				ev.SessionID = p.Session.SessionID
+			}
+		}
+		return ev, true
+
+	case "hosts_changed":
+		return ev, true
+
+	case "session_event":
+		var sp struct {
+			SessionID string `json:"session_id"`
+			Event     struct {
+				Type    string          `json:"type"`
+				Payload json.RawMessage `json:"payload"`
+			} `json:"event"`
+		}
+		if err := json.Unmarshal(top.Payload, &sp); err != nil {
+			return RexEvent{}, false
+		}
+		ev.SessionID = sp.SessionID
+		ev.Type = sp.Event.Type
+		if sp.Event.Type == "block_event" {
+			var bp struct {
+				BlockID     string          `json:"block_id"`
+				CreatorName string          `json:"creator_name"`
+				Name        string          `json:"name"`
+				Payload     json.RawMessage `json:"payload"`
+			}
+			if err := json.Unmarshal(sp.Event.Payload, &bp); err == nil {
+				ev.BlockID = bp.BlockID
+				ev.CreatorName = bp.CreatorName
+				ev.EventName = bp.Name
+				if bp.Name == "url_clicked" {
+					var up struct {
+						URL string `json:"url"`
+					}
+					if json.Unmarshal(bp.Payload, &up) == nil {
+						ev.URL = up.URL
+					}
+				}
+			}
+		}
+		return ev, true
+	}
+
+	return ev, true
+}
+
+func shortHash(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:4])
+}
+
+func homeDir() string {
+	if h, err := os.UserHomeDir(); err == nil && h != "" {
+		return h
+	}
+	return os.Getenv("HOME")
+}
+
+func defaultStateDir() string {
+	if d := strings.TrimSpace(os.Getenv("REX_LINK_STATE_DIR")); d != "" {
+		return d
+	}
+	return filepath.Join(homeDir(), ".local", "state", "rex-link")
+}
+
+func defaultBridgeSockPath() string {
+	if p := strings.TrimSpace(os.Getenv("REX_LINK_BRIDGE_SOCK")); p != "" {
+		return p
+	}
+	return filepath.Join(homeDir(), ".cache", "rex-link", "bridge.sock")
+}
+
+type limitedBuffer struct {
+	mu  sync.Mutex
+	buf []byte
+}
+
+func (b *limitedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	const maxBytes = 4096
+	if len(b.buf) < maxBytes {
+		rem := maxBytes - len(b.buf)
+		if len(p) > rem {
+			b.buf = append(b.buf, p[:rem]...)
+		} else {
+			b.buf = append(b.buf, p...)
+		}
+	}
+	return len(p), nil
+}
+
+func (b *limitedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return string(b.buf)
+}

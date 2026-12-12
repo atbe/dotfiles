@@ -605,8 +605,10 @@ func cmdSetup(args []string) int {
 	buildAgentGuard(repo, home, dryRun, col)
 	installAgentGuardHooks(home, dryRun, col)
 	buildRexResume(repo, home, dryRun, col)
+	buildRexLink(repo, home, dryRun, col)
 	reloadRex(home, dryRun, col)
 	installRexResume(home, dryRun, col)
+	installRexLink(home, dryRun, col)
 	patchPonytail(home, dryRun, col)
 	if syncRes, err := InstallSyncDaemon(home, repo, "2m", dryRun); err != nil {
 		fmt.Printf("%s(sync-daemon skipped: %v)%s\n", col.warn, err, col.reset)

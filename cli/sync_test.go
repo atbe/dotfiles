@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -337,6 +338,42 @@ func TestRunAgentGuardSelfHealBuildsAndInstallsHooks(t *testing.T) {
 	// Second call with gitUpdated=false is a clean idempotent no-op.
 	if runAgentGuardSelfHeal(repo, home, false) {
 		t.Fatalf("expected second runAgentGuardSelfHeal with gitUpdated=false to be no-op")
+	}
+}
+
+func TestRunRexLinkSelfHealBuildsAndLinks(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("linux-specific symlink self-heal test")
+	}
+	repo, err := filepath.Abs("..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	home := t.TempDir()
+	binDir := filepath.Join(home, ".local", "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate an old dangling rex-open -> rex symlink.
+	if err := os.Symlink("rex", filepath.Join(binDir, "rex-open")); err != nil {
+		t.Fatal(err)
+	}
+
+	if !runRexLinkSelfHeal(repo, home, false) {
+		t.Fatalf("expected runRexLinkSelfHeal to build binary and heal rex-open symlink")
+	}
+	bin := filepath.Join(binDir, "rex-link")
+	if !fileExists(bin) {
+		t.Fatalf("expected built binary at %s", bin)
+	}
+	target, err := os.Readlink(filepath.Join(binDir, "rex-open"))
+	if err != nil || target != bin {
+		t.Fatalf("expected rex-open -> %s, got %q (err=%v)", bin, target, err)
+	}
+
+	// Second call with gitUpdated=false is an idempotent no-op.
+	if runRexLinkSelfHeal(repo, home, false) {
+		t.Fatalf("expected second runRexLinkSelfHeal with gitUpdated=false to be no-op")
 	}
 }
 

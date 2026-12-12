@@ -73,6 +73,7 @@ func makeHealthyHost(name, commit, manifest, subhopVer, rev string) ParityHostRe
 			"dotfiles":    {Name: "dotfiles", Present: true, VCSRevision: rev},
 			"agent-guard": {Name: "agent-guard", Present: true, VCSRevision: rev},
 			"rex-resume":  {Name: "rex-resume", Present: true, VCSRevision: rev},
+			"rex-link":    {Name: "rex-link", Present: true, VCSRevision: rev},
 			"subhop":      {Name: "subhop", Present: true, Version: subhopVer},
 		},
 	}

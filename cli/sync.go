@@ -63,6 +63,7 @@ type SyncResult struct {
 	WtPluginsInstalled   int    `json:"wt_plugins_installed,omitempty"`
 	SubhopInstalled      bool   `json:"subhop_installed,omitempty"`
 	AgentGuardUpdated    bool   `json:"agent_guard_updated,omitempty"`
+	RexLinkUpdated       bool   `json:"rex_link_updated,omitempty"`
 	LegacyAgyFleetCleaned bool  `json:"legacy_agy_fleet_cleaned,omitempty"`
 	HarnessesChanged     int    `json:"harnesses_changed,omitempty"`
 	PonytailPatched      int    `json:"ponytail_patched,omitempty"`
@@ -275,6 +276,7 @@ func RunSync(opts SyncOptions) (SyncResult, error) {
 				res.WorktrunkInstalled, res.WtPluginsInstalled = runWorktrunkSelfHeal(opts.Repo, home)
 				res.SubhopInstalled = runSubhopSelfHeal(home)
 				res.AgentGuardUpdated = runAgentGuardSelfHeal(opts.Repo, home, res.GitUpdated)
+				res.RexLinkUpdated = runRexLinkSelfHeal(opts.Repo, home, res.GitUpdated)
 				res.LegacyAgyFleetCleaned = cleanupLegacyAgyFleetWithRunner(home, nil)
 				res.PonytailPatched = runPonytailSelfHeal(home)
 			}
@@ -323,6 +325,7 @@ func RunSync(opts SyncOptions) (SyncResult, error) {
 						res.WorktrunkInstalled, res.WtPluginsInstalled = runWorktrunkSelfHeal(opts.Repo, home)
 						res.SubhopInstalled = runSubhopSelfHeal(home)
 						res.AgentGuardUpdated = runAgentGuardSelfHeal(opts.Repo, home, res.GitUpdated)
+						res.RexLinkUpdated = runRexLinkSelfHeal(opts.Repo, home, res.GitUpdated)
 						res.LegacyAgyFleetCleaned = cleanupLegacyAgyFleetWithRunner(home, nil)
 						res.PonytailPatched = runPonytailSelfHeal(home)
 					}
@@ -376,6 +379,7 @@ func RunSync(opts SyncOptions) (SyncResult, error) {
 		res.WorktrunkInstalled, res.WtPluginsInstalled = runWorktrunkSelfHeal(opts.Repo, home)
 		res.SubhopInstalled = runSubhopSelfHeal(home)
 		res.AgentGuardUpdated = runAgentGuardSelfHeal(opts.Repo, home, res.GitUpdated)
+		res.RexLinkUpdated = runRexLinkSelfHeal(opts.Repo, home, res.GitUpdated)
 		res.LegacyAgyFleetCleaned = cleanupLegacyAgyFleetWithRunner(home, nil)
 		res.HarnessesChanged = runHarnessesSelfHeal(home)
 		res.PonytailPatched = runPonytailSelfHeal(home)
@@ -466,6 +470,45 @@ func runAgentGuardSelfHeal(repo, home string, gitUpdated bool) bool {
 	}
 	s := string(out)
 	if strings.Contains(s, " installed ") || strings.Contains(s, " updated ") {
+		updated = true
+	}
+	return updated
+}
+
+func runRexLinkSelfHeal(repo, home string, gitUpdated bool) bool {
+	updated := false
+	bin := filepath.Join(home, ".local", "bin", "rex-link")
+	if (gitUpdated || !fileExists(bin)) && fileExists(filepath.Join(repo, "rex-link", "go.mod")) {
+		if err := buildRexLinkBinaries(repo, home); err == nil {
+			updated = true
+		}
+	}
+	if !fileExists(bin) {
+		return updated
+	}
+
+	needsInstall := false
+	switch runtime.GOOS {
+	case "linux":
+		cur, err := os.Readlink(filepath.Join(home, ".local", "bin", "rex-open"))
+		if err != nil || cur != bin {
+			needsInstall = true
+		}
+	case "darwin":
+		plist := filepath.Join(home, "Library", "LaunchAgents", "dev.atbe.rex-link.plist")
+		if updated || !fileExists(plist) {
+			needsInstall = true
+		}
+	}
+	if !needsInstall {
+		return updated
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, "install")
+	cmd.Env = append(os.Environ(), "HOME="+home)
+	if err := cmd.Run(); err == nil {
 		updated = true
 	}
 	return updated

@@ -1,3 +1,6 @@
 # Read by every zsh, interactive or not.
 [ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
 [ -f "$HOME/.llm.sh" ] && . "$HOME/.llm.sh"
+if [ -n "${REX_BLOCK:-}" ] && [ -x "$HOME/.local/bin/rex-open" ]; then
+  export BROWSER="$HOME/.local/bin/rex-open"
+fi
