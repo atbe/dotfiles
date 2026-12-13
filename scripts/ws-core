@@ -6,8 +6,9 @@ directory without duplicating multi-GB .git stores or filling up your disk.
 
 Usage:
   ws                                      Interactive picker across all workspaces
-  ws <repo> [branch|pr:N] [flags]         Create or switch to a workspace in <repo>
-  ws open <repo> [branch] [flags]         Same as above (avoids subcommand collisions)
+  ws <repo>[/<subdir>] [branch|pr:N]      Create or switch to a workspace in <repo>
+  ws spawn <repo>[/<subdir>] [branch]     Spawn a fresh agent session in a new mux window
+  ws open <repo>[/<subdir>] [branch]      Same as `ws <repo>` (avoids subcommand collisions)
   ws ls [repo]                            List live workspaces across all repos
   ws disk [repo]                          Show exclusive disk usage, inodes, and orphans
   ws gc [repo|--all] [--apply] [--days N] Preview or reclaim idle build caches/orphans
@@ -20,7 +21,10 @@ Usage:
 
 Quick examples:
   ws myrepo                           Spin up fresh slot (ws-1, ws-2, ...) and cd in
-  ws myrepo -a                        Fresh folder + launch Antigravity (agy)
+  ws myrepo/app -a                    Fresh folder in <wt>/app + launch Antigravity (agy)
+  ws spawn myrepo/app fix-bug --prompt "Fix failing tests"
+                                      Create worktree + spawn fresh agent in Rex/tmux
+                                      anchored at <wt>/app so folder skills load natively
   ws myrepo fix-billing --claude      Create/switch branch + launch Claude Code
   ws myrepo pr:1234 --codex           Check out PR #1234 (hooks off) + launch Codex
   ws myrepo fix-bug -x nvim           Create/switch + run any command
@@ -31,11 +35,19 @@ Quick examples:
   ws gc --all --apply                 Apply safe cleanup (never deletes dirty/unpushed)
   ws rm                               Remove current worktree and return to main repo
 
-Flags for opening a workspace:
-  -a, --agy                 Launch Antigravity CLI (agy) after switching
-      --claude              Launch Claude Code (claude) after switching
-      --codex               Launch Codex (codex) after switching
+Flags for opening / spawning a workspace:
+  -a, --agy                 Launch Antigravity CLI (agy)
+  -c, --claude              Launch Claude Code (claude)
+      --codex               Launch Codex (codex)
   -x, --execute <cmd>       Run <cmd> in the workspace (pass extra args after --)
+  -p, --prompt <text>       Initial interactive prompt for agy/claude/codex
+      --prompt-file <path>  Read initial prompt from <path> (or '-' for stdin)
+  -w, --new-window          Spawn in a new Rex/tmux/zellij window (same as `ws spawn`)
+  -d, --no-focus            Create spawned window in the background without stealing focus
+      --label <name>        Window label for spawned session (default: <repo>:<branch>)
+      --mux <backend>       Multiplexer for spawn: auto|rex|tmux|zellij|here (default: auto)
+      --no-shell            Close spawned window when agent exits (default: keep shell)
+      --json                Emit structured JSON metadata on stdout (ws spawn)
   -b, --base <ref>          Base branch/ref when creating a new branch
   -s, --subdir <relpath>    Land and run agent/command in <worktree>/<relpath>
       --root                Land at worktree root (ignores repo default ws.subdir)
@@ -75,7 +87,7 @@ import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterator, Sequence
+from typing import Callable, Iterator, Mapping, Sequence
 
 try:
     import tomllib
@@ -118,8 +130,30 @@ SUBCOMMANDS = (
     "repos",
     "doctor",
     "open",
+    "spawn",
     "help",
 )
+
+KNOWN_AGENTS = ("agy", "claude", "codex")
+
+# Session-identity variables set inside an active AI harness that must be
+# stripped before spawning a fresh independent session in a new window.
+NESTED_HARNESS_ENV_VARS = frozenset({
+    "CLAUDECODE",
+    "CLAUDE_CODE_ENTRYPOINT",
+    "CLAUDE_CODE_SESSION_ID",
+    "CODEX_THREAD_ID",
+    "CODEX_SANDBOX",
+    "ANTIGRAVITY_AGENT",
+    "ANTIGRAVITY_CONVERSATION_ID",
+    "ANTIGRAVITY_TRAJECTORY_ID",
+    "ANTIGRAVITY_SOURCE_METADATA",
+    "ANTIGRAVITY_LS_ADDRESS",
+    "ANTIGRAVITY_CSRF_TOKEN",
+    "ANTIGRAVITY_LS_VERSION",
+    "ANTIGRAVITY_AGENTAPI_EXE",
+    "ANTIGRAVITY_PROJECT_ID",
+})
 
 SLOT_PREFIX = "ws-"
 SLOT_PATTERN = re.compile(r"^ws-(\d+)$")
@@ -913,8 +947,349 @@ def resolve_landing_dir(
     return worktree_path
 
 
+MAX_PROMPT_BYTES = 100_000  # Stay safely below Linux MAX_ARG_STRLEN (128 KiB per argv element).
+
+
+def resolve_repo_target(
+    query: str,
+    repos: Sequence[RepoInfo],
+) -> tuple[RepoInfo | None, str | None, str | None]:
+    """Resolve `<repo>` or `<repo>/<subdir>` (or local path inside a repo).
+
+    Returns `(repo, clone_spec, implied_subdir)`.
+    """
+    if query.startswith((".", "/", "~")) and query != ".":
+        expanded = Path(query).expanduser()
+        if expanded.exists():
+            cur = current_canonical_repo(expanded)
+            if cur is not None:
+                implied: str | None = None
+                probe = expanded.resolve() if expanded.is_dir() else expanded.parent.resolve()
+                wt_root = current_worktree_root(probe)
+                base_root = wt_root or cur.path
+                try:
+                    rel = probe.relative_to(base_root)
+                    if str(rel) not in ("", "."):
+                        implied = rel.as_posix()
+                except ValueError:
+                    implied = None
+                return (cur, None, implied)
+        raise ValueError(f"Path '{query}' is not a git repository.")
+
+    first_err: ValueError | None = None
+    repo: RepoInfo | None = None
+    clone_spec: str | None = None
+    try:
+        repo, clone_spec = resolve_repo_query(query, repos)
+        if repo is not None:
+            return (repo, None, None)
+    except ValueError as exc:
+        first_err = exc
+
+    # Support `<parent>/<repo>/<subdir>` and `<repo>/<subdir>` shorthand (prefer
+    # the longest local repo match first; preserve ambiguity errors).
+    if (
+        "/" in query
+        and not query.startswith(("https://", "http://", "git@", "ssh://", "file://", ".", "/", "~"))
+    ):
+        parts = [p for p in query.strip("/").split("/") if p]
+        for k in (2, 1):
+            if len(parts) <= k:
+                continue
+            repo_part = "/".join(parts[:k])
+            sub_part = "/".join(parts[k:])
+            try:
+                cand_repo, _ = resolve_repo_query(repo_part, repos)
+            except ValueError as exc:
+                if "Ambiguous" in str(exc) or "Multiple local clones" in str(exc):
+                    raise
+                continue
+            if cand_repo is None:
+                continue
+            # Validate relpath syntax; subdir existence is verified against the
+            # target worktree (allowing branch-only subdirs and preventing typos
+            # like `myrepo/typo` from falling through to a GitHub clone).
+            rel = validate_rel_subdir(sub_part)
+            return (cand_repo, None, rel.as_posix())
+
+    if first_err is not None:
+        raise first_err
+    return (None, clone_spec, None)
+
+
+def detect_calling_agent(env: Mapping[str, str] | None = None) -> str | None:
+    """Detect the active AI coding harness from standard runtime env vars."""
+    src = os.environ if env is None else env
+    if (
+        src.get("ANTIGRAVITY_AGENT")
+        or src.get("ANTIGRAVITY_CONVERSATION_ID")
+        or src.get("ANTIGRAVITY_TRAJECTORY_ID")
+    ):
+        return "agy"
+    if (
+        src.get("CLAUDECODE")
+        or src.get("CLAUDE_CODE_ENTRYPOINT")
+        or src.get("CLAUDE_CODE_SESSION_ID")
+    ):
+        return "claude"
+    if src.get("CODEX_THREAD_ID") or src.get("CODEX_SANDBOX"):
+        return "codex"
+    return None
+
+
+def resolve_spawn_agent(
+    explicit_cmd: str | None,
+    env: Mapping[str, str] | None = None,
+    which_fn: Callable[[str], str | None] = shutil.which,
+) -> str:
+    """Choose the agent command for `ws spawn`: explicit > calling harness > installed default."""
+    if explicit_cmd:
+        return explicit_cmd
+    detected = detect_calling_agent(env)
+    if detected:
+        return detected
+    for candidate in KNOWN_AGENTS:
+        if which_fn(candidate):
+            return candidate
+    raise RuntimeError(
+        "No supported agent CLI found on PATH (checked: agy, claude, codex). Pass -x <cmd>."
+    )
+
+
+def build_agent_argv(
+    agent_cmd: str,
+    extra_args: Sequence[str],
+    prompt: str | None,
+) -> list[str]:
+    """Build safe argv for launching an interactive agent session with an optional prompt."""
+    base = Path(agent_cmd).name
+    args = list(extra_args)
+    if prompt is None:
+        return [agent_cmd, *args]
+
+    if base == "agy":
+        for tok in args:
+            if tok in ("-i", "--prompt-interactive", "-p", "--print", "--prompt") or tok.startswith(
+                ("--prompt-interactive=", "--print=", "--prompt=")
+            ):
+                raise ValueError("Prompt already specified in passthrough arguments after '--'.")
+        # Go flag=value form avoids misparsing prompts that begin with '-'.
+        return [agent_cmd, *args, f"--prompt-interactive={prompt}"]
+
+    if base in ("claude", "codex"):
+        return [agent_cmd, *args, "--", prompt]
+
+    raise ValueError(
+        f"--prompt/--prompt-file is supported for agy, claude, and codex (got '{agent_cmd}'). "
+        "Pass custom command arguments after '--'."
+    )
+
+
+def strip_nested_harness_env(env: Mapping[str, str]) -> dict[str, str]:
+    """Return a copy of env with nested AI harness session-identity vars removed."""
+    return {k: v for k, v in env.items() if k not in NESTED_HARNESS_ENV_VARS}
+
+
+def detect_mux(
+    requested: str = "auto",
+    env: Mapping[str, str] | None = None,
+    which_fn: Callable[[str], str | None] = shutil.which,
+    is_tty: bool = False,
+) -> str:
+    """Resolve multiplexer backend: auto|rex|tmux|zellij|here."""
+    src = os.environ if env is None else env
+    req = requested.strip().lower() or "auto"
+    if req not in ("auto", "rex", "tmux", "zellij", "here"):
+        raise ValueError(f"Unsupported --mux value '{requested}' (expected: auto, rex, tmux, zellij, here).")
+
+    if req == "auto":
+        if src.get("REX_BLOCK") and which_fn("rex"):
+            return "rex"
+        if src.get("TMUX") and which_fn("tmux"):
+            return "tmux"
+        if src.get("ZELLIJ") and which_fn("zellij"):
+            return "zellij"
+        if is_tty:
+            return "here"
+        raise RuntimeError(
+            "No active terminal multiplexer detected ($REX_BLOCK, $TMUX, $ZELLIJ) and no interactive TTY. "
+            "Run inside Rex/tmux/zellij, pass --mux rex|tmux|zellij, or open the worktree with `ws <repo> [branch]`."
+        )
+
+    if req == "here":
+        return "here"
+
+    if not which_fn(req):
+        raise RuntimeError(f"Requested multiplexer '{req}' is not installed or not on PATH.")
+    if req == "tmux" and not src.get("TMUX"):
+        raise RuntimeError("Requested --mux tmux, but $TMUX is not set (not inside a tmux session).")
+    if req == "zellij" and not src.get("ZELLIJ"):
+        raise RuntimeError("Requested --mux zellij, but $ZELLIJ is not set (not inside a zellij session).")
+    return req
+
+
+def sanitize_window_label(raw: str, *, strict: bool = False) -> str:
+    """Normalize a multiplexer window title so it cannot be parsed as a flag or tmux format."""
+    cleaned = re.sub(r"[\r\n\t\x00]+", " ", raw).strip()
+    if strict:
+        if not cleaned:
+            raise ValueError("--label must be non-empty.")
+        if cleaned.startswith("-"):
+            raise ValueError(f"--label '{raw}' must not start with '-' (option-like label).")
+    else:
+        cleaned = cleaned.lstrip("-").strip() or "ws"
+    if len(cleaned) > 48:
+        cleaned = cleaned[:45] + "..."
+    return cleaned
+
+
+def default_window_label(repo_name: str, branch: str) -> str:
+    """Construct a compact, single-line, non-option multiplexer window title."""
+    return sanitize_window_label(f"{repo_name}:{branch}", strict=False)
+
+
+def build_mux_command(
+    mux: str,
+    label: str,
+    landing: Path,
+    launch_argv: Sequence[str],
+    focus: bool,
+    user_shell: str,
+    keep_shell: bool = True,
+    which_fn: Callable[[str], str | None] = shutil.which,
+) -> list[str]:
+    """Build the multiplexer command that spawns a fresh window rooted at landing."""
+    shell_name = Path(user_shell).name if user_shell else "sh"
+
+    if mux == "rex":
+        rex_bin = which_fn("rex") or "rex"
+        rex_shell = shell_name if shell_name in ("zsh", "bash", "fish") else "sh"
+        cmd = [rex_bin, "window", "new", label, "-c", str(landing), "--shell", rex_shell]
+        if rex_shell in ("zsh", "bash"):
+            cmd.append("--interactive")
+        cmd.append("--focus=true" if focus else "--focus=false")
+        cmd.append("--json")
+        cmd.append("--")
+        cmd.extend(launch_argv)
+        return cmd
+
+    if mux == "tmux":
+        # Never pass a git-controlled path to `tmux -c` (tmux expands `#(...)`
+        # format strings in `-c`) and avoid passing arbitrary args that could
+        # end in `;` (tmux command separator). `__launch` reads cwd/args from a
+        # private spec file with a safe mkstemp path and calls os.chdir(cwd).
+        tmux_bin = which_fn("tmux") or "tmux"
+        safe_tmux_label = label.replace("#", "").replace(";", ":").strip() or "ws"
+        cmd = [tmux_bin, "new-window"]
+        if not focus:
+            cmd.append("-d")
+        cmd.extend(["-P", "-F", "#{window_id}\t#{pane_id}", "-n", safe_tmux_label])
+        if shell_name in ("zsh", "bash"):
+            cmd.extend([user_shell, "-lic", 'exec "$0" "$@"', *launch_argv])
+        elif shell_name == "fish":
+            cmd.extend([user_shell, "-lc", "exec $argv", "--", *launch_argv])
+        else:
+            cmd.extend(launch_argv)
+        return cmd
+
+    if mux == "zellij":
+        zellij_bin = which_fn("zellij") or "zellij"
+        cmd = [zellij_bin, "run", "--cwd", str(landing), "--name", label]
+        if not keep_shell:
+            cmd.append("--close-on-exit")
+        cmd.append("--")
+        if shell_name in ("zsh", "bash"):
+            cmd.extend([user_shell, "-lic", 'exec "$0" "$@"', *launch_argv])
+        elif shell_name == "fish":
+            cmd.extend([user_shell, "-lc", "exec $argv", "--", *launch_argv])
+        else:
+            cmd.extend(launch_argv)
+        return cmd
+
+    raise ValueError(f"Cannot build multiplexer command for '{mux}'.")
+
+
+def parse_rex_window_json(stdout: str) -> dict[str, object]:
+    """Parse `rex window new --json` output into normalized metadata."""
+    text = stdout.strip()
+    if not text:
+        return {}
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    out: dict[str, object] = {}
+    if isinstance(data.get("window_id"), str):
+        out["window_id"] = data["window_id"]
+    if isinstance(data.get("block_ids"), list):
+        out["block_ids"] = [str(b) for b in data["block_ids"]]
+    return out
+
+
+def parse_tmux_window_output(stdout: str) -> dict[str, object]:
+    """Parse `tmux new-window -P -F '#{window_id}\\t#{pane_id}'` output."""
+    line = stdout.strip().splitlines()[0] if stdout.strip() else ""
+    if not line:
+        return {}
+    parts = line.split("\t")
+    out: dict[str, object] = {}
+    if parts and parts[0]:
+        out["window_id"] = parts[0]
+    if len(parts) > 1 and parts[1]:
+        out["pane_id"] = parts[1]
+    return out
+
+
+def validate_prompt_text(text: str) -> str:
+    """Validate prompt bytes fit safely into OS exec argv limits without NUL bytes."""
+    if "\x00" in text:
+        raise ValueError("Prompt text must not contain NUL bytes.")
+    byte_len = len(text.encode("utf-8"))
+    if byte_len > MAX_PROMPT_BYTES:
+        raise ValueError(
+            f"Prompt is {byte_len:,} bytes (limit {MAX_PROMPT_BYTES:,} bytes for argv handoff). "
+            "Write details to a file in the worktree and reference its path in a shorter prompt."
+        )
+    return text
+
+
+def read_prompt_text(prompt: str | None, prompt_file: str | None) -> str | None:
+    """Resolve and validate optional initial prompt text from --prompt or --prompt-file."""
+    if prompt is not None and prompt_file is not None:
+        raise ValueError("Specify at most one of --prompt or --prompt-file.")
+    if prompt is not None:
+        return validate_prompt_text(prompt)
+    if prompt_file is None:
+        return None
+    if prompt_file == "-":
+        return validate_prompt_text(sys.stdin.read())
+    path = Path(prompt_file).expanduser()
+    if not path.is_file():
+        raise ValueError(f"Prompt file not found: {prompt_file}")
+    return validate_prompt_text(path.read_text(encoding="utf-8"))
+
+
+def write_private_launch_spec(spec: Mapping[str, object]) -> Path:
+    """Write a mode-0600 JSON launch spec file for safe cross-process handoff."""
+    fd, raw_path = tempfile.mkstemp(prefix="ws-launch-", suffix=".json")
+    path = Path(raw_path)
+    try:
+        os.chmod(path, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(dict(spec), fh)
+    except Exception:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    return path
+
+
 def parse_open_args(args: Sequence[str]) -> dict[str, object]:
-    """Parse flags and positional args for `ws [open] <repo> [branch] [flags] [-- cmd-args]`."""
+    """Parse flags and positional args for `ws [open|spawn] <repo> [branch] [flags] [-- cmd-args]`."""
     exec_args: list[str] = []
     rest = list(args)
     if "--" in rest:
@@ -923,8 +1298,16 @@ def parse_open_args(args: Sequence[str]) -> dict[str, object]:
         rest = rest[:sep]
 
     exec_cmd: str | None = None
+    prompt: str | None = None
+    prompt_file: str | None = None
     base_ref: str | None = None
     subdir_arg: str | None = None
+    label: str | None = None
+    mux: str | None = None
+    new_window = False
+    focus = True
+    keep_shell = True
+    json_output = False
     force_root = False
     no_hooks = False
     trust_hooks = False
@@ -948,6 +1331,41 @@ def parse_open_args(args: Sequence[str]) -> dict[str, object]:
                 raise ValueError(f"{tok} requires a command argument.")
             i += 1
             exec_cmd = rest[i]
+        elif tok in ("-p", "--prompt"):
+            if i + 1 >= len(rest):
+                raise ValueError(f"{tok} requires a prompt text argument.")
+            i += 1
+            prompt = rest[i]
+        elif tok == "--prompt-file":
+            if i + 1 >= len(rest):
+                raise ValueError(f"{tok} requires a file path (or '-' for stdin).")
+            i += 1
+            prompt_file = rest[i]
+        elif tok in ("-w", "--new-window"):
+            new_window = True
+        elif tok in ("-d", "--no-focus", "--detach"):
+            focus = False
+            new_window = True
+        elif tok == "--focus":
+            focus = True
+        elif tok in ("--label", "--name"):
+            if i + 1 >= len(rest):
+                raise ValueError(f"{tok} requires a window label argument.")
+            i += 1
+            label = rest[i]
+            new_window = True
+        elif tok == "--mux":
+            if i + 1 >= len(rest):
+                raise ValueError("--mux requires a backend (auto|rex|tmux|zellij|here).")
+            i += 1
+            mux = rest[i]
+            new_window = True
+        elif tok == "--no-shell":
+            keep_shell = False
+        elif tok == "--keep-shell":
+            keep_shell = True
+        elif tok == "--json":
+            json_output = True
         elif tok in ("-b", "--base"):
             if i + 1 >= len(rest):
                 raise ValueError(f"{tok} requires a base branch argument.")
@@ -979,8 +1397,16 @@ def parse_open_args(args: Sequence[str]) -> dict[str, object]:
         "positionals": positionals,
         "exec_cmd": exec_cmd,
         "exec_args": exec_args,
+        "prompt": prompt,
+        "prompt_file": prompt_file,
         "base_ref": base_ref,
         "subdir": subdir_arg,
+        "label": label,
+        "mux": mux,
+        "new_window": new_window,
+        "focus": focus,
+        "keep_shell": keep_shell,
+        "json_output": json_output,
         "force_root": force_root,
         "no_hooks": no_hooks,
         "trust_hooks": trust_hooks,
@@ -1012,57 +1438,37 @@ def extract_wt_json_path(stdout: str) -> Path | None:
     return None
 
 
-def cmd_open(args: Sequence[str]) -> int:
-    parsed = parse_open_args(args)
-    if parsed.get("help"):
-        print(__doc__.strip())
-        return 0
+def worktree_checked_out_branch(wt_path: Path, fallback: str) -> str:
+    res = subprocess.run(
+        ["git", "-C", str(wt_path), "rev-parse", "--abbrev-ref", "HEAD"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res.returncode == 0:
+        val = res.stdout.strip()
+        if val and val != "HEAD":
+            return val
+    return fallback
 
-    positionals: list[str] = parsed["positionals"]  # type: ignore[assignment]
-    exec_cmd: str | None = parsed["exec_cmd"]  # type: ignore[assignment]
-    exec_args: list[str] = parsed["exec_args"]  # type: ignore[assignment]
-    base_ref: str | None = parsed["base_ref"]  # type: ignore[assignment]
-    subdir_arg: str | None = parsed["subdir"]  # type: ignore[assignment]
-    force_root: bool = parsed["force_root"]  # type: ignore[assignment]
-    no_hooks: bool = parsed["no_hooks"]  # type: ignore[assignment]
-    trust_hooks: bool = parsed["trust_hooks"]  # type: ignore[assignment]
-    force_cap: bool = parsed["force_cap"]  # type: ignore[assignment]
-    no_cd: bool = parsed["no_cd"]  # type: ignore[assignment]
 
-    repos = repos_with_current(default_roots())
-    repo_by_path = {r.path: r for r in repos}
+def prepare_worktree(
+    repo: RepoInfo,
+    branch_arg: str | None,
+    *,
+    base_ref: str | None,
+    subdir_arg: str | None,
+    implied_subdir: str | None,
+    force_root: bool,
+    no_hooks: bool,
+    trust_hooks: bool,
+    force_cap: bool,
+) -> tuple[int, Path | None, Path | None, str]:
+    """Create or switch to a worktree and resolve its landing directory.
 
-    # No positional args: interactive workspace picker across all repos.
-    if not positionals:
-        all_entries, _, _ = collect_worktrees(repos, include_dirty=True)
-        chosen, pick_rc = interactive_pick(all_entries, "ws")
-        if chosen is None:
-            return pick_rc
-        chosen_repo = repo_by_path.get(chosen.repo_path) or RepoInfo(
-            name=chosen.repo_name, path=chosen.repo_path
-        )
-        landing = resolve_landing_dir(
-            chosen_repo, chosen.path, explicit_subdir=subdir_arg, force_root=force_root
-        )
-        if not no_cd:
-            emit_cd(landing)
-        else:
-            print(landing)
-        if exec_cmd:
-            return emit_exec([exec_cmd, *exec_args], landing)
-        return 0
-
+    Returns `(exit_code, worktree_root, landing_dir, actual_branch)`.
+    """
     wt_bin = require_wt()
-    repo_query = positionals[0]
-    branch_arg = positionals[1] if len(positionals) >= 2 else None
-    if len(positionals) > 2:
-        raise ValueError(f"Unexpected extra arguments: {' '.join(positionals[2:])}")
-
-    repo, clone_spec = resolve_repo_query(repo_query, repos)
-    if repo is None:
-        assert clone_spec is not None
-        repo = clone_remote_repo(clone_spec, default_clone_dir())
-
     is_pr = branch_arg is not None and bool(PR_REF_RE.match(branch_arg))
     effective_no_hooks = no_hooks or (is_pr and not trust_hooks)
     if is_pr and not trust_hooks and not no_hooks:
@@ -1108,6 +1514,7 @@ def cmd_open(args: Sequence[str]) -> int:
                 pass
 
     target_path: Path | None = None
+    actual_branch = branch_arg or ""
     if branch_arg is None:
         with repo_slot_lock(repo.path):
             enforce_creation_guards(repo, force_cap=force_cap)
@@ -1116,14 +1523,15 @@ def cmd_open(args: Sequence[str]) -> int:
             wt_parent = repo.path.parent / f"{repo.name}.wt"
             existing_dirs = [p.name for p in wt_parent.iterdir()] if wt_parent.is_dir() else []
             slot = next_slot_name(existing_branches, existing_dirs)
+            actual_branch = slot
             rc, target_path = run_wt_switch(slot, create=True)
             if rc != 0:
-                return rc
+                return (rc, None, None, actual_branch)
     elif is_pr:
         enforce_creation_guards(repo, force_cap=force_cap)
         rc, target_path = run_wt_switch(branch_arg, create=False)
         if rc != 0:
-            return rc
+            return (rc, None, None, actual_branch)
     else:
         live, _ = list_repo_worktrees(repo, include_dirty=False)
         already_checked_out = any(e.branch == branch_arg for e in live)
@@ -1132,7 +1540,7 @@ def cmd_open(args: Sequence[str]) -> int:
             enforce_creation_guards(repo, force_cap=force_cap)
         rc, target_path = run_wt_switch(branch_arg, create=not exists)
         if rc != 0:
-            return rc
+            return (rc, None, None, actual_branch)
 
     if target_path is None or not target_path.is_dir():
         raise RuntimeError(
@@ -1140,18 +1548,385 @@ def cmd_open(args: Sequence[str]) -> int:
             "refusing to launch in a fallback directory."
         )
 
+    actual_branch = worktree_checked_out_branch(target_path, actual_branch or target_path.name)
+    effective_subdir = subdir_arg if subdir_arg is not None else implied_subdir
     landing = resolve_landing_dir(
-        repo, target_path, explicit_subdir=subdir_arg, force_root=force_root
+        repo, target_path, explicit_subdir=effective_subdir, force_root=force_root
     )
+    return (0, target_path, landing, actual_branch)
+
+
+def cmd_open(args: Sequence[str]) -> int:
+    parsed = parse_open_args(args)
+    if parsed.get("help"):
+        print(__doc__.strip())
+        return 0
+
+    if parsed.get("new_window"):
+        return cmd_spawn(args)
+
+    positionals: list[str] = parsed["positionals"]  # type: ignore[assignment]
+    exec_cmd: str | None = parsed["exec_cmd"]  # type: ignore[assignment]
+    exec_args: list[str] = parsed["exec_args"]  # type: ignore[assignment]
+    prompt: str | None = parsed["prompt"]  # type: ignore[assignment]
+    prompt_file: str | None = parsed["prompt_file"]  # type: ignore[assignment]
+    base_ref: str | None = parsed["base_ref"]  # type: ignore[assignment]
+    subdir_arg: str | None = parsed["subdir"]  # type: ignore[assignment]
+    force_root: bool = parsed["force_root"]  # type: ignore[assignment]
+    no_hooks: bool = parsed["no_hooks"]  # type: ignore[assignment]
+    trust_hooks: bool = parsed["trust_hooks"]  # type: ignore[assignment]
+    force_cap: bool = parsed["force_cap"]  # type: ignore[assignment]
+    no_cd: bool = parsed["no_cd"]  # type: ignore[assignment]
+
+    prompt_text = read_prompt_text(prompt, prompt_file)
+    if prompt_text is not None and not exec_cmd:
+        raise ValueError(
+            "--prompt/--prompt-file requires an agent flag (-a/--agy, --claude, --codex) or `ws spawn`."
+        )
+    final_exec_argv: list[str] = []
+    if exec_cmd:
+        final_exec_argv = build_agent_argv(exec_cmd, exec_args, prompt_text)
+
+    repos = repos_with_current(default_roots())
+    repo_by_path = {r.path: r for r in repos}
+
+    # No positional args: interactive workspace picker across all repos.
+    if not positionals:
+        all_entries, _, _ = collect_worktrees(repos, include_dirty=True)
+        chosen, pick_rc = interactive_pick(all_entries, "ws")
+        if chosen is None:
+            return pick_rc
+        chosen_repo = repo_by_path.get(chosen.repo_path) or RepoInfo(
+            name=chosen.repo_name, path=chosen.repo_path
+        )
+        landing = resolve_landing_dir(
+            chosen_repo, chosen.path, explicit_subdir=subdir_arg, force_root=force_root
+        )
+        if not no_cd:
+            emit_cd(landing)
+        else:
+            print(landing)
+        if final_exec_argv:
+            return emit_exec(final_exec_argv, landing)
+        return 0
+
+    repo_query = positionals[0]
+    branch_arg = positionals[1] if len(positionals) >= 2 else None
+    if len(positionals) > 2:
+        raise ValueError(f"Unexpected extra arguments: {' '.join(positionals[2:])}")
+
+    repo, clone_spec, implied_subdir = resolve_repo_target(repo_query, repos)
+    if repo is None:
+        assert clone_spec is not None
+        repo = clone_remote_repo(clone_spec, default_clone_dir())
+
+    rc, _, landing, _ = prepare_worktree(
+        repo,
+        branch_arg,
+        base_ref=base_ref,
+        subdir_arg=subdir_arg,
+        implied_subdir=implied_subdir,
+        force_root=force_root,
+        no_hooks=no_hooks,
+        trust_hooks=trust_hooks,
+        force_cap=force_cap,
+    )
+    if rc != 0 or landing is None:
+        return rc
 
     if not no_cd:
         emit_cd(landing)
     else:
         print(landing)
 
-    if exec_cmd:
-        return emit_exec([exec_cmd, *exec_args], landing)
+    if final_exec_argv:
+        return emit_exec(final_exec_argv, landing)
     return 0
+
+
+def cmd_spawn(args: Sequence[str]) -> int:
+    parsed = parse_open_args(args)
+    if parsed.get("help"):
+        print(
+            "Usage: ws spawn <repo>[/<subdir>] [branch|pr:N] [flags] [-- agent-args...]\n"
+            "Create or switch to a worktree and spawn a fresh agent session anchored at\n"
+            "<worktree>/<subdir> in a new Rex/tmux/zellij window so folder-specific skills,\n"
+            "AGENTS.md rules, hooks, and MCP configs load natively at session start.\n\n"
+            "Flags:\n"
+            "  -a, --agy                 Launch Antigravity CLI (default when called from agy)\n"
+            "  -c, --claude              Launch Claude Code (default when called from claude)\n"
+            "      --codex               Launch Codex (default when called from codex)\n"
+            "  -x, --execute <cmd>       Launch a custom command instead of an agent\n"
+            "  -p, --prompt <text>       Initial interactive prompt for the new session\n"
+            "      --prompt-file <path>  Read initial prompt from file (or '-' for stdin)\n"
+            "  -d, --no-focus            Spawn window in background without stealing focus\n"
+            "      --label <name>        Window label (default: <repo>:<branch>)\n"
+            "      --mux <backend>       auto|rex|tmux|zellij|here (default: auto)\n"
+            "      --no-shell            Close window when agent exits (default: keep shell)\n"
+            "      --json                Emit structured JSON result on stdout\n"
+            "  -b, --base <ref>          Base branch/ref when creating a new branch\n"
+            "  -s, --subdir <relpath>    Override landing subdir inside the worktree\n"
+            "      --root                Land at worktree root (ignores ws.subdir)\n"
+            "      --no-hooks            Skip pre-start/post-start hooks\n"
+            "      --trust-hooks         Allow hooks on PR checkouts\n"
+            "      --force-cap           Bypass WS_MAX_WORKTREES cap"
+        )
+        return 0
+
+    positionals: list[str] = parsed["positionals"]  # type: ignore[assignment]
+    exec_cmd: str | None = parsed["exec_cmd"]  # type: ignore[assignment]
+    exec_args: list[str] = parsed["exec_args"]  # type: ignore[assignment]
+    prompt: str | None = parsed["prompt"]  # type: ignore[assignment]
+    prompt_file: str | None = parsed["prompt_file"]  # type: ignore[assignment]
+    base_ref: str | None = parsed["base_ref"]  # type: ignore[assignment]
+    subdir_arg: str | None = parsed["subdir"]  # type: ignore[assignment]
+    label_arg: str | None = parsed["label"]  # type: ignore[assignment]
+    mux_arg: str = str(parsed["mux"] or "auto")
+    focus: bool = bool(parsed["focus"])
+    keep_shell: bool = bool(parsed["keep_shell"])
+    json_output: bool = bool(parsed["json_output"])
+    force_root: bool = bool(parsed["force_root"])
+    no_hooks: bool = bool(parsed["no_hooks"])
+    trust_hooks: bool = bool(parsed["trust_hooks"])
+    force_cap: bool = bool(parsed["force_cap"])
+    no_cd: bool = bool(parsed["no_cd"])
+
+    # Validate agent, prompt, label, and multiplexer BEFORE creating any worktree.
+    agent_cmd = resolve_spawn_agent(exec_cmd)
+    prompt_text = read_prompt_text(prompt, prompt_file)
+    # Validate argv compatibility early (before mutating git worktrees).
+    build_agent_argv(agent_cmd, exec_args, prompt_text)
+    if label_arg is not None:
+        label_arg = sanitize_window_label(label_arg, strict=True)
+    is_tty = sys.stdin.isatty() and sys.stdout.isatty()
+    mux = detect_mux(mux_arg, is_tty=is_tty)
+    if mux == "here" and json_output:
+        raise ValueError("--json cannot be used with --mux here (interactive in-place launch).")
+
+    repos = repos_with_current(default_roots())
+    if not positionals:
+        cur = current_canonical_repo()
+        if cur is None:
+            raise ValueError(
+                "Not inside a git repository. Pass `<repo>[/<subdir>] [branch]` (e.g. `ws spawn myrepo/app`)."
+            )
+        repo_query = "."
+        branch_arg: str | None = None
+    else:
+        repo_query = positionals[0]
+        branch_arg = positionals[1] if len(positionals) >= 2 else None
+        if len(positionals) > 2:
+            raise ValueError(f"Unexpected extra arguments: {' '.join(positionals[2:])}")
+
+    repo, clone_spec, implied_subdir = resolve_repo_target(repo_query, repos)
+    if repo is None:
+        assert clone_spec is not None
+        repo = clone_remote_repo(clone_spec, default_clone_dir())
+
+    rc, worktree_root, landing, actual_branch = prepare_worktree(
+        repo,
+        branch_arg,
+        base_ref=base_ref,
+        subdir_arg=subdir_arg,
+        implied_subdir=implied_subdir,
+        force_root=force_root,
+        no_hooks=no_hooks,
+        trust_hooks=trust_hooks,
+        force_cap=force_cap,
+    )
+    if rc != 0 or worktree_root is None or landing is None:
+        return rc
+
+    ws_core_bin = str(Path(__file__).resolve())
+    spec_path = write_private_launch_spec({
+        "agent": agent_cmd,
+        "cwd": str(landing),
+        "extra_args": exec_args,
+        "prompt": prompt_text,
+        "keep_shell": keep_shell if mux != "here" else False,
+        "cleanup": True,
+    })
+    launch_argv = [ws_core_bin, "__launch", "--spec-file", str(spec_path)]
+
+    if mux == "here":
+        if not no_cd:
+            emit_cd(landing)
+        try:
+            return emit_exec(launch_argv, landing)
+        except Exception:
+            try:
+                spec_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+
+    label = label_arg or default_window_label(repo.name, actual_branch)
+    user_shell = os.environ.get("SHELL") or shutil.which("zsh") or shutil.which("bash") or "/bin/sh"
+    mux_cmd = build_mux_command(
+        mux=mux,
+        label=label,
+        landing=landing,
+        launch_argv=launch_argv,
+        focus=focus,
+        user_shell=user_shell,
+        keep_shell=keep_shell,
+    )
+
+    try:
+        res = subprocess.run(mux_cmd, capture_output=True, text=True, check=False)
+    except Exception:
+        try:
+            spec_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+    if res.returncode != 0:
+        try:
+            spec_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        err_detail = (res.stderr or res.stdout).strip()
+        raise RuntimeError(f"{mux} failed to spawn window (exit {res.returncode}): {err_detail}")
+
+    mux_meta: dict[str, object] = {}
+    if mux == "rex":
+        mux_meta = parse_rex_window_json(res.stdout)
+    elif mux == "tmux":
+        mux_meta = parse_tmux_window_output(res.stdout)
+
+    result_obj: dict[str, object] = {
+        "repo": repo.name,
+        "branch": actual_branch,
+        "worktree": str(worktree_root),
+        "landing_dir": str(landing),
+        "agent": agent_cmd,
+        "mux": mux,
+        "label": label,
+        "focused": focus,
+        **mux_meta,
+    }
+
+    if json_output:
+        print(json.dumps(result_obj))
+    else:
+        win_hint = f" ({mux_meta['window_id']})" if "window_id" in mux_meta else ""
+        print(
+            f"ws: spawned {agent_cmd} in {mux} window '{label}'{win_hint} at {landing}",
+            file=sys.stderr,
+        )
+        print(str(landing))
+    return 0
+
+
+def cmd_launch(args: Sequence[str]) -> int:
+    """Internal launcher invoked inside a newly spawned multiplexer window."""
+    extra_args: list[str] = []
+    rest = list(args)
+    if "--" in rest:
+        sep = rest.index("--")
+        extra_args = rest[sep + 1:]
+        rest = rest[:sep]
+
+    spec_file: str | None = None
+    agent_cmd: str | None = None
+    cwd_arg: str | None = None
+    prompt_file: str | None = None
+    cleanup_prompt = False
+    keep_shell = False
+
+    i = 0
+    while i < len(rest):
+        tok = rest[i]
+        if tok == "--spec-file":
+            if i + 1 >= len(rest):
+                raise ValueError("--spec-file requires a path.")
+            i += 1
+            spec_file = rest[i]
+        elif tok == "--agent":
+            if i + 1 >= len(rest):
+                raise ValueError("--agent requires a command.")
+            i += 1
+            agent_cmd = rest[i]
+        elif tok == "--cwd":
+            if i + 1 >= len(rest):
+                raise ValueError("--cwd requires a directory.")
+            i += 1
+            cwd_arg = rest[i]
+        elif tok == "--prompt-file":
+            if i + 1 >= len(rest):
+                raise ValueError("--prompt-file requires a path.")
+            i += 1
+            prompt_file = rest[i]
+        elif tok == "--cleanup-prompt":
+            cleanup_prompt = True
+        elif tok == "--keep-shell":
+            keep_shell = True
+        else:
+            raise ValueError(f"Unknown __launch option: {tok}")
+        i += 1
+
+    prompt_text: str | None = None
+    if spec_file is not None:
+        sf = Path(spec_file)
+        try:
+            raw_spec = json.loads(sf.read_text(encoding="utf-8"))
+        finally:
+            try:
+                sf.unlink(missing_ok=True)
+            except OSError:
+                pass
+        if not isinstance(raw_spec, dict):
+            raise ValueError("Invalid launch spec file.")
+        agent_cmd = str(raw_spec.get("agent") or "")
+        cwd_arg = str(raw_spec.get("cwd") or "")
+        raw_extra = raw_spec.get("extra_args")
+        if isinstance(raw_extra, list):
+            extra_args = [str(x) for x in raw_extra]
+        raw_prompt = raw_spec.get("prompt")
+        prompt_text = str(raw_prompt) if raw_prompt is not None else None
+        keep_shell = bool(raw_spec.get("keep_shell", False))
+    elif prompt_file is not None:
+        pf = Path(prompt_file)
+        try:
+            prompt_text = pf.read_text(encoding="utf-8")
+        finally:
+            if cleanup_prompt:
+                try:
+                    pf.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    if not agent_cmd or not cwd_arg:
+        raise ValueError("__launch requires --spec-file or both --agent and --cwd.")
+
+    cwd_path = Path(cwd_arg)
+    if not cwd_path.is_dir():
+        raise RuntimeError(f"Launch directory does not exist: {cwd_path}")
+
+    clean_env = strip_nested_harness_env(os.environ)
+    os.chdir(cwd_path)
+    clean_env["PWD"] = str(cwd_path)
+
+    agent_argv = build_agent_argv(agent_cmd, extra_args, prompt_text)
+    user_shell = clean_env.get("SHELL") or shutil.which("zsh") or shutil.which("bash") or "/bin/sh"
+    shell_name = Path(user_shell).name
+
+    # Preserve interactive shell aliases (e.g. `alias codex='codex-sub'`) for
+    # codex while passing all arguments safely via positional parameters.
+    if agent_cmd == "codex" and shell_name in ("zsh", "bash"):
+        run_argv = [user_shell, "-ic", 'codex "$@"', "ws-launch", *agent_argv[1:]]
+    elif agent_cmd == "codex" and shell_name == "fish":
+        run_argv = [user_shell, "-ic", "codex $argv", "--", *agent_argv[1:]]
+    else:
+        run_argv = agent_argv
+
+    res = subprocess.run(run_argv, cwd=cwd_path, env=clean_env, check=False)
+
+    if keep_shell and sys.stdin.isatty() and sys.stdout.isatty():
+        if Path(user_shell).is_file():
+            os.execve(user_shell, [user_shell, "-l"], clean_env)
+    return res.returncode
 
 
 def cmd_ls(args: Sequence[str]) -> int:
@@ -1773,8 +2548,19 @@ def cmd_doctor(args: Sequence[str]) -> int:
         print(f"wt version:     {ver.stdout.strip()}")
 
     print(f"ws binary:      {shutil.which('ws') or 'MISSING'}")
+    print(f"wt-spawn:       {shutil.which('wt-spawn') or 'MISSING'}")
     print(f"ws-bootstrap:   {shutil.which('ws-bootstrap') or 'MISSING'}")
     print(f"fzf binary:     {shutil.which('fzf') or 'optional (fallback picker active)'}")
+    mux_active = (
+        "rex"
+        if (os.environ.get("REX_BLOCK") and shutil.which("rex"))
+        else "tmux"
+        if (os.environ.get("TMUX") and shutil.which("tmux"))
+        else "zellij"
+        if (os.environ.get("ZELLIJ") and shutil.which("zellij"))
+        else "none"
+    )
+    print(f"active mux:     {mux_active}")
 
     xdg = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
     cfg = xdg / "worktrunk" / "config.toml"
@@ -1843,6 +2629,8 @@ def main(argv: Sequence[str]) -> int:
         sub = args[0]
         if sub == "__complete":
             return cmd_complete(args[1:])
+        if sub == "__launch":
+            return cmd_launch(args[1:])
         if sub in ("ls", "list"):
             return cmd_ls(args[1:])
         if sub == "disk":
@@ -1861,6 +2649,8 @@ def main(argv: Sequence[str]) -> int:
             return cmd_prune(args[1:])
         if sub == "doctor":
             return cmd_doctor(args[1:])
+        if sub == "spawn":
+            return cmd_spawn(args[1:])
         if sub == "open":
             return cmd_open(args[1:])
         return cmd_open(args)

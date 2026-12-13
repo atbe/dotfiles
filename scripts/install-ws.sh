@@ -44,11 +44,13 @@ safe_link "${dotfiles_dir}/global/ws/ws.fish" "${xdg_cfg}/ws/ws.fish"
 chmod +x \
     "${dotfiles_dir}/scripts/ws-core" \
     "${dotfiles_dir}/scripts/ws-bootstrap" \
+    "${dotfiles_dir}/scripts/wt-spawn" \
     "${dotfiles_dir}/scripts/install-worktrunk.sh"
 
 safe_link "${dotfiles_dir}/scripts/ws-core" "${bin_dir}/ws-core"
 safe_link "${dotfiles_dir}/scripts/ws-core" "${bin_dir}/ws"
 safe_link "${dotfiles_dir}/scripts/ws-bootstrap" "${bin_dir}/ws-bootstrap"
+safe_link "${dotfiles_dir}/scripts/wt-spawn" "${bin_dir}/wt-spawn"
 safe_link "${dotfiles_dir}/global/skills/ws" "${HOME}/.agents/skills/ws"
 safe_link "${dotfiles_dir}/global/skills/ws" "${HOME}/.claude/skills/ws"
 safe_link "${dotfiles_dir}/global/skills/ws" "${HOME}/.codex/skills/ws"

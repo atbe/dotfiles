@@ -21,6 +21,7 @@ func workspaceLinkMappings() []linkMapping {
 		{"scripts/ws-core", ".local/bin/ws-core"},
 		{"scripts/ws-core", ".local/bin/ws"},
 		{"scripts/ws-bootstrap", ".local/bin/ws-bootstrap"},
+		{"scripts/wt-spawn", ".local/bin/wt-spawn"},
 		{"global/skills/ws", ".agents/skills/ws"},
 		{"global/skills/ws", ".claude/skills/ws"},
 		{"global/skills/ws", ".codex/skills/ws"},

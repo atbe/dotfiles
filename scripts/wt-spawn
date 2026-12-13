@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Worktrunk custom subcommand (`wt spawn ...`): delegates to `ws-core spawn`
+# so spawning a fresh agent session in a worktree (with folder-specific skills,
+# rules, hooks, and MCPs loaded from cwd) works identically via `wt spawn` or
+# `ws spawn`.
+
+set -euo pipefail
+
+script_path="${BASH_SOURCE[0]}"
+script_dir="$(cd "$(dirname "$script_path")" && pwd)"
+if [[ -x "${script_dir}/ws-core" ]]; then
+    exec "${script_dir}/ws-core" spawn "$@"
+fi
+
+# If installed as a standalone symlink without a sibling ws-core, follow the
+# symlink target to locate ws-core in the same scripts/ directory.
+if resolved="$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$script_path" 2>/dev/null)"; then
+    resolved_dir="$(dirname "$resolved")"
+    if [[ -x "${resolved_dir}/ws-core" ]]; then
+        exec "${resolved_dir}/ws-core" spawn "$@"
+    fi
+fi
+
+exec ws-core spawn "$@"

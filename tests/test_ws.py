@@ -17,6 +17,7 @@ from pathlib import Path
 DOTFILES_DIR = Path(__file__).resolve().parent.parent
 WS_CORE_PATH = DOTFILES_DIR / "scripts" / "ws-core"
 WS_BOOTSTRAP_PATH = DOTFILES_DIR / "scripts" / "ws-bootstrap"
+WT_SPAWN_PATH = DOTFILES_DIR / "scripts" / "wt-spawn"
 WS_SH_PATH = DOTFILES_DIR / "global" / "ws" / "ws.sh"
 WT_CONFIG_PATH = DOTFILES_DIR / "global" / "worktrunk" / "config.toml"
 
@@ -87,6 +88,185 @@ class PureLogicTests(unittest.TestCase):
         got_gl, spec_gl = ws_core.resolve_repo_query("https://gitlab.example.com/acme/svc.git", repos)
         self.assertIsNone(got_gl)
         self.assertEqual(spec_gl, "https://gitlab.example.com/acme/svc.git")
+
+    def test_resolve_repo_target_supports_repo_subdir_shorthand(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mono = root / "org" / "mono"
+            (mono / "app" / "web").mkdir(parents=True)
+            subprocess.run(["git", "-C", str(mono), "init", "-b", "main"], check=True, capture_output=True)
+            repos = [ws_core.RepoInfo("mono", mono.resolve(), "github.com/acme/mono", "acme/mono")]
+
+            # `<repo>/<subdir>` and nested `<repo>/<subdir>/<nested>` resolve to repo + implied subdir.
+            got, spec, sub = ws_core.resolve_repo_target("mono/app", repos)
+            self.assertEqual(got, repos[0])
+            self.assertIsNone(spec)
+            self.assertEqual(sub, "app")
+
+            got2, spec2, sub2 = ws_core.resolve_repo_target("mono/app/web", repos)
+            self.assertEqual(got2, repos[0])
+            self.assertIsNone(spec2)
+            self.assertEqual(sub2, "app/web")
+
+            # `<parent>/<repo>/<subdir>` also resolves cleanly.
+            got3, spec3, sub3 = ws_core.resolve_repo_target("org/mono/app", repos)
+            self.assertEqual(got3, repos[0])
+            self.assertIsNone(spec3)
+            self.assertEqual(sub3, "app")
+
+            # Absolute path inside repo preserves relative subdir.
+            got4, spec4, sub4 = ws_core.resolve_repo_target(str(mono / "app"), repos)
+            self.assertIsNotNone(got4)
+            assert got4 is not None
+            self.assertEqual(got4.path, mono.resolve())
+            self.assertIsNone(spec4)
+            self.assertEqual(sub4, "app")
+
+            # Uncloned `owner/repo` still returns clone_spec without false subdir match.
+            got5, spec5, sub5 = ws_core.resolve_repo_target("someone/other-repo", repos)
+            self.assertIsNone(got5)
+            self.assertEqual(spec5, "someone/other-repo")
+            self.assertIsNone(sub5)
+
+            # Known local repo + missing/branch-only subdir resolves to local repo
+            # (never falls through to cloning `github.com/mono/branch-only`).
+            got6, spec6, sub6 = ws_core.resolve_repo_target("mono/branch-only", repos)
+            self.assertEqual(got6, repos[0])
+            self.assertIsNone(spec6)
+            self.assertEqual(sub6, "branch-only")
+
+            # Reject NUL bytes and option-like explicit labels.
+            with self.assertRaises(ValueError):
+                ws_core.validate_prompt_text("bad\x00prompt")
+            with self.assertRaises(ValueError):
+                ws_core.sanitize_window_label("-flag", strict=True)
+            self.assertEqual(ws_core.default_window_label("-repo", "br"), "repo:br")
+
+    def test_spawn_agent_detection_argv_env_strip_and_mux_commands(self) -> None:
+        self.assertEqual(ws_core.detect_calling_agent({"ANTIGRAVITY_AGENT": "1"}), "agy")
+        self.assertEqual(ws_core.detect_calling_agent({"CLAUDECODE": "1"}), "claude")
+        self.assertEqual(ws_core.detect_calling_agent({"CODEX_THREAD_ID": "abc"}), "codex")
+        self.assertIsNone(ws_core.detect_calling_agent({}))
+
+        self.assertEqual(
+            ws_core.resolve_spawn_agent(None, env={"ANTIGRAVITY_CONVERSATION_ID": "id-1"}),
+            "agy",
+        )
+        self.assertEqual(
+            ws_core.resolve_spawn_agent("claude", env={"ANTIGRAVITY_AGENT": "1"}),
+            "claude",
+        )
+
+        # Prompt argv protects leading '-' prompts across all 3 harnesses.
+        self.assertEqual(
+            ws_core.build_agent_argv("agy", ["--model", "m"], "- fix bug"),
+            ["agy", "--model", "m", "--prompt-interactive=- fix bug"],
+        )
+        self.assertEqual(
+            ws_core.build_agent_argv("claude", [], "- fix bug"),
+            ["claude", "--", "- fix bug"],
+        )
+        self.assertEqual(
+            ws_core.build_agent_argv("codex", ["-m", "x"], "- fix bug"),
+            ["codex", "-m", "x", "--", "- fix bug"],
+        )
+        with self.assertRaises(ValueError):
+            ws_core.build_agent_argv("nvim", [], "prompt")
+        with self.assertRaises(ValueError):
+            ws_core.build_agent_argv("agy", ["-i", "a"], "b")
+
+        # Nested harness session vars are stripped while user CLI settings stay intact.
+        stripped = ws_core.strip_nested_harness_env({
+            "CLAUDECODE": "1",
+            "ANTIGRAVITY_AGENT": "1",
+            "ANTIGRAVITY_CONVERSATION_ID": "abc",
+            "CODEX_THREAD_ID": "t1",
+            "AGY_CLI_AUTO_COMPACT_OVERRIDE": "250000",
+            "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "250000",
+            "PATH": "/usr/bin",
+        })
+        self.assertNotIn("CLAUDECODE", stripped)
+        self.assertNotIn("ANTIGRAVITY_AGENT", stripped)
+        self.assertNotIn("ANTIGRAVITY_CONVERSATION_ID", stripped)
+        self.assertNotIn("CODEX_THREAD_ID", stripped)
+        self.assertEqual(stripped["AGY_CLI_AUTO_COMPACT_OVERRIDE"], "250000")
+        self.assertEqual(stripped["CLAUDE_CODE_AUTO_COMPACT_WINDOW"], "250000")
+
+        # Multiplexer detection precedence: rex > tmux > zellij > here (TTY).
+        fake_which = lambda name: f"/usr/bin/{name}"
+        self.assertEqual(ws_core.detect_mux("auto", {"REX_BLOCK": "b1", "TMUX": "t1"}, fake_which), "rex")
+        self.assertEqual(ws_core.detect_mux("auto", {"TMUX": "t1"}, fake_which), "tmux")
+        self.assertEqual(ws_core.detect_mux("auto", {"ZELLIJ": "z1"}, fake_which), "zellij")
+        self.assertEqual(ws_core.detect_mux("auto", {}, fake_which, is_tty=True), "here")
+        with self.assertRaises(RuntimeError):
+            ws_core.detect_mux("auto", {}, fake_which, is_tty=False)
+
+        # Rex and tmux command builders anchor cwd cleanly.
+        rex_cmd = ws_core.build_mux_command(
+            "rex",
+            "demo:feat",
+            Path("/tmp/wt/app"),
+            ["/bin/ws-core", "__launch"],
+            focus=False,
+            user_shell="/usr/bin/zsh",
+            which_fn=fake_which,
+        )
+        self.assertEqual(
+            rex_cmd,
+            [
+                "/usr/bin/rex",
+                "window",
+                "new",
+                "demo:feat",
+                "-c",
+                "/tmp/wt/app",
+                "--shell",
+                "zsh",
+                "--interactive",
+                "--focus=false",
+                "--json",
+                "--",
+                "/bin/ws-core",
+                "__launch",
+            ],
+        )
+
+        tmux_cmd = ws_core.build_mux_command(
+            "tmux",
+            "demo:feat#1;evil",
+            Path("/tmp/wt/#(id)/app"),
+            ["/bin/ws-core", "__launch", "--spec-file", "/tmp/ws-launch-123.json"],
+            focus=False,
+            user_shell="/usr/bin/zsh",
+            which_fn=fake_which,
+        )
+        # Must NOT pass git-controlled landing path to `tmux -c` (prevents format expansion).
+        self.assertNotIn("-c", tmux_cmd)
+        self.assertEqual(
+            tmux_cmd[:8],
+            [
+                "/usr/bin/tmux",
+                "new-window",
+                "-d",
+                "-P",
+                "-F",
+                "#{window_id}\t#{pane_id}",
+                "-n",
+                "demo:feat1:evil",
+            ],
+        )
+
+        zellij_cmd = ws_core.build_mux_command(
+            "zellij",
+            "demo:feat",
+            Path("/tmp/wt/app"),
+            ["/bin/ws-core", "__launch", "--spec-file", "/tmp/ws-launch-123.json"],
+            focus=True,
+            user_shell="/usr/bin/zsh",
+            keep_shell=False,
+            which_fn=fake_which,
+        )
+        self.assertIn("--close-on-exit", zellij_cmd)
 
 
 class BootstrapTests(unittest.TestCase):
@@ -421,6 +601,8 @@ class EndToEndIntegrationTests(unittest.TestCase):
         self.env["PATH"] = f"{self.bin_dir}:{self.env['PATH']}"
         self.env["WS_ROOTS"] = str(self.roots_dir)
         self.env["WS_SKIP_DEPS"] = "1"
+        self.env["WS_MIN_FREE_GB"] = "0"
+        self.env["WS_MIN_FREE_INODES"] = "0"
         self.env["WS_BOOTSTRAP_STATE_DIR"] = str(self.tmp / "ws-bootstrap-state")
         self.env["WORKTRUNK_CONFIG_PATH"] = str(WT_CONFIG_PATH)
 
@@ -510,10 +692,14 @@ class EndToEndIntegrationTests(unittest.TestCase):
         self.assertEqual(paths, {"ws-1", "ws-2", "ws-3", "ws-4"})
 
     def test_disk_floor_and_worktree_cap_guards(self) -> None:
-        # Impossible free-disk floor blocks creation.
+        # Impossible free-disk and free-inode floors block creation.
         r_disk = self.run_shell_ws("bash", 'ws "my demo"', extra_env={"WS_MIN_FREE_GB": "9999999"})
         self.assertNotEqual(r_disk.returncode, 0)
         self.assertIn("WS_MIN_FREE_GB", r_disk.stderr)
+
+        r_inodes = self.run_shell_ws("bash", 'ws "my demo"', extra_env={"WS_MIN_FREE_INODES": "9999999999"})
+        self.assertNotEqual(r_inodes.returncode, 0)
+        self.assertIn("WS_MIN_FREE_INODES", r_inodes.stderr)
 
         # Per-repo cap=1 allows first worktree and blocks second.
         r_ok = self.run_shell_ws("bash", 'ws "my demo" cap-1', extra_env={"WS_MAX_WORKTREES": "1"})
@@ -630,7 +816,21 @@ class EndToEndIntegrationTests(unittest.TestCase):
         subprocess.run(["git", "-C", str(seed), "push", "-u", "origin", "main"], check=True, capture_output=True)
 
         # Cloning org-b/shared must NOT return org-a/shared; it must land in clone_dir/org-b/shared.
-        got = ws_core.clone_remote_repo(f"file://{remote_b}", clone_dir)
+        old_gb = os.environ.get("WS_MIN_FREE_GB")
+        old_inodes = os.environ.get("WS_MIN_FREE_INODES")
+        os.environ["WS_MIN_FREE_GB"] = "0"
+        os.environ["WS_MIN_FREE_INODES"] = "0"
+        try:
+            got = ws_core.clone_remote_repo(f"file://{remote_b}", clone_dir)
+        finally:
+            if old_gb is None:
+                os.environ.pop("WS_MIN_FREE_GB", None)
+            else:
+                os.environ["WS_MIN_FREE_GB"] = old_gb
+            if old_inodes is None:
+                os.environ.pop("WS_MIN_FREE_INODES", None)
+            else:
+                os.environ["WS_MIN_FREE_INODES"] = old_inodes
         self.assertEqual(got.path.resolve(), (clone_dir / "org-b" / "shared").resolve())
         self.assertTrue((got.path / "b.txt").is_file())
 
@@ -726,6 +926,186 @@ class EndToEndIntegrationTests(unittest.TestCase):
             )
             self.assertEqual(rz.returncode, 0, msg=rz.stderr)
             self.assertIn("CODEX_ALIAS_HIT --check", rz.stdout)
+
+    def test_ws_spawn_and_wt_spawn_launch_anchored_session_and_strip_nested_env(self) -> None:
+        import json as _json
+
+        fake_bin = self.tmp / "fake-spawn-bin"
+        fake_bin.mkdir()
+        os.symlink(WT_SPAWN_PATH, self.bin_dir / "wt-spawn")
+
+        agent_record = self.tmp / "agent-record.json"
+        fake_agy = fake_bin / "agy"
+        fake_agy.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, pathlib, sys\n"
+            f"pathlib.Path({str(agent_record)!r}).write_text(json.dumps({{\n"
+            "    'cwd': os.getcwd(),\n"
+            "    'argv': sys.argv[1:],\n"
+            "    'antigravity': os.environ.get('ANTIGRAVITY_AGENT'),\n"
+            "    'claudecode': os.environ.get('CLAUDECODE'),\n"
+            "    'keep_var': os.environ.get('AGY_CLI_AUTO_COMPACT_OVERRIDE'),\n"
+            "}), encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+        fake_agy.chmod(0o755)
+
+        # Fake `rex` that parses `window new ... -c <cwd> ... -- <cmd...>` and
+        # executes `<cmd...>` synchronously so we verify the full __launch chain.
+        rex_log = self.tmp / "rex-args.json"
+        fake_rex = fake_bin / "rex"
+        fake_rex.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, pathlib, subprocess, sys\n"
+            f"pathlib.Path({str(rex_log)!r}).write_text(json.dumps(sys.argv[1:]), encoding='utf-8')\n"
+            "args = sys.argv[1:]\n"
+            "sep = args.index('--')\n"
+            "cwd = args[args.index('-c') + 1]\n"
+            "rc = subprocess.run(args[sep + 1:], cwd=cwd, check=False).returncode\n"
+            "if rc != 0:\n"
+            "    raise SystemExit(rc)\n"
+            "print(json.dumps({'window_id': 'window:test-123', 'block_ids': ['block:test-456']}))\n",
+            encoding="utf-8",
+        )
+        fake_rex.chmod(0o755)
+
+        prompt_src = self.tmp / "task-prompt.md"
+        prompt_text = "- Inspect open PRs\nKeep 'quotes' and $VARS intact."
+        prompt_src.write_text(prompt_text, encoding="utf-8")
+
+        spawn_env = self.env.copy()
+        spawn_env["PATH"] = f"{fake_bin}:{spawn_env['PATH']}"
+        spawn_env["REX_BLOCK"] = "block:caller-1"
+        spawn_env["ANTIGRAVITY_AGENT"] = "1"
+        spawn_env["CLAUDECODE"] = "1"
+        spawn_env["AGY_CLI_AUTO_COMPACT_OVERRIDE"] = "250000"
+
+        # 1. Fail fast before creating any worktree when no mux and no TTY.
+        no_mux_env = self.env.copy()
+        for k in ("REX_BLOCK", "TMUX", "ZELLIJ"):
+            no_mux_env.pop(k, None)
+        no_mux_env["ANTIGRAVITY_AGENT"] = "1"
+        r_fail = subprocess.run(
+            [str(self.bin_dir / "ws"), "spawn", "my demo/apps/api", "should-not-create", "-p", "hi"],
+            cwd=self.tmp,
+            env=no_mux_env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(r_fail.returncode, 0)
+        self.assertFalse((self.roots_dir / "my demo.wt" / "should-not-create").exists())
+
+        # 2. `ws spawn "my demo/apps/api" spawn-branch --prompt-file ... --no-focus --no-shell --json`
+        r_spawn = subprocess.run(
+            [
+                str(self.bin_dir / "ws"),
+                "spawn",
+                "my demo/apps/api",
+                "spawn-branch",
+                "--prompt-file",
+                str(prompt_src),
+                "--no-focus",
+                "--no-shell",
+                "--json",
+            ],
+            cwd=self.tmp,
+            env=spawn_env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(r_spawn.returncode, 0, msg=r_spawn.stderr)
+        payload = _json.loads(r_spawn.stdout)
+        expected_landing = (self.roots_dir / "my demo.wt" / "spawn-branch" / "apps" / "api").resolve()
+        self.assertEqual(Path(payload["landing_dir"]).resolve(), expected_landing)
+        self.assertEqual(payload["agent"], "agy")
+        self.assertEqual(payload["mux"], "rex")
+        self.assertEqual(payload["window_id"], "window:test-123")
+        self.assertEqual(payload["block_ids"], ["block:test-456"])
+        self.assertFalse(payload["focused"])
+
+        # Verify fake agy received exact cwd, prompt, and stripped nested harness env.
+        rec = _json.loads(agent_record.read_text(encoding="utf-8"))
+        self.assertEqual(Path(rec["cwd"]).resolve(), expected_landing)
+        self.assertEqual(rec["argv"], [f"--prompt-interactive={prompt_text}"])
+        self.assertIsNone(rec["antigravity"])
+        self.assertIsNone(rec["claudecode"])
+        self.assertEqual(rec["keep_var"], "250000")
+
+        # Verify temporary launch spec file was cleaned up by __launch.
+        rex_argv = _json.loads(rex_log.read_text(encoding="utf-8"))
+        sf_idx = rex_argv.index("--spec-file") + 1
+        self.assertFalse(Path(rex_argv[sf_idx]).exists(), "temp launch spec file should be unlinked by __launch")
+        # Original caller prompt file must remain untouched.
+        self.assertTrue(prompt_src.is_file())
+
+        # 3. `--mux here` routes through `__launch`, strips nested env, and rejects `--json`.
+        r_here_json = subprocess.run(
+            [str(self.bin_dir / "ws"), "spawn", "my demo/apps/api", "spawn-branch", "--mux", "here", "--json"],
+            cwd=self.tmp,
+            env=spawn_env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(r_here_json.returncode, 0)
+
+        agent_record.unlink()
+        r_here = subprocess.run(
+            [
+                str(self.bin_dir / "ws"),
+                "spawn",
+                "my demo/apps/api",
+                "spawn-branch",
+                "--mux",
+                "here",
+                "--no-cd",
+                "-p",
+                "in-place launch",
+            ],
+            cwd=self.tmp,
+            env=spawn_env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(r_here.returncode, 0, msg=r_here.stderr)
+        rec_here = _json.loads(agent_record.read_text(encoding="utf-8"))
+        self.assertEqual(Path(rec_here["cwd"]).resolve(), expected_landing)
+        self.assertEqual(rec_here["argv"], ["--prompt-interactive=in-place launch"])
+        self.assertIsNone(rec_here["claudecode"])
+        self.assertIsNone(rec_here["antigravity"])
+
+        # 4. Real Worktrunk `wt spawn` custom subcommand dispatch (including `-C` forwarding).
+        agent_record.unlink()
+        r_wt = subprocess.run(
+            [
+                "wt",
+                "spawn",
+                "my demo/apps/api",
+                "spawn-branch",
+                "-p",
+                "via real wt spawn",
+                "--no-focus",
+                "--no-shell",
+                "--json",
+            ],
+            cwd=self.tmp,
+            env=spawn_env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(r_wt.returncode, 0, msg=r_wt.stderr)
+        rec_wt = _json.loads(agent_record.read_text(encoding="utf-8"))
+        self.assertEqual(Path(rec_wt["cwd"]).resolve(), expected_landing)
+        self.assertEqual(rec_wt["argv"], ["--prompt-interactive=via real wt spawn"])
 
 
 if __name__ == "__main__":
