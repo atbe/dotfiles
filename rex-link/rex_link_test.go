@@ -501,6 +501,26 @@ func TestFindExactCaseRexBinaryAndPlist(t *testing.T) {
 	}
 }
 
+func TestRexCLI_ListHostsIgnoresStderrWarnings(t *testing.T) {
+	dir := t.TempDir()
+	fakeRex := filepath.Join(dir, "rex")
+	script := `#!/bin/sh
+echo "warning: home server unreachable, using cached hosts" >&2
+printf '{"hosts":[{"id":"h1","label":"dev-box-1","endpoints":["dev-box-1:7297"]},{"id":"h2","label":"dev-box-2"}]}\n'
+`
+	if err := os.WriteFile(fakeRex, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cli := &RexCLI{Bin: fakeRex, StateDir: dir}
+	hosts, err := cli.ListHosts(context.Background())
+	if err != nil {
+		t.Fatalf("ListHosts failed with stderr warning: %v", err)
+	}
+	if len(hosts) != 2 || hosts[0].Label != "dev-box-1" || hosts[1].Label != "dev-box-2" {
+		t.Fatalf("unexpected hosts: %+v", hosts)
+	}
+}
+
 func TestDaemon_BridgeTrampolineCallbackAndDismiss(t *testing.T) {
 	stateDir, err := os.MkdirTemp("/tmp", "rld-")
 	if err != nil {

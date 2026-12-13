@@ -184,6 +184,9 @@ func runStatus(jsonOut bool) int {
 			return 0
 		}
 		fmt.Printf("rex-link daemon v%s on %s (http://%s, confirm=%s)\n", snap.Version, snap.MacHost, snap.ListenAddr, snap.ConfirmMode)
+		if snap.DiscoveryError != "" {
+			fmt.Printf("host discovery error: %s\n", snap.DiscoveryError)
+		}
 		fmt.Printf("hosts (%d):\n", len(snap.Hosts))
 		for _, h := range snap.Hosts {
 			fmt.Printf("  %-28s events=%v bridge=%v\n", h.Label, h.EventsActive, h.BridgeActive)

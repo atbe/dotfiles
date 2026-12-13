@@ -91,12 +91,13 @@ type Daemon struct {
 	openURL  func(string) error
 	notifyFn func(title, subtitle, body string)
 
-	mu        sync.Mutex
-	records   map[string]*LinkRecord
-	history   []string // newest first
-	hosts     map[string]*hostSupervisor
-	hostState map[string]*HostState
-	dedup     map[string]dedupEntry
+	mu             sync.Mutex
+	records        map[string]*LinkRecord
+	history        []string // newest first
+	hosts          map[string]*hostSupervisor
+	hostState      map[string]*HostState
+	dedup          map[string]dedupEntry
+	discoveryError string
 }
 
 type dedupEntry struct {
@@ -235,6 +236,13 @@ func (d *Daemon) ListenAddr() string {
 func (d *Daemon) watchHostsLoop(ctx context.Context) {
 	reconcile := func() {
 		labels, err := d.discoverHosts(ctx)
+		d.mu.Lock()
+		if err != nil {
+			d.discoveryError = err.Error()
+		} else {
+			d.discoveryError = ""
+		}
+		d.mu.Unlock()
 		if err != nil {
 			// Keep existing supervisors alive on transient `rex hosts list` failures.
 			return
@@ -915,13 +923,14 @@ func (d *Daemon) handleStatusAPI(w http.ResponseWriter, r *http.Request) {
 }
 
 type daemonStatusSnapshot struct {
-	Version     string       `json:"version"`
-	MacHost     string       `json:"mac_host"`
-	ListenAddr  string       `json:"listen_addr"`
-	ConfirmMode ConfirmMode  `json:"confirm_mode"`
-	Hosts       []HostState  `json:"hosts"`
-	Routes      []RouteInfo  `json:"routes"`
-	RecentLinks []LinkRecord `json:"recent_links"`
+	Version        string       `json:"version"`
+	MacHost        string       `json:"mac_host"`
+	ListenAddr     string       `json:"listen_addr"`
+	ConfirmMode    ConfirmMode  `json:"confirm_mode"`
+	DiscoveryError string       `json:"discovery_error,omitempty"`
+	Hosts          []HostState  `json:"hosts"`
+	Routes         []RouteInfo  `json:"routes"`
+	RecentLinks    []LinkRecord `json:"recent_links"`
 }
 
 func (d *Daemon) statusSnapshot() daemonStatusSnapshot {
@@ -939,16 +948,18 @@ func (d *Daemon) statusSnapshot() daemonStatusSnapshot {
 		}
 	}
 	listenAddr := d.cfg.ListenAddr
+	discoveryErr := d.discoveryError
 	d.mu.Unlock()
 
 	return daemonStatusSnapshot{
-		Version:     version,
-		MacHost:     d.macHost,
-		ListenAddr:  listenAddr,
-		ConfirmMode: d.cfg.ConfirmMode,
-		Hosts:       hosts,
-		Routes:      d.mux.ListRoutes(),
-		RecentLinks: links,
+		Version:        version,
+		MacHost:        d.macHost,
+		ListenAddr:     listenAddr,
+		ConfirmMode:    d.cfg.ConfirmMode,
+		DiscoveryError: discoveryErr,
+		Hosts:          hosts,
+		Routes:         d.mux.ListRoutes(),
+		RecentLinks:    links,
 	}
 }
 

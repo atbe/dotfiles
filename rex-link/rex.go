@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -173,11 +174,17 @@ func (c *RexCLI) baseArgs(server string, args ...string) []string {
 
 func (c *RexCLI) run(ctx context.Context, server string, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, c.Bin, c.baseArgs(server, args...)...)
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return out, fmt.Errorf("rex %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		detail := strings.TrimSpace(stderr.String())
+		if detail == "" {
+			detail = strings.TrimSpace(stdout.String())
+		}
+		return stdout.Bytes(), fmt.Errorf("rex %s: %w: %s", strings.Join(args, " "), err, detail)
 	}
-	return out, nil
+	return stdout.Bytes(), nil
 }
 
 // ListHosts queries the local Rex server's configured remote hosts.
