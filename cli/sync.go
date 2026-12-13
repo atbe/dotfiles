@@ -327,6 +327,7 @@ func RunSync(opts SyncOptions) (SyncResult, error) {
 						res.WorktrunkInstalled, res.WtPluginsInstalled = runWorktrunkSelfHeal(opts.Repo, home)
 						res.SubhopInstalled = runSubhopSelfHeal(home)
 						res.AgentGuardUpdated = runAgentGuardSelfHeal(opts.Repo, home, res.GitUpdated)
+						res.DotfilesUpdated = runDotfilesSelfHeal(opts.Repo, home, res.GitUpdated)
 						res.RexLinkUpdated = runRexLinkSelfHeal(opts.Repo, home, res.GitUpdated)
 						res.LegacyAgyFleetCleaned = cleanupLegacyAgyFleetWithRunner(home, nil)
 						res.PonytailPatched = runPonytailSelfHeal(home)
@@ -381,6 +382,7 @@ func RunSync(opts SyncOptions) (SyncResult, error) {
 		res.WorktrunkInstalled, res.WtPluginsInstalled = runWorktrunkSelfHeal(opts.Repo, home)
 		res.SubhopInstalled = runSubhopSelfHeal(home)
 		res.AgentGuardUpdated = runAgentGuardSelfHeal(opts.Repo, home, res.GitUpdated)
+		res.DotfilesUpdated = runDotfilesSelfHeal(opts.Repo, home, res.GitUpdated)
 		res.RexLinkUpdated = runRexLinkSelfHeal(opts.Repo, home, res.GitUpdated)
 		res.LegacyAgyFleetCleaned = cleanupLegacyAgyFleetWithRunner(home, nil)
 		res.HarnessesChanged = runHarnessesSelfHeal(home)
@@ -519,19 +521,46 @@ func runRexLinkSelfHeal(repo, home string, gitUpdated bool) bool {
 	return updated
 }
 
-func runDotfilesSelfHeal(repo, home string, gitUpdated bool) bool {
-	if !gitUpdated {
+func dotfilesBinStale(cliDir, binPath string) bool {
+	binInfo, err := os.Stat(binPath)
+	if err != nil {
+		return true
+	}
+	binMtime := binInfo.ModTime()
+	entries, err := os.ReadDir(cliDir)
+	if err != nil {
 		return false
 	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if name != "go.mod" && name != "go.sum" && (!strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go")) {
+			continue
+		}
+		if info, err := entry.Info(); err == nil && info.ModTime().After(binMtime) {
+			return true
+		}
+	}
+	return false
+}
+
+func runDotfilesSelfHeal(repo, home string, gitUpdated bool) bool {
 	cliDir := filepath.Join(repo, "cli")
 	if !fileExists(filepath.Join(cliDir, "go.mod")) {
 		return false
 	}
-	goBin, err := exec.LookPath("go")
-	if err != nil {
+	binDir := filepath.Join(home, ".local", "bin")
+	binPath := filepath.Join(binDir, "dotfiles")
+	if !gitUpdated && !dotfilesBinStale(cliDir, binPath) {
 		return false
 	}
-	binDir := filepath.Join(home, ".local", "bin")
+	toolPath := augmentedToolPath(home)
+	goBin := findExecutableInPath("go", toolPath)
+	if goBin == "" {
+		return false
+	}
 	if err := os.MkdirAll(binDir, 0o755); err != nil {
 		return false
 	}
@@ -547,13 +576,14 @@ func runDotfilesSelfHeal(repo, home string, gitUpdated bool) bool {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, goBin, "build", "-trimpath", "-ldflags=-s -w", "-o", tmpPath, ".")
 	cmd.Dir = cliDir
+	cmd.Env = append(envWithHomeAndPath(home, toolPath), "CGO_ENABLED=0")
 	if err := cmd.Run(); err != nil {
 		return false
 	}
 	if err := os.Chmod(tmpPath, 0o755); err != nil {
 		return false
 	}
-	return os.Rename(tmpPath, filepath.Join(binDir, "dotfiles")) == nil
+	return os.Rename(tmpPath, binPath) == nil
 }
 
 func runPonytailSelfHeal(home string) int {

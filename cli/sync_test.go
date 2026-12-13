@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 func runSyncGitTest(t *testing.T, dir string, args ...string) string {
@@ -444,5 +445,66 @@ func TestCleanupLegacyAgyFleetIdempotent(t *testing.T) {
 	}
 	if calls != firstCalls {
 		t.Fatalf("expected zero subprocesses on clean steady state, got %d extra calls", calls-firstCalls)
+	}
+}
+
+func TestRunDotfilesSelfHealRebuildsWhenStaleUnderMinimalPath(t *testing.T) {
+	home := t.TempDir()
+	repo := t.TempDir()
+	cliDir := filepath.Join(repo, "cli")
+	if err := os.MkdirAll(cliDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cliDir, "go.mod"), []byte("module example.com/fake\n\ngo 1.24\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cliDir, "main.go"), []byte("package main\nfunc main() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate systemd --user minimal PATH without go, while go exists in ~/.local/bin.
+	t.Setenv("PATH", "/usr/bin:/bin")
+	localBin := filepath.Join(home, ".local", "bin")
+	if err := os.MkdirAll(localBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fakeGo := `#!/usr/bin/env bash
+set -e
+out=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "-o" ]; then out="$2"; shift 2; continue; fi
+  shift
+done
+printf '#!/bin/sh\necho rebuilt\n' > "$out"
+`
+	if err := os.WriteFile(filepath.Join(localBin, "go"), []byte(fakeGo), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Binary missing -> rebuilds even with gitUpdated=false.
+	if !runDotfilesSelfHeal(repo, home, false) {
+		t.Fatalf("expected runDotfilesSelfHeal to rebuild missing binary under minimal PATH")
+	}
+	binPath := filepath.Join(localBin, "dotfiles")
+	if !fileExists(binPath) {
+		t.Fatalf("expected rebuilt dotfiles binary at %s", binPath)
+	}
+
+	// Binary newer than sources -> clean no-op when gitUpdated=false.
+	future := time.Now().Add(2 * time.Second)
+	if err := os.Chtimes(binPath, future, future); err != nil {
+		t.Fatal(err)
+	}
+	if runDotfilesSelfHeal(repo, home, false) {
+		t.Fatalf("expected up-to-date binary to be skipped when gitUpdated=false")
+	}
+
+	// Source newer than binary -> rebuilds even with gitUpdated=false.
+	later := future.Add(2 * time.Second)
+	if err := os.Chtimes(filepath.Join(cliDir, "main.go"), later, later); err != nil {
+		t.Fatal(err)
+	}
+	if !runDotfilesSelfHeal(repo, home, false) {
+		t.Fatalf("expected stale binary to rebuild when cli/*.go is newer")
 	}
 }

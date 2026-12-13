@@ -57,6 +57,7 @@ func augmentedToolPath(home string) string {
 
 	add("/opt/homebrew/bin")
 	add("/home/linuxbrew/.linuxbrew/bin")
+	add("/usr/local/go/bin")
 	add("/usr/local/bin")
 
 	for _, d := range filepath.SplitList(os.Getenv("PATH")) {
