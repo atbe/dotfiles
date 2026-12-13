@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -270,34 +271,61 @@ func (c *RexCLI) ListHosts(ctx context.Context) ([]RexHost, error) {
 	if err != nil {
 		return nil, err
 	}
+	type rawHostEntry struct {
+		RexHost
+		Host *RexHost `json:"host"`
+	}
 	var resp struct {
-		Hosts []RexHost `json:"hosts"`
+		Hosts []rawHostEntry `json:"hosts"`
 	}
 	if err := json.Unmarshal(out, &resp); err != nil {
 		return nil, fmt.Errorf("parse hosts list: %w", err)
 	}
-	return resp.Hosts, nil
+	hosts := make([]RexHost, 0, len(resp.Hosts))
+	for _, entry := range resp.Hosts {
+		h := entry.RexHost
+		if entry.Host != nil {
+			h = *entry.Host
+		}
+		if strings.TrimSpace(h.Label) == "" && len(h.Endpoints) == 0 && strings.TrimSpace(h.ID) == "" {
+			continue
+		}
+		hosts = append(hosts, h)
+	}
+	return hosts, nil
 }
 
 // DiscoverMacRexAppHosts reads GUI-configured remote servers from macOS
 // UserDefaults (`com.superlogical.rex` -> `RexSync.servers`).
 func DiscoverMacRexAppHosts(ctx context.Context) ([]HostTarget, error) {
+	targets, _, err := DiscoverMacRexAppHostsWithDisconnected(ctx)
+	return targets, err
+}
+
+// DiscoverMacRexAppHostsWithDisconnected reads active GUI-configured remote
+// servers plus the set of explicitly disconnected host labels/endpoints.
+func DiscoverMacRexAppHostsWithDisconnected(ctx context.Context) ([]HostTarget, map[string]bool, error) {
 	if runtime.GOOS != "darwin" {
-		return nil, nil
+		return nil, nil, nil
 	}
 	cmd := exec.CommandContext(ctx, "defaults", "export", "com.superlogical.rex", "-")
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("defaults export com.superlogical.rex: %w: %s", err, strings.TrimSpace(stderr.String()))
+		return nil, nil, fmt.Errorf("defaults export com.superlogical.rex: %w: %s", err, strings.TrimSpace(stderr.String()))
 	}
-	return parseMacRexSyncPlist(stdout.Bytes())
+	return parseMacRexSyncPlistDetailed(stdout.Bytes())
 }
 
 // parseMacRexSyncPlist extracts active (non-disconnected) servers from an XML
 // macOS plist exported via `defaults export com.superlogical.rex -`.
 func parseMacRexSyncPlist(plistXML []byte) ([]HostTarget, error) {
+	targets, _, err := parseMacRexSyncPlistDetailed(plistXML)
+	return targets, err
+}
+
+func parseMacRexSyncPlistDetailed(plistXML []byte) ([]HostTarget, map[string]bool, error) {
 	dec := xml.NewDecoder(bytes.NewReader(plistXML))
 	depth := 0
 	var currentKey string
@@ -310,7 +338,7 @@ func parseMacRexSyncPlist(plistXML []byte) ([]HostTarget, error) {
 			break
 		}
 		if err != nil {
-			return nil, fmt.Errorf("parse plist xml: %w", err)
+			return nil, nil, fmt.Errorf("parse plist xml: %w", err)
 		}
 		switch el := tok.(type) {
 		case xml.StartElement:
@@ -321,7 +349,7 @@ func parseMacRexSyncPlist(plistXML []byte) ([]HostTarget, error) {
 				if depth == 1 {
 					var k string
 					if err := dec.DecodeElement(&k, &el); err != nil {
-						return nil, err
+						return nil, nil, err
 					}
 					currentKey = k
 				}
@@ -329,7 +357,7 @@ func parseMacRexSyncPlist(plistXML []byte) ([]HostTarget, error) {
 				if depth == 1 && currentKey == "RexSync.servers" {
 					var b64 string
 					if err := dec.DecodeElement(&b64, &el); err != nil {
-						return nil, err
+						return nil, nil, err
 					}
 					rawData = b64
 					found = true
@@ -350,7 +378,7 @@ func parseMacRexSyncPlist(plistXML []byte) ([]HostTarget, error) {
 	}
 
 	if !found || strings.TrimSpace(rawData) == "" {
-		return nil, nil
+		return nil, nil, nil
 	}
 	cleaned := strings.Map(func(r rune) rune {
 		if r == '\n' || r == '\r' || r == '\t' || r == ' ' {
@@ -360,7 +388,7 @@ func parseMacRexSyncPlist(plistXML []byte) ([]HostTarget, error) {
 	}, rawData)
 	jsonBytes, err := base64.StdEncoding.DecodeString(cleaned)
 	if err != nil {
-		return nil, fmt.Errorf("decode RexSync.servers base64: %w", err)
+		return nil, nil, fmt.Errorf("decode RexSync.servers base64: %w", err)
 	}
 
 	var payload struct {
@@ -372,13 +400,25 @@ func parseMacRexSyncPlist(plistXML []byte) ([]HostTarget, error) {
 		} `json:"records"`
 	}
 	if err := json.Unmarshal(jsonBytes, &payload); err != nil {
-		return nil, fmt.Errorf("parse RexSync.servers json: %w", err)
+		return nil, nil, fmt.Errorf("parse RexSync.servers json: %w", err)
 	}
 
 	var targets []HostTarget
 	seen := map[string]bool{}
+	disconnected := map[string]bool{}
 	for _, rec := range payload.Records {
 		if rec.Disconnected {
+			if n := normalizeHostMatchKey(rec.Name); n != "" {
+				disconnected[n] = true
+			}
+			if u := normalizeHostMatchKey(rec.PreferredURL); u != "" {
+				disconnected[u] = true
+			}
+			for _, loc := range rec.Locators {
+				if l := normalizeHostMatchKey(loc); l != "" {
+					disconnected[l] = true
+				}
+			}
 			continue
 		}
 		server := strings.TrimSpace(rec.PreferredURL)
@@ -398,7 +438,36 @@ func parseMacRexSyncPlist(plistXML []byte) ([]HostTarget, error) {
 		seen[label] = true
 		targets = append(targets, HostTarget{Label: label, Server: server})
 	}
-	return targets, nil
+	return targets, disconnected, nil
+}
+
+func normalizeHostMatchKey(s string) string {
+	s = strings.ToLower(strings.TrimSpace(s))
+	s = strings.TrimPrefix(s, "ssh://")
+	s = strings.TrimPrefix(s, "http://")
+	s = strings.TrimPrefix(s, "https://")
+	if idx := strings.IndexByte(s, '/'); idx >= 0 {
+		s = s[:idx]
+	}
+	if host, _, err := net.SplitHostPort(s); err == nil {
+		s = host
+	}
+	return strings.TrimSpace(s)
+}
+
+func isDisconnectedHost(label string, endpoints []string, disconnected map[string]bool) bool {
+	if len(disconnected) == 0 {
+		return false
+	}
+	if k := normalizeHostMatchKey(label); k != "" && disconnected[k] {
+		return true
+	}
+	for _, ep := range endpoints {
+		if k := normalizeHostMatchKey(ep); k != "" && disconnected[k] {
+			return true
+		}
+	}
+	return false
 }
 
 // ListSessions returns active sessions on the target Rex server (empty server = local).

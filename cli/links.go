@@ -484,9 +484,10 @@ func buildRexLinkBinaries(repo, home string) error {
 	if !fileExists(filepath.Join(linkDir, "go.mod")) {
 		return fmt.Errorf("rex-link/go.mod not found")
 	}
-	goBin, err := exec.LookPath("go")
-	if err != nil {
-		return fmt.Errorf("no go binary: %w", err)
+	toolPath := augmentedToolPath(home)
+	goBin := findExecutableInPath("go", toolPath)
+	if goBin == "" {
+		return fmt.Errorf("no go binary in PATH")
 	}
 	binDir := filepath.Join(home, ".local", "bin")
 	if err := os.MkdirAll(binDir, 0o755); err != nil {
@@ -504,7 +505,7 @@ func buildRexLinkBinaries(repo, home string) error {
 
 		cmd := exec.Command(goBin, "build", "-ldflags=-s -w", "-o", tmpPath, ".")
 		cmd.Dir = linkDir
-		env := append(os.Environ(), "CGO_ENABLED=0")
+		env := append(envWithHomeAndPath(home, toolPath), "CGO_ENABLED=0")
 		if goos != "" {
 			env = append(env, "GOOS="+goos)
 		}
@@ -538,7 +539,7 @@ func buildRexLink(repo, home string, dryRun bool, col colors) {
 	if !fileExists(filepath.Join(linkDir, "go.mod")) {
 		return
 	}
-	if _, err := exec.LookPath("go"); err != nil {
+	if findExecutableInPath("go", augmentedToolPath(home)) == "" {
 		fmt.Printf("%s(rex-link not built: no go)%s\n", col.skip, col.reset)
 		return
 	}

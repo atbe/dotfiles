@@ -508,3 +508,76 @@ printf '#!/bin/sh\necho rebuilt\n' > "$out"
 		t.Fatalf("expected stale binary to rebuild when cli/*.go is newer")
 	}
 }
+
+func TestRunRexLinkSelfHealRebuildsWhenStaleUnderMinimalPath(t *testing.T) {
+	home := t.TempDir()
+	repo := t.TempDir()
+	linkDir := filepath.Join(repo, "rex-link")
+	if err := os.MkdirAll(linkDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(linkDir, "go.mod"), []byte("module example.com/rex-link\n\ngo 1.24\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(linkDir, "main.go"), []byte("package main\nfunc main() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate systemd --user minimal PATH without go, while go exists in ~/.local/bin.
+	t.Setenv("PATH", "/usr/bin:/bin")
+	localBin := filepath.Join(home, ".local", "bin")
+	if err := os.MkdirAll(localBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fakeGo := `#!/usr/bin/env bash
+set -e
+out=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "-o" ]; then out="$2"; shift 2; continue; fi
+  shift
+done
+printf '#!/bin/sh\nexit 0\n' > "$out"
+`
+	if err := os.WriteFile(filepath.Join(localBin, "go"), []byte(fakeGo), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Pre-create symlinks/plist so install step does not run real launchctl in test.
+	binPath := filepath.Join(localBin, "rex-link")
+	if runtime.GOOS == "darwin" {
+		plistDir := filepath.Join(home, "Library", "LaunchAgents")
+		if err := os.MkdirAll(plistDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(plistDir, "dev.atbe.rex-link.plist"), []byte("stub"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := buildRexLinkBinaries(repo, home); err != nil {
+		t.Fatalf("buildRexLinkBinaries under minimal PATH failed: %v", err)
+	}
+	if !fileExists(binPath) {
+		t.Fatalf("expected built rex-link binary at %s", binPath)
+	}
+
+	// Up-to-date binary -> dotfilesBinStale is false.
+	future := time.Now().Add(2 * time.Second)
+	if err := os.Chtimes(binPath, future, future); err != nil {
+		t.Fatal(err)
+	}
+	if dotfilesBinStale(linkDir, binPath) {
+		t.Fatalf("expected up-to-date rex-link binary not to be stale")
+	}
+
+	// Newer source -> dotfilesBinStale is true and runRexLinkSelfHeal rebuilds even with gitUpdated=false.
+	later := future.Add(2 * time.Second)
+	if err := os.Chtimes(filepath.Join(linkDir, "main.go"), later, later); err != nil {
+		t.Fatal(err)
+	}
+	if !dotfilesBinStale(linkDir, binPath) {
+		t.Fatalf("expected rex-link binary to be stale after source update")
+	}
+	if !runRexLinkSelfHeal(repo, home, false) {
+		t.Fatalf("expected runRexLinkSelfHeal to rebuild stale rex-link binary under minimal PATH")
+	}
+}

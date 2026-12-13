@@ -26,6 +26,7 @@ import (
 const (
 	defaultListenAddr = "127.0.0.1:7619"
 	maxLinkHistory    = 50
+	daemonArmTimeout  = 8 * time.Second
 )
 
 // ConfirmMode controls when the browser attribution trampoline page is shown.
@@ -102,6 +103,7 @@ type Daemon struct {
 	jumpMu sync.Mutex
 
 	mu             sync.Mutex
+	runCtx         context.Context
 	localHostID    string
 	records        map[string]*LinkRecord
 	history        []string // newest first
@@ -191,6 +193,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 		return fmt.Errorf("listen %s: %w", d.cfg.ListenAddr, err)
 	}
 	d.mu.Lock()
+	d.runCtx = ctx
 	d.cfg.ListenAddr = ln.Addr().String()
 	listenAddr := d.cfg.ListenAddr
 	d.mu.Unlock()
@@ -256,6 +259,16 @@ func (d *Daemon) ListenAddr() string {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return d.cfg.ListenAddr
+}
+
+func (d *Daemon) baseContext() context.Context {
+	d.mu.Lock()
+	ctx := d.runCtx
+	d.mu.Unlock()
+	if ctx != nil {
+		return ctx
+	}
+	return context.Background()
 }
 
 func (d *Daemon) watchHostsLoop(ctx context.Context) {
@@ -328,8 +341,37 @@ func (d *Daemon) discoverHosts(ctx context.Context) ([]HostTarget, error) {
 	}
 
 	seen := map[string]bool{}
+	disconnected := map[string]bool{}
 	var targets []HostTarget
 	var errs []string
+
+	// On macOS, Rex.app stores GUI-configured remote servers in UserDefaults
+	// (`com.superlogical.rex` -> `RexSync.servers`) with exact PreferredURLs and
+	// explicit `disconnected` state. Read it first so active GUI servers keep
+	// their preferred endpoints and disconnected servers are not resurrected
+	// from `rex hosts list`.
+	if runtime.GOOS == "darwin" {
+		mCtx, mCancel := context.WithTimeout(ctx, 4*time.Second)
+		macTargets, macDisc, macErr := DiscoverMacRexAppHostsWithDisconnected(mCtx)
+		mCancel()
+		if macErr != nil {
+			d.logger.Printf("Rex.app defaults discovery failed: %v", macErr)
+			errs = append(errs, macErr.Error())
+		} else {
+			for k, v := range macDisc {
+				if v {
+					disconnected[k] = true
+				}
+			}
+			for _, t := range macTargets {
+				if t.Label == "" || seen[t.Label] {
+					continue
+				}
+				seen[t.Label] = true
+				targets = append(targets, t)
+			}
+		}
+	}
 
 	qCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
 	hosts, cliErr := d.rex.ListHosts(qCtx)
@@ -340,31 +382,21 @@ func (d *Daemon) discoverHosts(ctx context.Context) ([]HostTarget, error) {
 	} else {
 		for _, h := range hosts {
 			label := strings.TrimSpace(h.Label)
-			if label == "" || seen[label] {
+			if label == "" || isDisconnectedHost(label, h.Endpoints, disconnected) {
+				continue
+			}
+			if seen[label] {
+				if hid := strings.TrimSpace(h.HostID); hid != "" {
+					for i := range targets {
+						if targets[i].Label == label && targets[i].HostID == "" {
+							targets[i].HostID = hid
+						}
+					}
+				}
 				continue
 			}
 			seen[label] = true
 			targets = append(targets, HostTarget{Label: label, Server: label, HostID: strings.TrimSpace(h.HostID)})
-		}
-	}
-
-	// On macOS, Rex.app stores GUI-configured remote servers in UserDefaults
-	// (`com.superlogical.rex` -> `RexSync.servers`), separate from `rex hosts list`.
-	if runtime.GOOS == "darwin" {
-		mCtx, mCancel := context.WithTimeout(ctx, 4*time.Second)
-		macTargets, macErr := DiscoverMacRexAppHosts(mCtx)
-		mCancel()
-		if macErr != nil {
-			d.logger.Printf("Rex.app defaults discovery failed: %v", macErr)
-			errs = append(errs, macErr.Error())
-		} else {
-			for _, t := range macTargets {
-				if t.Label == "" || seen[t.Label] {
-					continue
-				}
-				seen[t.Label] = true
-				targets = append(targets, t)
-			}
 		}
 	}
 
@@ -794,8 +826,10 @@ func (d *Daemon) handleBridgeOpen(hostLabel string, w http.ResponseWriter, r *ht
 	}
 
 	// Arm callback forwards immediately before opening the browser.
+	// Use the daemon lifecycle context (not r.Context()) so a transient client
+	// timeout or disconnect cannot abort an in-flight dial tunnel.
 	if len(ports) > 0 {
-		armCtx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
+		armCtx, cancel := context.WithTimeout(d.baseContext(), daemonArmTimeout)
 		for _, port := range ports {
 			route, err := d.mux.Register(armCtx, RouteRequest{
 				Host:        hostLabel,

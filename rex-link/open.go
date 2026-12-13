@@ -136,13 +136,15 @@ func probeLocalPort(port int) bool {
 	return true
 }
 
+const openBridgeTimeout = 12 * time.Second
+
 func postOpenBridge(sockPath string, payload OpenRequest) (OpenResponse, error) {
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return OpenResponse{}, err
 	}
 	client := &http.Client{
-		Timeout: 4 * time.Second,
+		Timeout: openBridgeTimeout,
 		Transport: &http.Transport{
 			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 				var d net.Dialer

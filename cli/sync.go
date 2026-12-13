@@ -482,7 +482,8 @@ func runAgentGuardSelfHeal(repo, home string, gitUpdated bool) bool {
 func runRexLinkSelfHeal(repo, home string, gitUpdated bool) bool {
 	updated := false
 	bin := filepath.Join(home, ".local", "bin", "rex-link")
-	if (gitUpdated || !fileExists(bin)) && fileExists(filepath.Join(repo, "rex-link", "go.mod")) {
+	linkDir := filepath.Join(repo, "rex-link")
+	if (gitUpdated || !fileExists(bin) || dotfilesBinStale(linkDir, bin)) && fileExists(filepath.Join(linkDir, "go.mod")) {
 		if err := buildRexLinkBinaries(repo, home); err == nil {
 			updated = true
 		}

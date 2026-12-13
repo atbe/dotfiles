@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -522,6 +523,88 @@ printf '{"hosts":[{"id":"h1","label":"dev-box-1","endpoints":["dev-box-1:7297"]}
 	}
 }
 
+func TestRexCLI_ListHostsNestedEnvelope(t *testing.T) {
+	dir := t.TempDir()
+	fakeRex := filepath.Join(dir, "rex")
+	script := `#!/bin/sh
+printf '{"home":{"this_machine":true},"hosts":[{"host":{"id":"host:1","label":"gpu-0","endpoints":["gpu-0.ts.net"]},"from":"home","held":false},{"host":{"id":"host:2","label":"gpu-2","endpoints":["gpu-2.ts.net"]},"from":"home","held":false}]}\n'
+`
+	if err := os.WriteFile(fakeRex, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cli := &RexCLI{Bin: fakeRex, StateDir: dir}
+	hosts, err := cli.ListHosts(context.Background())
+	if err != nil {
+		t.Fatalf("ListHosts nested failed: %v", err)
+	}
+	if len(hosts) != 2 || hosts[0].Label != "gpu-0" || hosts[1].Label != "gpu-2" {
+		t.Fatalf("unexpected nested hosts: %+v", hosts)
+	}
+	if len(hosts[0].Endpoints) != 1 || hosts[0].Endpoints[0] != "gpu-0.ts.net" {
+		t.Fatalf("expected endpoints preserved, got %+v", hosts[0])
+	}
+}
+
+func TestBridgeOpenTimeoutExceedsDaemonArmAndSurvivesClientCancel(t *testing.T) {
+	if openBridgeTimeout <= daemonArmTimeout {
+		t.Fatalf("openBridgeTimeout (%v) must exceed daemonArmTimeout (%v) so slow dial tunnels do not abort and fall back to native rex open", openBridgeTimeout, daemonArmTimeout)
+	}
+
+	stateDir, err := os.MkdirTemp("/tmp", "rld-arm-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(stateDir) })
+
+	backendSock := startUnixHTTPBackend(t, "dev-gpu-0")
+	cbPort := pickFreePort(t)
+	slackURL := strings.Replace(sampleSlackOAuthURL, "3118", fmt.Sprintf("%d", cbPort), 1)
+
+	d := NewDaemon(DaemonConfig{
+		ListenAddr:  "127.0.0.1:0",
+		StateDir:    stateDir,
+		ConfirmMode: ConfirmOAuth,
+		NoBrowser:   true,
+		NoNotify:    true,
+	}, nil)
+
+	d.mux.Close()
+	armStarted := make(chan struct{})
+	releaseArm := make(chan struct{})
+	d.mux = NewCallbackMux(func(ctx context.Context, host string, remotePort int) (TunnelHandle, error) {
+		close(armStarted)
+		select {
+		case <-releaseArm:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		return newMockTunnel(backendSock), nil
+	}, d.handleDelivery)
+	t.Cleanup(func() { d.mux.Close() })
+
+	reqCtx, cancelReq := context.WithCancel(context.Background())
+	body, _ := json.Marshal(OpenRequest{URL: slackURL, Hostname: "dev-gpu-0", Process: "mcp-remote"})
+	httpReq := httptest.NewRequest(http.MethodPost, "http://rex-link.local/open", bytes.NewReader(body)).WithContext(reqCtx)
+	rec := httptest.NewRecorder()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		d.handleBridgeOpen("dev-gpu-0", rec, httpReq)
+	}()
+
+	<-armStarted
+	// Cancel HTTP client request context mid-arm; daemon must still finish arming the forward.
+	cancelReq()
+	close(releaseArm)
+	<-done
+
+	routes := d.mux.ListRoutes()
+	if len(routes) != 1 || routes[0].LocalPort != cbPort {
+		t.Fatalf("expected forward on port %d to finish arming despite client cancel, got routes=%+v", cbPort, routes)
+	}
+}
+
 func TestParseMacRexSyncPlist(t *testing.T) {
 	syncJSON := `{
 		"formatVersion": 1,
@@ -547,12 +630,18 @@ func TestParseMacRexSyncPlist(t *testing.T) {
 </dict>
 </plist>`, b64)
 
-	got, err := parseMacRexSyncPlist([]byte(plistXML))
+	got, disc, err := parseMacRexSyncPlistDetailed([]byte(plistXML))
 	if err != nil {
-		t.Fatalf("parseMacRexSyncPlist: %v", err)
+		t.Fatalf("parseMacRexSyncPlistDetailed: %v", err)
 	}
 	if len(got) != 2 {
 		t.Fatalf("expected 2 active hosts (disconnected skipped), got %+v", got)
+	}
+	if !isDisconnectedHost("offline-box", nil, disc) || !isDisconnectedHost("alias", []string{"http://offline.example.ts.net:7297"}, disc) {
+		t.Fatalf("expected offline-box and its endpoint to be marked disconnected: %+v", disc)
+	}
+	if isDisconnectedHost("dev-gpu-1", []string{"dev-gpu-1.example.ts.net"}, disc) {
+		t.Fatalf("did not expect active host dev-gpu-1 to be marked disconnected")
 	}
 	if got[0].Label != "dev-gpu-1" || got[0].Server != "http://dev-gpu-1.example.ts.net:7297" {
 		t.Fatalf("unexpected host[0]: %+v", got[0])
