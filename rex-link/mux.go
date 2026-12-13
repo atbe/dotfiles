@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"net"
 	"net/http"
@@ -118,13 +119,14 @@ type CallbackMux struct {
 	reapInterval    time.Duration
 	now             func() time.Time
 
-	mu        sync.Mutex
-	routes    map[string]*activeRoute
-	byPort    map[int][]*activeRoute // ordered oldest -> newest
-	tunnels   map[tunnelKey]TunnelHandle
-	listeners map[int]*portListener
-	stopCh    chan struct{}
-	closed    bool
+	mu            sync.Mutex
+	routes        map[string]*activeRoute
+	byPort        map[int][]*activeRoute // ordered oldest -> newest
+	tunnels       map[tunnelKey]TunnelHandle
+	listeners     map[int]*portListener
+	lastCompleted map[tunnelKey]time.Time
+	stopCh        chan struct{}
+	closed        bool
 }
 
 // NewCallbackMux constructs a multiplexer with the given TunnelFactory.
@@ -139,6 +141,7 @@ func NewCallbackMux(factory TunnelFactory, onDelivery func(DeliveryEvent)) *Call
 		byPort:          map[int][]*activeRoute{},
 		tunnels:         map[tunnelKey]TunnelHandle{},
 		listeners:       map[int]*portListener{},
+		lastCompleted:   map[tunnelKey]time.Time{},
 		stopCh:          make(chan struct{}),
 	}
 	go m.reapLoop()
@@ -496,6 +499,7 @@ func (m *CallbackMux) recordHit(r *activeRoute, method, path string, status int,
 	isCallbackHit := rawTCP || (path != "/favicon.ico" && status > 0 && status < 500)
 	if isCallbackHit && r.info.CompletedAt.IsZero() {
 		r.info.CompletedAt = now
+		m.lastCompleted[r.backendKey] = now
 		graceEnd := now.Add(m.completionGrace)
 		if graceEnd.Before(r.info.ExpiresAt) {
 			r.info.ExpiresAt = graceEnd
@@ -553,10 +557,27 @@ func (m *CallbackMux) serveHTTP(port int, w http.ResponseWriter, r *http.Request
 		return nil
 	}
 	proxy.ErrorHandler = func(rw http.ResponseWriter, req *http.Request, err error) {
-		rw.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		m.mu.Lock()
+		completedAt := m.lastCompleted[route.backendKey]
+		now := m.now()
+		m.mu.Unlock()
+
+		alreadyCompleted := !completedAt.IsZero() && now.Sub(completedAt) <= defaultRouteTTL
+		rw.Header().Set("Content-Type", "text/html; charset=utf-8")
 		rw.Header().Set("Connection", "close")
+		hostEsc := html.EscapeString(route.info.HostDisplay)
+		errEsc := html.EscapeString(err.Error())
+
+		if alreadyCompleted {
+			rw.WriteHeader(http.StatusGone)
+			_, _ = fmt.Fprintf(rw, `<!doctype html><html><head><meta charset="utf-8"><title>rex-link: already completed</title><style>body{font-family:system-ui,-apple-system,sans-serif;max-width:560px;margin:64px auto;padding:0 20px;line-height:1.5;color:#e5e7eb;background:#111317}code{background:#1f242d;padding:2px 6px;border-radius:4px}.card{background:#181c23;border:1px solid #2b3240;border-radius:10px;padding:20px 24px}.ok{color:#4ade80;font-weight:600}</style></head><body><div class="card"><div class="ok">Login already completed</div><p>A callback for <code>%s (localhost:%d)</code> already succeeded at %s and the remote server closed its port. You can close this duplicate tab.</p><p><small>Detail: <code>%s</code></small></p></div></body></html>`,
+				hostEsc, route.info.RemotePort, html.EscapeString(completedAt.Format(time.Kitchen)), errEsc)
+			return
+		}
+
 		rw.WriteHeader(http.StatusBadGateway)
-		_, _ = fmt.Fprintf(rw, "rex-link: failed to reach %s (localhost:%d): %v\n", route.info.HostDisplay, route.info.RemotePort, err)
+		_, _ = fmt.Fprintf(rw, `<!doctype html><html><head><meta charset="utf-8"><title>rex-link: remote port closed</title><style>body{font-family:system-ui,-apple-system,sans-serif;max-width:560px;margin:64px auto;padding:0 20px;line-height:1.5;color:#e5e7eb;background:#111317}code{background:#1f242d;padding:2px 6px;border-radius:4px}.card{background:#181c23;border:1px solid #2b3240;border-radius:10px;padding:20px 24px}.warn{color:#f59e0b;font-weight:600}</style></head><body><div class="card"><div class="warn">Remote callback server is no longer listening</div><p><code>rex-link</code> reached <code>%s</code>, but nothing is accepting connections on <code>localhost:%d</code> anymore. The remote OAuth process either already completed in another tab, timed out, or exited.</p><p>Re-trigger login on <code>%s</code> if it has not completed yet.</p><p><small>Detail: <code>%s</code></small></p></div></body></html>`,
+			hostEsc, route.info.RemotePort, hostEsc, errEsc)
 	}
 
 	rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
@@ -627,6 +648,11 @@ func (m *CallbackMux) reapOnce() {
 			delete(m.byPort, port)
 		} else {
 			m.byPort[port] = kept
+		}
+	}
+	for k, ts := range m.lastCompleted {
+		if now.Sub(ts) > defaultRouteTTL {
+			delete(m.lastCompleted, k)
 		}
 	}
 	m.mu.Unlock()

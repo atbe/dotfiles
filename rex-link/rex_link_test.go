@@ -848,3 +848,126 @@ func TestLiveRex_EndToEndBridgeAndDialForward(t *testing.T) {
 		t.Fatalf("live callback body got %q want %q", string(body), want)
 	}
 }
+
+func TestCallbackMux_EOFExplainsAlreadyCompletedAndClosedRemotePort(t *testing.T) {
+	sockDir, err := os.MkdirTemp("/tmp", "rlt-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	closedSock := filepath.Join(sockDir, "closed.sock")
+	eofLn, err := net.Listen("unix", closedSock)
+	if err != nil {
+		t.Fatalf("listen eof unix sock: %v", err)
+	}
+	// Simulate rex tunnel accepting then immediately closing on remote ECONNREFUSED -> EOF.
+	go func() {
+		for {
+			c, err := eofLn.Accept()
+			if err != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+	defer eofLn.Close()
+
+	okSock := filepath.Join(sockDir, "ok.sock")
+	okLn, err := net.Listen("unix", okSock)
+	if err != nil {
+		t.Fatalf("listen ok unix sock: %v", err)
+	}
+	okSrv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("OK"))
+	})}
+	go func() { _ = okSrv.Serve(okLn) }()
+	defer okSrv.Close()
+
+	var useEOF bool
+	var mu sync.Mutex
+	factory := func(ctx context.Context, host string, remotePort int) (TunnelHandle, error) {
+		mu.Lock()
+		sock := okSock
+		if useEOF {
+			sock = closedSock
+		}
+		mu.Unlock()
+		return &mockTunnel{sock: sock, done: make(chan struct{})}, nil
+	}
+
+	mux := NewCallbackMux(factory, nil)
+	defer mux.Close()
+	port := pickFreePort(t)
+
+	// 1. Never-completed route hitting EOF returns 502 with clear guidance.
+	mu.Lock()
+	useEOF = true
+	mu.Unlock()
+	rDead, err := mux.Register(context.Background(), RouteRequest{
+		Host: "dead-host", HostDisplay: "dead-host", LocalPort: port, RemotePort: 3118, State: "st-dead",
+	})
+	if err != nil {
+		t.Fatalf("register dead route: %v", err)
+	}
+	resp, err := http.Get(fmt.Sprintf("http://127.0.0.1:%d/callback?state=st-dead", port))
+	if err != nil {
+		t.Fatalf("GET dead callback: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusBadGateway || !strings.Contains(string(body), "no longer listening") {
+		t.Fatalf("expected 502 'no longer listening', got status=%d body=%s", resp.StatusCode, string(body))
+	}
+	mux.Cancel(rDead.ID)
+
+	// 2. Successful route followed by remote close -> duplicate tab gets 410 "Login already completed".
+	mu.Lock()
+	useEOF = false
+	mu.Unlock()
+	if _, err := mux.Register(context.Background(), RouteRequest{
+		Host: "dup-host", HostDisplay: "dup-host", LocalPort: port, RemotePort: 3118, State: "st-ok",
+	}); err != nil {
+		t.Fatalf("register ok route: %v", err)
+	}
+	respOK, err := http.Get(fmt.Sprintf("http://127.0.0.1:%d/callback?state=st-ok", port))
+	if err != nil {
+		t.Fatalf("GET ok callback: %v", err)
+	}
+	_ = respOK.Body.Close()
+	if respOK.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on first callback, got %d", respOK.StatusCode)
+	}
+
+	// Shut down okSrv and swap unix socket to immediate-close EOF, simulating mcp-remote closing port 3118.
+	_ = okSrv.Close()
+	_ = os.Remove(okSock)
+	eof2, err := net.Listen("unix", okSock)
+	if err != nil {
+		t.Fatalf("relisten eof2: %v", err)
+	}
+	defer eof2.Close()
+	go func() {
+		for {
+			c, err := eof2.Accept()
+			if err != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+
+	if _, err := mux.Register(context.Background(), RouteRequest{
+		Host: "dup-host", HostDisplay: "dup-host", LocalPort: port, RemotePort: 3118, State: "st-dup",
+	}); err != nil {
+		t.Fatalf("register dup route: %v", err)
+	}
+	respDup, err := http.Get(fmt.Sprintf("http://127.0.0.1:%d/callback?state=st-dup", port))
+	if err != nil {
+		t.Fatalf("GET dup callback: %v", err)
+	}
+	dupBody, _ := io.ReadAll(respDup.Body)
+	_ = respDup.Body.Close()
+	if respDup.StatusCode != http.StatusGone || !strings.Contains(string(dupBody), "Login already completed") {
+		t.Fatalf("expected 410 'Login already completed', got status=%d body=%s", respDup.StatusCode, string(dupBody))
+	}
+}
