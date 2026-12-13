@@ -28,8 +28,8 @@ What `ws spawn` does atomically:
 - Creates or switches to the worktree via Worktrunk with disk/inode/worktree-cap guards.
 - Auto-detects the calling harness (`agy`, `claude`, or `codex`) unless overridden with `-a`/`--agy`, `-c`/`--claude`, or `--codex`.
 - Strips nested-harness session env vars (`CLAUDECODE`, `ANTIGRAVITY_*`, `CODEX_*`) so the new session is clean and independent.
-- Opens a new window in the active multiplexer (`rex` via `$REX_BLOCK`, `tmux` via `$TMUX`, or `zellij` via `$ZELLIJ`) with **`cwd = <worktree>/<subdir>`** and launches the agent interactively with the prompt so all folder-specific skills, rules, hooks, and MCP configs load natively.
-- Pass `-d` / `--no-focus` when fanning out multiple sessions in parallel; pass `--no-shell` if the window should close when the agent exits.
+- Opens a new window in the active multiplexer (`rex` via `$REX_BLOCK`, `tmux` via `$TMUX`, or `zellij` via `$ZELLIJ`) with **`cwd = <worktree>/<subdir>`** inside a native interactive login shell (via `ws.sh`/`ws.fish` `WS_LAUNCH_SPEC`) so all folder-specific skills, rules, hooks, and MCP configs load natively AND `subhop auto` / `subhop reload` can cleanly `/exit` and relaunch the session in the exact same directory.
+- Pass `-d` / `--no-focus` when fanning out multiple sessions in parallel; avoid `--no-shell` if you want `subhop auto` to be able to reload the session on subscription switch.
 
 3. Return the spawned window ID, branch, and `<worktree>/<subdir>` path concisely to the user (do not duplicate the spawned session's work in the caller session).
 

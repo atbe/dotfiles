@@ -55,3 +55,18 @@ function ws --description "Cross-repo agent workspace manager (Worktrunk wrapper
 end
 
 complete -c ws -f -n '__fish_is_first_token' -a '(command ws-core __complete first 2>/dev/null)'
+
+# One-shot session launch hook for `ws spawn` / `wt spawn`.
+if status is-interactive; and set -q WS_LAUNCH_SPEC; and test -f "$WS_LAUNCH_SPEC"
+    function _ws_run_launch_spec --on-event fish_prompt
+        functions -e _ws_run_launch_spec
+        set -l _ws_spec "$WS_LAUNCH_SPEC"
+        set -e WS_LAUNCH_SPEC
+        if test -f "$_ws_spec"
+            set -l _ws_script (command ws-core __launch-eval --shell fish --spec-file "$_ws_spec" | string collect)
+            if test $status -eq 0 -a -n "$_ws_script"
+                eval $_ws_script
+            end
+        end
+    end
+end

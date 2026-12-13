@@ -79,8 +79,10 @@ import fcntl
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -1148,6 +1150,65 @@ def default_window_label(repo_name: str, branch: str) -> str:
     return sanitize_window_label(f"{repo_name}:{branch}", strict=False)
 
 
+def shell_supports_ws_launch_spec(
+    user_shell: str,
+    home_dir: Path | None = None,
+    xdg_config_home: str | None = None,
+    zdotdir: str | None = None,
+) -> bool:
+    """Return True if the user's interactive shell has the ws.sh/ws.fish WS_LAUNCH_SPEC hook wired."""
+    shell_name = Path(user_shell).name if user_shell else ""
+    if shell_name not in ("zsh", "bash", "fish"):
+        return False
+    home = home_dir or Path.home()
+    if xdg_config_home is not None:
+        xdg = Path(xdg_config_home)
+    else:
+        xdg = Path(os.environ["XDG_CONFIG_HOME"]) if os.environ.get("XDG_CONFIG_HOME") else home / ".config"
+
+    def file_contains(path: Path, needle: str) -> bool:
+        try:
+            return path.is_file() and needle in path.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            return False
+
+    if shell_name == "fish":
+        ws_fish = xdg / "ws" / "ws.fish"
+        if not file_contains(ws_fish, "_ws_run_launch_spec"):
+            return False
+        fish_cfg = xdg / "fish" / "config.fish"
+        return file_contains(fish_cfg, "ws.fish")
+
+    ws_sh = xdg / "ws" / "ws.sh"
+    if not file_contains(ws_sh, "_ws_run_launch_spec"):
+        return False
+
+    if shell_name == "zsh":
+        zdir = Path(zdotdir) if zdotdir else Path(os.environ.get("ZDOTDIR") or home)
+        return file_contains(zdir / ".zshrc", "ws.sh")
+
+    # bash
+    return any(
+        file_contains(home / rc_name, "ws.sh")
+        for rc_name in (".bashrc", ".bash_profile", ".profile")
+    )
+
+
+def tmux_supports_env_flag(which_fn: Callable[[str], str | None] = shutil.which) -> bool:
+    """Return True if installed tmux supports `new-window -e VAR=VAL` (tmux >= 3.0)."""
+    tmux_bin = which_fn("tmux")
+    if not tmux_bin:
+        return False
+    try:
+        res = subprocess.run([tmux_bin, "-V"], capture_output=True, text=True, check=False, timeout=3)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    m = re.search(r"(\d+)\.(\d+)", res.stdout or "")
+    if not m:
+        return False
+    return int(m.group(1)) >= 3
+
+
 def build_mux_command(
     mux: str,
     label: str,
@@ -1156,6 +1217,7 @@ def build_mux_command(
     focus: bool,
     user_shell: str,
     keep_shell: bool = True,
+    native_shell_spec: Path | None = None,
     which_fn: Callable[[str], str | None] = shutil.which,
 ) -> list[str]:
     """Build the multiplexer command that spawns a fresh window rooted at landing."""
@@ -1163,6 +1225,23 @@ def build_mux_command(
 
     if mux == "rex":
         rex_bin = which_fn("rex") or "rex"
+        if native_shell_spec is not None and keep_shell:
+            # Start a native interactive login shell directly in `landing` and hand off
+            # via WS_LAUNCH_SPEC (consumed once by ws.sh/ws.fish with job control active).
+            # This leaves zero wrapper processes in the tree so `subhop auto` / `subhop reload`
+            # sees the agent as the foreground process and gets an already-booted shell on /exit.
+            return [
+                rex_bin,
+                "window",
+                "new",
+                label,
+                "-c",
+                str(landing),
+                "--focus=true" if focus else "--focus=false",
+                "--env",
+                f"WS_LAUNCH_SPEC={native_shell_spec}",
+                "--json",
+            ]
         rex_shell = shell_name if shell_name in ("zsh", "bash", "fish") else "sh"
         cmd = [rex_bin, "window", "new", label, "-c", str(landing), "--shell", rex_shell]
         if rex_shell in ("zsh", "bash"):
@@ -1176,14 +1255,17 @@ def build_mux_command(
     if mux == "tmux":
         # Never pass a git-controlled path to `tmux -c` (tmux expands `#(...)`
         # format strings in `-c`) and avoid passing arbitrary args that could
-        # end in `;` (tmux command separator). `__launch` reads cwd/args from a
-        # private spec file with a safe mkstemp path and calls os.chdir(cwd).
+        # end in `;` (tmux command separator). Both native-shell and `__launch`
+        # read cwd/args from the private 0600 mkstemp spec file.
         tmux_bin = which_fn("tmux") or "tmux"
         safe_tmux_label = label.replace("#", "").replace(";", ":").strip() or "ws"
         cmd = [tmux_bin, "new-window"]
         if not focus:
             cmd.append("-d")
         cmd.extend(["-P", "-F", "#{window_id}\t#{pane_id}", "-n", safe_tmux_label])
+        if native_shell_spec is not None and keep_shell:
+            cmd.extend(["-e", f"WS_LAUNCH_SPEC={native_shell_spec}"])
+            return cmd
         if shell_name in ("zsh", "bash"):
             cmd.extend([user_shell, "-lic", 'exec "$0" "$@"', *launch_argv])
         elif shell_name == "fish":
@@ -1662,7 +1744,7 @@ def cmd_spawn(args: Sequence[str]) -> int:
             "  -d, --no-focus            Spawn window in background without stealing focus\n"
             "      --label <name>        Window label (default: <repo>:<branch>)\n"
             "      --mux <backend>       auto|rex|tmux|zellij|here (default: auto)\n"
-            "      --no-shell            Close window when agent exits (default: keep shell)\n"
+            "      --no-shell            Close window when agent exits (disables subhop reload)\n"
             "      --json                Emit structured JSON result on stdout\n"
             "  -b, --base <ref>          Base branch/ref when creating a new branch\n"
             "  -s, --subdir <relpath>    Override landing subdir inside the worktree\n"
@@ -1762,6 +1844,12 @@ def cmd_spawn(args: Sequence[str]) -> int:
 
     label = label_arg or default_window_label(repo.name, actual_branch)
     user_shell = os.environ.get("SHELL") or shutil.which("zsh") or shutil.which("bash") or "/bin/sh"
+    use_native_shell = (
+        keep_shell
+        and mux in ("rex", "tmux")
+        and shell_supports_ws_launch_spec(user_shell)
+        and (mux != "tmux" or tmux_supports_env_flag())
+    )
     mux_cmd = build_mux_command(
         mux=mux,
         label=label,
@@ -1770,6 +1858,7 @@ def cmd_spawn(args: Sequence[str]) -> int:
         focus=focus,
         user_shell=user_shell,
         keep_shell=keep_shell,
+        native_shell_spec=spec_path if use_native_shell else None,
     )
 
     try:
@@ -1802,6 +1891,7 @@ def cmd_spawn(args: Sequence[str]) -> int:
         "landing_dir": str(landing),
         "agent": agent_cmd,
         "mux": mux,
+        "launch_mode": "native-shell" if use_native_shell else "direct",
         "label": label,
         "focused": focus,
         **mux_meta,
@@ -1817,6 +1907,159 @@ def cmd_spawn(args: Sequence[str]) -> int:
         )
         print(str(landing))
     return 0
+
+
+def read_and_unlink_launch_spec(spec_file: str) -> dict[str, object]:
+    """Read and unlink a private 0600 launch spec JSON file safely (no symlinks, own UID)."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(spec_file, flags)
+    except OSError as exc:
+        raise RuntimeError(f"Cannot open launch spec file '{spec_file}': {exc}") from exc
+
+    verified_owner = False
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Launch spec '{spec_file}' is not a regular file.")
+        if hasattr(os, "getuid") and st.st_uid != os.getuid():
+            raise ValueError(f"Launch spec '{spec_file}' is not owned by the current user.")
+        if (st.st_mode & 0o077) != 0:
+            raise ValueError(f"Launch spec '{spec_file}' must have mode 0600.")
+        verified_owner = True
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            raw_text = fh.read()
+        fd = -1
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if verified_owner:
+            try:
+                Path(spec_file).unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    try:
+        raw_spec = json.loads(raw_text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Invalid launch spec JSON: {exc}") from exc
+    if not isinstance(raw_spec, dict):
+        raise ValueError("Invalid launch spec file.")
+    return raw_spec
+
+
+def fish_quote(token: str) -> str:
+    """Single-quote a string safely for fish shell."""
+    escaped = token.replace("\\", "\\\\").replace("'", "\\'")
+    return f"'{escaped}'"
+
+
+def format_launch_eval_script(spec: Mapping[str, object], shell: str = "posix") -> str:
+    """Render a safe shell snippet for `ws.sh`/`ws.fish` to launch the agent directly."""
+    agent_cmd = str(spec.get("agent") or "")
+    cwd_arg = str(spec.get("cwd") or "")
+    if not agent_cmd or not cwd_arg:
+        raise ValueError("Launch spec missing required 'agent' or 'cwd'.")
+    cwd_path = Path(cwd_arg)
+    if not cwd_path.is_dir():
+        raise RuntimeError(f"Launch directory does not exist: {cwd_path}")
+
+    raw_extra = spec.get("extra_args")
+    extra_args = [str(x) for x in raw_extra] if isinstance(raw_extra, list) else []
+    raw_prompt = spec.get("prompt")
+    prompt_text = str(raw_prompt) if raw_prompt is not None else None
+    agent_argv = build_agent_argv(agent_cmd, extra_args, prompt_text)
+    unset_vars = sorted(NESTED_HARNESS_ENV_VARS)
+
+    if shell == "fish":
+        unset_line = "set -e " + " ".join(unset_vars)
+        cd_line = f"builtin cd -- {fish_quote(str(cwd_path))}"
+        cmd_tokens = [agent_argv[0] if re.fullmatch(r"[A-Za-z0-9_./-]+", agent_argv[0]) else fish_quote(agent_argv[0])]
+        cmd_tokens.extend(fish_quote(a) for a in agent_argv[1:])
+        return f"{unset_line}\n{cd_line}\nand {' '.join(cmd_tokens)}\n"
+
+    unset_line = "unset " + " ".join(unset_vars)
+    cd_line = f"builtin cd -- {shlex.quote(str(cwd_path))} || return 1"
+    cmd_line = " ".join(shlex.quote(tok) for tok in agent_argv)
+    return f"{unset_line}\n{cd_line}\n{cmd_line}\n"
+
+
+def cmd_launch_eval(args: Sequence[str]) -> int:
+    """Emit a safe eval snippet from a private launch spec for ws.sh / ws.fish."""
+    spec_file: str | None = None
+    shell = "posix"
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        if tok == "--spec-file":
+            if i + 1 >= len(args):
+                raise ValueError("--spec-file requires a path.")
+            i += 1
+            spec_file = args[i]
+        elif tok == "--shell":
+            if i + 1 >= len(args):
+                raise ValueError("--shell requires posix or fish.")
+            i += 1
+            shell = args[i].strip().lower()
+            if shell not in ("posix", "fish"):
+                raise ValueError(f"Unsupported --shell '{shell}' (expected posix or fish).")
+        else:
+            raise ValueError(f"Unknown __launch-eval option: {tok}")
+        i += 1
+
+    if not spec_file:
+        raise ValueError("__launch-eval requires --spec-file.")
+
+    raw_spec = read_and_unlink_launch_spec(spec_file)
+    sys.stdout.write(format_launch_eval_script(raw_spec, shell=shell))
+    return 0
+
+
+def run_in_foreground_pgrp(argv: Sequence[str], cwd: Path, env: Mapping[str, str]) -> int:
+    """Run argv in its own foreground process group when attached to a TTY.
+
+    Ensures multiplexers (Rex, tmux) and `subhop` inspect the agent process itself
+    as the foreground process rather than the Python launcher wrapper.
+    """
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        return subprocess.run(list(argv), cwd=cwd, env=dict(env), check=False).returncode
+
+    tty_fd = sys.stdin.fileno()
+    parent_pgrp = os.getpgrp()
+    old_ttou = signal.getsignal(signal.SIGTTOU)
+    old_ttin = signal.getsignal(signal.SIGTTIN)
+
+    def child_setup() -> None:
+        os.setpgrp()
+        signal.signal(signal.SIGTTOU, signal.SIG_DFL)
+        signal.signal(signal.SIGTTIN, signal.SIG_DFL)
+
+    try:
+        signal.signal(signal.SIGTTOU, signal.SIG_IGN)
+        signal.signal(signal.SIGTTIN, signal.SIG_IGN)
+        proc = subprocess.Popen(
+            list(argv),
+            cwd=cwd,
+            env=dict(env),
+            preexec_fn=child_setup,
+        )
+        try:
+            os.tcsetpgrp(tty_fd, proc.pid)
+        except OSError:
+            pass
+        try:
+            return proc.wait()
+        finally:
+            try:
+                os.tcsetpgrp(tty_fd, parent_pgrp)
+            except OSError:
+                pass
+    finally:
+        signal.signal(signal.SIGTTOU, old_ttou)
+        signal.signal(signal.SIGTTIN, old_ttin)
 
 
 def cmd_launch(args: Sequence[str]) -> int:
@@ -1868,16 +2111,7 @@ def cmd_launch(args: Sequence[str]) -> int:
 
     prompt_text: str | None = None
     if spec_file is not None:
-        sf = Path(spec_file)
-        try:
-            raw_spec = json.loads(sf.read_text(encoding="utf-8"))
-        finally:
-            try:
-                sf.unlink(missing_ok=True)
-            except OSError:
-                pass
-        if not isinstance(raw_spec, dict):
-            raise ValueError("Invalid launch spec file.")
+        raw_spec = read_and_unlink_launch_spec(spec_file)
         agent_cmd = str(raw_spec.get("agent") or "")
         cwd_arg = str(raw_spec.get("cwd") or "")
         raw_extra = raw_spec.get("extra_args")
@@ -1921,12 +2155,15 @@ def cmd_launch(args: Sequence[str]) -> int:
     else:
         run_argv = agent_argv
 
-    res = subprocess.run(run_argv, cwd=cwd_path, env=clean_env, check=False)
+    if not keep_shell:
+        os.execvpe(run_argv[0], run_argv, clean_env)
+
+    rc = run_in_foreground_pgrp(run_argv, cwd_path, clean_env)
 
     if keep_shell and sys.stdin.isatty() and sys.stdout.isatty():
         if Path(user_shell).is_file():
             os.execve(user_shell, [user_shell, "-l"], clean_env)
-    return res.returncode
+    return rc
 
 
 def cmd_ls(args: Sequence[str]) -> int:
@@ -2631,6 +2868,8 @@ def main(argv: Sequence[str]) -> int:
             return cmd_complete(args[1:])
         if sub == "__launch":
             return cmd_launch(args[1:])
+        if sub == "__launch-eval":
+            return cmd_launch_eval(args[1:])
         if sub in ("ls", "list"):
             return cmd_ls(args[1:])
         if sub == "disk":

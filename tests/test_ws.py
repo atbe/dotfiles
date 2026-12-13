@@ -268,6 +268,101 @@ class PureLogicTests(unittest.TestCase):
         )
         self.assertIn("--close-on-exit", zellij_cmd)
 
+        # Native-shell mode (for subhop reload compatibility): Rex & tmux launch a native
+        # interactive login shell with WS_LAUNCH_SPEC and zero wrapper commands.
+        rex_native = ws_core.build_mux_command(
+            "rex",
+            "demo:feat",
+            Path("/tmp/wt/app"),
+            ["/bin/ws-core", "__launch", "--spec-file", "/tmp/ws-launch-123.json"],
+            focus=False,
+            user_shell="/usr/bin/zsh",
+            keep_shell=True,
+            native_shell_spec=Path("/tmp/ws-launch-123.json"),
+            which_fn=fake_which,
+        )
+        self.assertEqual(
+            rex_native,
+            [
+                "/usr/bin/rex",
+                "window",
+                "new",
+                "demo:feat",
+                "-c",
+                "/tmp/wt/app",
+                "--focus=false",
+                "--env",
+                "WS_LAUNCH_SPEC=/tmp/ws-launch-123.json",
+                "--json",
+            ],
+        )
+        self.assertNotIn("--", rex_native)
+
+        tmux_native = ws_core.build_mux_command(
+            "tmux",
+            "demo:feat#1;evil",
+            Path("/tmp/wt/#(id)/app"),
+            ["/bin/ws-core", "__launch", "--spec-file", "/tmp/ws-launch-123.json"],
+            focus=False,
+            user_shell="/usr/bin/zsh",
+            keep_shell=True,
+            native_shell_spec=Path("/tmp/ws-launch-123.json"),
+            which_fn=fake_which,
+        )
+        self.assertNotIn("-c", tmux_native)
+        self.assertEqual(tmux_native[-2:], ["-e", "WS_LAUNCH_SPEC=/tmp/ws-launch-123.json"])
+
+    def test_launch_spec_security_and_shell_detection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Shell detection checks ws.sh hook + rc wiring.
+            fake_home = root / "home"
+            xdg = fake_home / ".config"
+            (xdg / "ws").mkdir(parents=True)
+            self.assertFalse(ws_core.shell_supports_ws_launch_spec("/usr/bin/zsh", home_dir=fake_home, xdg_config_home=str(xdg), zdotdir=str(fake_home)))
+            (xdg / "ws" / "ws.sh").write_text("_ws_run_launch_spec() { :; }\n", encoding="utf-8")
+            (fake_home / ".zshrc").write_text('source "$HOME/.config/ws/ws.sh"\n', encoding="utf-8")
+            self.assertTrue(ws_core.shell_supports_ws_launch_spec("/usr/bin/zsh", home_dir=fake_home, xdg_config_home=str(xdg), zdotdir=str(fake_home)))
+            self.assertFalse(ws_core.shell_supports_ws_launch_spec("/usr/bin/bash", home_dir=fake_home, xdg_config_home=str(xdg), zdotdir=str(fake_home)))
+            (fake_home / ".bashrc").write_text('source "$HOME/.config/ws/ws.sh"\n', encoding="utf-8")
+            self.assertTrue(ws_core.shell_supports_ws_launch_spec("/usr/bin/bash", home_dir=fake_home, xdg_config_home=str(xdg), zdotdir=str(fake_home)))
+
+            # read_and_unlink_launch_spec rejects symlinks and world-readable specs.
+            target = root / "real.json"
+            target.write_text('{"agent":"agy","cwd":"/tmp"}', encoding="utf-8")
+            target.chmod(0o644)
+            with self.assertRaises(ValueError):
+                ws_core.read_and_unlink_launch_spec(str(target))
+            self.assertTrue(target.exists(), "must not unlink rejected spec")
+
+            target.chmod(0o600)
+            link = root / "link.json"
+            os.symlink(target, link)
+            with self.assertRaises(RuntimeError):
+                ws_core.read_and_unlink_launch_spec(str(link))
+            self.assertTrue(target.exists())
+
+            # Valid 0600 regular file is read and unlinked.
+            parsed = ws_core.read_and_unlink_launch_spec(str(target))
+            self.assertEqual(parsed["agent"], "agy")
+            self.assertFalse(target.exists())
+
+            # format_launch_eval_script quotes multiline/special prompts safely.
+            script = ws_core.format_launch_eval_script(
+                {
+                    "agent": "agy",
+                    "cwd": str(root),
+                    "extra_args": ["--effort", "low"],
+                    "prompt": "- Line 1\nKeep 'quotes' and $HOME literal",
+                },
+                shell="posix",
+            )
+            self.assertIn("unset ", script)
+            self.assertIn("ANTIGRAVITY_AGENT", script)
+            self.assertIn("builtin cd -- ", script)
+            self.assertIn("agy --effort low ", script)
+            self.assertIn("$HOME", script)
+
 
 class BootstrapTests(unittest.TestCase):
     def test_copy_env_files_requires_gitignored_and_rejects_symlinks(self) -> None:
@@ -1106,6 +1201,82 @@ class EndToEndIntegrationTests(unittest.TestCase):
         rec_wt = _json.loads(agent_record.read_text(encoding="utf-8"))
         self.assertEqual(Path(rec_wt["cwd"]).resolve(), expected_landing)
         self.assertEqual(rec_wt["argv"], ["--prompt-interactive=via real wt spawn"])
+
+        # 5. Native-shell mode (default keep_shell=True when ws.sh is wired):
+        # Rex spawns a native interactive login shell with --env WS_LAUNCH_SPEC=...
+        # and ws.sh's `_ws_run_launch_spec` unlinks the spec, unsets nested env, cd's,
+        # and runs `agy` directly as a child of the shell (for subhop auto reload).
+        native_home = self.tmp / "native-home"
+        (native_home / ".config" / "ws").mkdir(parents=True)
+        os.symlink(WS_SH_PATH, native_home / ".config" / "ws" / "ws.sh")
+        (native_home / ".zshrc").write_text('source "$HOME/.config/ws/ws.sh"\n', encoding="utf-8")
+        (native_home / ".bashrc").write_text('source "$HOME/.config/ws/ws.sh"\n', encoding="utf-8")
+
+        native_rex_log = self.tmp / "native-rex-args.json"
+        native_rex = fake_bin / "rex"
+        native_rex.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, pathlib, subprocess, sys\n"
+            f"pathlib.Path({str(native_rex_log)!r}).write_text(json.dumps(sys.argv[1:]), encoding='utf-8')\n"
+            "args = sys.argv[1:]\n"
+            "cwd = args[args.index('-c') + 1]\n"
+            "env_val = args[args.index('--env') + 1]\n"
+            "k, v = env_val.split('=', 1)\n"
+            "env = os.environ.copy()\n"
+            "env[k] = v\n"
+            "# Simulate the interactive shell sourcing ws.sh and firing _ws_run_launch_spec.\n"
+            "shell_cmd = f'source {str(pathlib.Path(env[\"HOME\"]) / \".config/ws/ws.sh\")!r} && _ws_run_launch_spec'\n"
+            "rc = subprocess.run(['bash', '-c', shell_cmd], cwd=cwd, env=env, check=False).returncode\n"
+            "if rc != 0:\n"
+            "    raise SystemExit(rc)\n"
+            "print(json.dumps({'window_id': 'window:native-1', 'block_ids': ['block:native-1']}))\n",
+            encoding="utf-8",
+        )
+        native_rex.chmod(0o755)
+
+        native_env = spawn_env.copy()
+        native_env["HOME"] = str(native_home)
+        native_env["XDG_CONFIG_HOME"] = str(native_home / ".config")
+        native_env["ZDOTDIR"] = str(native_home)
+        native_env["SHELL"] = "/usr/bin/zsh"
+
+        agent_record.unlink()
+        r_native = subprocess.run(
+            [
+                str(self.bin_dir / "ws"),
+                "spawn",
+                "my demo/apps/api",
+                "spawn-branch",
+                "--prompt-file",
+                str(prompt_src),
+                "--no-focus",
+                "--json",
+                "--",
+                "--effort",
+                "low",
+            ],
+            cwd=self.tmp,
+            env=native_env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(r_native.returncode, 0, msg=r_native.stderr)
+        native_payload = _json.loads(r_native.stdout)
+        self.assertEqual(native_payload["launch_mode"], "native-shell")
+        native_rex_argv = _json.loads(native_rex_log.read_text(encoding="utf-8"))
+        self.assertNotIn("--", native_rex_argv)
+        spec_env_tok = native_rex_argv[native_rex_argv.index("--env") + 1]
+        self.assertTrue(spec_env_tok.startswith("WS_LAUNCH_SPEC="))
+        self.assertFalse(Path(spec_env_tok.split("=", 1)[1]).exists(), "spec must be unlinked by __launch-eval")
+
+        rec_native = _json.loads(agent_record.read_text(encoding="utf-8"))
+        self.assertEqual(Path(rec_native["cwd"]).resolve(), expected_landing)
+        self.assertEqual(rec_native["argv"], ["--effort", "low", f"--prompt-interactive={prompt_text}"])
+        self.assertIsNone(rec_native["antigravity"])
+        self.assertIsNone(rec_native["claudecode"])
+        self.assertEqual(rec_native["keep_var"], "250000")
 
 
 if __name__ == "__main__":

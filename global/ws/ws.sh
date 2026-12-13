@@ -110,3 +110,44 @@ elif [[ -n "${BASH_VERSION:-}" ]]; then
     }
     complete -F _ws_bash_complete ws
 fi
+
+# One-shot session launch hook for `ws spawn` / `wt spawn`.
+# Runs inside the already-initialized interactive shell (with job control
+# active) so spawned agents run as direct foreground children of the shell and
+# `subhop auto` / `subhop reload` can cleanly /exit and relaunch them in-place.
+_ws_run_launch_spec() {
+    if [[ -n "${ZSH_VERSION:-}" ]]; then
+        eval 'precmd_functions=(${precmd_functions:#_ws_run_launch_spec})'
+    elif [[ -n "${BASH_VERSION:-}" ]]; then
+        if declare -p PROMPT_COMMAND 2>/dev/null | grep -q 'declare -a'; then
+            local -a _ws_new_pc=()
+            local _ws_pc_item=""
+            for _ws_pc_item in "${PROMPT_COMMAND[@]}"; do
+                [[ "$_ws_pc_item" == "_ws_run_launch_spec" ]] || _ws_new_pc+=("$_ws_pc_item")
+            done
+            PROMPT_COMMAND=("${_ws_new_pc[@]}")
+        else
+            PROMPT_COMMAND="${PROMPT_COMMAND//_ws_run_launch_spec;/}"
+            PROMPT_COMMAND="${PROMPT_COMMAND//;_ws_run_launch_spec/}"
+            PROMPT_COMMAND="${PROMPT_COMMAND//_ws_run_launch_spec/}"
+        fi
+    fi
+    [[ -n "${WS_LAUNCH_SPEC:-}" ]] || return 0
+    local _ws_spec="$WS_LAUNCH_SPEC"
+    unset WS_LAUNCH_SPEC
+    [[ -f "$_ws_spec" ]] || return 0
+    local _ws_script=""
+    _ws_script="$(command ws-core __launch-eval --spec-file "$_ws_spec")" || return $?
+    [[ -n "$_ws_script" ]] && eval "$_ws_script"
+}
+if [[ $- == *i* && -n "${WS_LAUNCH_SPEC:-}" && -f "$WS_LAUNCH_SPEC" ]]; then
+    if [[ -n "${ZSH_VERSION:-}" ]]; then
+        eval 'precmd_functions=(_ws_run_launch_spec $precmd_functions)'
+    elif [[ -n "${BASH_VERSION:-}" ]]; then
+        if declare -p PROMPT_COMMAND 2>/dev/null | grep -q 'declare -a'; then
+            PROMPT_COMMAND=(_ws_run_launch_spec "${PROMPT_COMMAND[@]}")
+        else
+            PROMPT_COMMAND="_ws_run_launch_spec${PROMPT_COMMAND:+;$PROMPT_COMMAND}"
+        fi
+    fi
+fi
