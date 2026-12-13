@@ -63,6 +63,7 @@ type SyncResult struct {
 	WtPluginsInstalled   int    `json:"wt_plugins_installed,omitempty"`
 	SubhopInstalled      bool   `json:"subhop_installed,omitempty"`
 	AgentGuardUpdated    bool   `json:"agent_guard_updated,omitempty"`
+	DotfilesUpdated      bool   `json:"dotfiles_updated,omitempty"`
 	RexLinkUpdated       bool   `json:"rex_link_updated,omitempty"`
 	LegacyAgyFleetCleaned bool  `json:"legacy_agy_fleet_cleaned,omitempty"`
 	HarnessesChanged     int    `json:"harnesses_changed,omitempty"`
@@ -276,6 +277,7 @@ func RunSync(opts SyncOptions) (SyncResult, error) {
 				res.WorktrunkInstalled, res.WtPluginsInstalled = runWorktrunkSelfHeal(opts.Repo, home)
 				res.SubhopInstalled = runSubhopSelfHeal(home)
 				res.AgentGuardUpdated = runAgentGuardSelfHeal(opts.Repo, home, res.GitUpdated)
+				res.DotfilesUpdated = runDotfilesSelfHeal(opts.Repo, home, res.GitUpdated)
 				res.RexLinkUpdated = runRexLinkSelfHeal(opts.Repo, home, res.GitUpdated)
 				res.LegacyAgyFleetCleaned = cleanupLegacyAgyFleetWithRunner(home, nil)
 				res.PonytailPatched = runPonytailSelfHeal(home)
@@ -490,9 +492,12 @@ func runRexLinkSelfHeal(repo, home string, gitUpdated bool) bool {
 	needsInstall := false
 	switch runtime.GOOS {
 	case "linux":
-		cur, err := os.Readlink(filepath.Join(home, ".local", "bin", "rex-open"))
-		if err != nil || cur != bin {
-			needsInstall = true
+		for _, name := range []string{"rex-open", "xdg-open"} {
+			cur, err := os.Readlink(filepath.Join(home, ".local", "bin", name))
+			if err != nil || cur != bin {
+				needsInstall = true
+				break
+			}
 		}
 	case "darwin":
 		plist := filepath.Join(home, "Library", "LaunchAgents", "dev.atbe.rex-link.plist")
@@ -504,7 +509,7 @@ func runRexLinkSelfHeal(repo, home string, gitUpdated bool) bool {
 		return updated
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, bin, "install")
 	cmd.Env = append(os.Environ(), "HOME="+home)
@@ -512,6 +517,43 @@ func runRexLinkSelfHeal(repo, home string, gitUpdated bool) bool {
 		updated = true
 	}
 	return updated
+}
+
+func runDotfilesSelfHeal(repo, home string, gitUpdated bool) bool {
+	if !gitUpdated {
+		return false
+	}
+	cliDir := filepath.Join(repo, "cli")
+	if !fileExists(filepath.Join(cliDir, "go.mod")) {
+		return false
+	}
+	goBin, err := exec.LookPath("go")
+	if err != nil {
+		return false
+	}
+	binDir := filepath.Join(home, ".local", "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		return false
+	}
+	tmpFile, err := os.CreateTemp(binDir, ".tmp-dotfiles-*")
+	if err != nil {
+		return false
+	}
+	tmpPath := tmpFile.Name()
+	_ = tmpFile.Close()
+	defer os.Remove(tmpPath)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, goBin, "build", "-trimpath", "-ldflags=-s -w", "-o", tmpPath, ".")
+	cmd.Dir = cliDir
+	if err := cmd.Run(); err != nil {
+		return false
+	}
+	if err := os.Chmod(tmpPath, 0o755); err != nil {
+		return false
+	}
+	return os.Rename(tmpPath, filepath.Join(binDir, "dotfiles")) == nil
 }
 
 func runPonytailSelfHeal(home string) int {
@@ -566,7 +608,7 @@ After=network-online.target
 [Service]
 Type=oneshot
 ExecStart=%s sync --quiet --repo %s
-Environment=PATH=%%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PATH=%%h/.local/bin:/home/linuxbrew/.linuxbrew/bin:/usr/local/go/bin:/usr/local/bin:/usr/bin:/bin
 TimeoutStartSec=90
 Nice=10
 IOSchedulingClass=idle
@@ -591,11 +633,27 @@ WantedBy=timers.target
 `, interval)
 }
 
+func xmlEscapePlist(s string) string {
+	r := strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;", `"`, "&quot;", "'", "&apos;")
+	return r.Replace(s)
+}
+
 func renderLaunchdPlist(binPath, repoPath, home string, intervalSec int) string {
 	if intervalSec <= 0 {
 		intervalSec = 120
 	}
 	logPath := filepath.Join(CacheDirForHome(home), "sync.log")
+	pathVal := strings.Join([]string{
+		filepath.Join(home, ".local", "bin"),
+		"/opt/homebrew/bin",
+		"/opt/homebrew/sbin",
+		"/usr/local/bin",
+		"/usr/local/go/bin",
+		"/usr/bin",
+		"/bin",
+		"/usr/sbin",
+		"/sbin",
+	}, ":")
 	return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -610,6 +668,13 @@ func renderLaunchdPlist(binPath, repoPath, home string, intervalSec int) string 
     <string>--repo</string>
     <string>%s</string>
   </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key>
+    <string>%s</string>
+    <key>PATH</key>
+    <string>%s</string>
+  </dict>
   <key>StartInterval</key>
   <integer>%d</integer>
   <key>RunAtLoad</key>
@@ -620,7 +685,7 @@ func renderLaunchdPlist(binPath, repoPath, home string, intervalSec int) string 
   <string>%s</string>
 </dict>
 </plist>
-`, syncLaunchLabel, binPath, repoPath, intervalSec, logPath, logPath)
+`, syncLaunchLabel, xmlEscapePlist(binPath), xmlEscapePlist(repoPath), xmlEscapePlist(home), xmlEscapePlist(pathVal), intervalSec, xmlEscapePlist(logPath), xmlEscapePlist(logPath))
 }
 
 func InstallSyncDaemon(home, repo, interval string, dryRun bool) (string, error) {
@@ -680,13 +745,43 @@ func InstallSyncDaemon(home, repo, interval string, dryRun bool) (string, error)
 		if err := os.MkdirAll(CacheDirForHome(home), 0o700); err != nil {
 			return "", err
 		}
-		if err := writeFileAtomic(plistPath, []byte(renderLaunchdPlist(binPath, repo, home, int(dur.Seconds()))), 0o644); err != nil {
+		plistBody := renderLaunchdPlist(binPath, repo, home, int(dur.Seconds()))
+		existingBody, _ := os.ReadFile(plistPath)
+		plistChanged := string(existingBody) != plistBody
+		if err := writeFileAtomic(plistPath, []byte(plistBody), 0o644); err != nil {
 			return "", err
 		}
-		uid := strconv.Itoa(os.Getuid())
-		_ = exec.Command("launchctl", "bootout", "gui/"+uid, plistPath).Run()
-		if out, err := exec.Command("launchctl", "bootstrap", "gui/"+uid, plistPath).CombinedOutput(); err != nil {
-			return "", fmt.Errorf("launchctl bootstrap: %w (%s)", err, strings.TrimSpace(string(out)))
+		domain := "gui/" + strconv.Itoa(os.Getuid())
+		serviceTarget := domain + "/" + syncLaunchLabel
+		alreadyLoaded := exec.Command("launchctl", "print", serviceTarget).Run() == nil
+		if alreadyLoaded && !plistChanged {
+			if out, err := exec.Command("launchctl", "kickstart", "-k", serviceTarget).CombinedOutput(); err == nil {
+				return fmt.Sprintf("installed & reloaded (%s, interval=%s)", syncLaunchLabel, interval), nil
+			} else {
+				_ = out
+			}
+		}
+		if alreadyLoaded {
+			_ = exec.Command("launchctl", "bootout", serviceTarget).Run()
+			deadline := time.Now().Add(4 * time.Second)
+			for time.Now().Before(deadline) {
+				if exec.Command("launchctl", "print", serviceTarget).Run() != nil {
+					break
+				}
+				time.Sleep(150 * time.Millisecond)
+			}
+		}
+		var lastOut []byte
+		var lastErr error
+		for attempt := 0; attempt < 5; attempt++ {
+			lastOut, lastErr = exec.Command("launchctl", "bootstrap", domain, plistPath).CombinedOutput()
+			if lastErr == nil {
+				break
+			}
+			time.Sleep(300 * time.Millisecond)
+		}
+		if lastErr != nil {
+			return "", fmt.Errorf("launchctl bootstrap: %w (%s)", lastErr, strings.TrimSpace(string(lastOut)))
 		}
 		return fmt.Sprintf("installed & loaded (%s, interval=%s)", syncLaunchLabel, interval), nil
 

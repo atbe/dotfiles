@@ -370,10 +370,34 @@ func TestRunRexLinkSelfHealBuildsAndLinks(t *testing.T) {
 	if err != nil || target != bin {
 		t.Fatalf("expected rex-open -> %s, got %q (err=%v)", bin, target, err)
 	}
+	xdgTarget, err := os.Readlink(filepath.Join(home, ".local", "bin", "xdg-open"))
+	if err != nil || xdgTarget != bin {
+		t.Fatalf("expected xdg-open -> %s, got %q (err=%v)", bin, xdgTarget, err)
+	}
 
 	// Second call with gitUpdated=false is an idempotent no-op.
 	if runRexLinkSelfHeal(repo, home, false) {
 		t.Fatalf("expected second runRexLinkSelfHeal with gitUpdated=false to be no-op")
+	}
+}
+
+func TestRenderSyncDaemonTemplates(t *testing.T) {
+	plist := renderLaunchdPlist("/Users/dev/.local/bin/dotfiles", "/Users/dev/dotfiles", "/Users/dev", 120)
+	for _, want := range []string{
+		"<key>EnvironmentVariables</key>",
+		"<key>HOME</key>",
+		"<string>/Users/dev</string>",
+		"/Users/dev/.local/bin:/opt/homebrew/bin:",
+		"/usr/local/go/bin:",
+	} {
+		if !strings.Contains(plist, want) {
+			t.Fatalf("launchd plist missing %q:\n%s", want, plist)
+		}
+	}
+
+	svc := renderSystemdService("/home/dev/.local/bin/dotfiles", "/home/dev/dotfiles")
+	if !strings.Contains(svc, "/home/linuxbrew/.linuxbrew/bin:/usr/local/go/bin") {
+		t.Fatalf("systemd service missing go/brew PATH:\n%s", svc)
 	}
 }
 
