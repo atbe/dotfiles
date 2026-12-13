@@ -5,8 +5,10 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
@@ -14,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -28,6 +31,12 @@ type RexHost struct {
 	Label     string   `json:"label"`
 	Endpoints []string `json:"endpoints"`
 	HostID    string   `json:"host_id"`
+}
+
+// HostTarget pairs a human-readable host label with the exact `-S` server target.
+type HostTarget struct {
+	Label  string
+	Server string
 }
 
 // RexSession represents a live session on a Rex server.
@@ -200,6 +209,128 @@ func (c *RexCLI) ListHosts(ctx context.Context) ([]RexHost, error) {
 		return nil, fmt.Errorf("parse hosts list: %w", err)
 	}
 	return resp.Hosts, nil
+}
+
+// DiscoverMacRexAppHosts reads GUI-configured remote servers from macOS
+// UserDefaults (`com.superlogical.rex` -> `RexSync.servers`).
+func DiscoverMacRexAppHosts(ctx context.Context) ([]HostTarget, error) {
+	if runtime.GOOS != "darwin" {
+		return nil, nil
+	}
+	cmd := exec.CommandContext(ctx, "defaults", "export", "com.superlogical.rex", "-")
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("defaults export com.superlogical.rex: %w: %s", err, strings.TrimSpace(stderr.String()))
+	}
+	return parseMacRexSyncPlist(stdout.Bytes())
+}
+
+// parseMacRexSyncPlist extracts active (non-disconnected) servers from an XML
+// macOS plist exported via `defaults export com.superlogical.rex -`.
+func parseMacRexSyncPlist(plistXML []byte) ([]HostTarget, error) {
+	dec := xml.NewDecoder(bytes.NewReader(plistXML))
+	depth := 0
+	var currentKey string
+	var rawData string
+	found := false
+
+	for {
+		tok, err := dec.Token()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return nil, fmt.Errorf("parse plist xml: %w", err)
+		}
+		switch el := tok.(type) {
+		case xml.StartElement:
+			switch el.Name.Local {
+			case "dict":
+				depth++
+			case "key":
+				if depth == 1 {
+					var k string
+					if err := dec.DecodeElement(&k, &el); err != nil {
+						return nil, err
+					}
+					currentKey = k
+				}
+			case "data":
+				if depth == 1 && currentKey == "RexSync.servers" {
+					var b64 string
+					if err := dec.DecodeElement(&b64, &el); err != nil {
+						return nil, err
+					}
+					rawData = b64
+					found = true
+				}
+			default:
+				if depth == 1 && currentKey != "" {
+					currentKey = ""
+				}
+			}
+		case xml.EndElement:
+			if el.Name.Local == "dict" {
+				depth--
+			}
+		}
+		if found {
+			break
+		}
+	}
+
+	if !found || strings.TrimSpace(rawData) == "" {
+		return nil, nil
+	}
+	cleaned := strings.Map(func(r rune) rune {
+		if r == '\n' || r == '\r' || r == '\t' || r == ' ' {
+			return -1
+		}
+		return r
+	}, rawData)
+	jsonBytes, err := base64.StdEncoding.DecodeString(cleaned)
+	if err != nil {
+		return nil, fmt.Errorf("decode RexSync.servers base64: %w", err)
+	}
+
+	var payload struct {
+		Records []struct {
+			Name         string   `json:"name"`
+			PreferredURL string   `json:"preferredURL"`
+			Locators     []string `json:"locators"`
+			Disconnected bool     `json:"disconnected"`
+		} `json:"records"`
+	}
+	if err := json.Unmarshal(jsonBytes, &payload); err != nil {
+		return nil, fmt.Errorf("parse RexSync.servers json: %w", err)
+	}
+
+	var targets []HostTarget
+	seen := map[string]bool{}
+	for _, rec := range payload.Records {
+		if rec.Disconnected {
+			continue
+		}
+		server := strings.TrimSpace(rec.PreferredURL)
+		if server == "" && len(rec.Locators) > 0 {
+			server = strings.TrimSpace(rec.Locators[0])
+		}
+		if server == "" {
+			continue
+		}
+		label := strings.TrimSpace(rec.Name)
+		if label == "" {
+			label = server
+		}
+		if seen[label] {
+			continue
+		}
+		seen[label] = true
+		targets = append(targets, HostTarget{Label: label, Server: server})
+	}
+	return targets, nil
 }
 
 // ListSessions returns active sessions on the target Rex server (empty server = local).

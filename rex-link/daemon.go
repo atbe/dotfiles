@@ -63,6 +63,7 @@ type LinkRecord struct {
 // HostState summarizes live supervision status for one remote Rex host.
 type HostState struct {
 	Label         string    `json:"label"`
+	Server        string    `json:"server,omitempty"`
 	EventsActive  bool      `json:"events_active"`
 	BridgeActive  bool      `json:"bridge_active"`
 	BridgeSession string    `json:"bridge_session,omitempty"`
@@ -107,6 +108,7 @@ type dedupEntry struct {
 
 type hostSupervisor struct {
 	label    string
+	server   string
 	cancel   context.CancelFunc
 	apiLn    net.Listener
 	apiSrv   *http.Server
@@ -235,7 +237,7 @@ func (d *Daemon) ListenAddr() string {
 
 func (d *Daemon) watchHostsLoop(ctx context.Context) {
 	reconcile := func() {
-		labels, err := d.discoverHosts(ctx)
+		targets, err := d.discoverHosts(ctx)
 		d.mu.Lock()
 		if err != nil {
 			d.discoveryError = err.Error()
@@ -244,10 +246,10 @@ func (d *Daemon) watchHostsLoop(ctx context.Context) {
 		}
 		d.mu.Unlock()
 		if err != nil {
-			// Keep existing supervisors alive on transient `rex hosts list` failures.
+			// Keep existing supervisors alive on transient discovery failures.
 			return
 		}
-		d.reconcileHosts(ctx, labels)
+		d.reconcileHosts(ctx, targets)
 	}
 	reconcile()
 
@@ -289,66 +291,106 @@ func (d *Daemon) watchHostsLoop(ctx context.Context) {
 	}
 }
 
-func (d *Daemon) discoverHosts(ctx context.Context) ([]string, error) {
+func (d *Daemon) discoverHosts(ctx context.Context) ([]HostTarget, error) {
 	if len(d.cfg.HostsFilter) > 0 {
-		out := append([]string(nil), d.cfg.HostsFilter...)
-		sort.Strings(out)
+		out := make([]HostTarget, 0, len(d.cfg.HostsFilter))
+		for _, h := range d.cfg.HostsFilter {
+			h = strings.TrimSpace(h)
+			if h != "" {
+				out = append(out, HostTarget{Label: h, Server: h})
+			}
+		}
+		sort.Slice(out, func(i, j int) bool { return out[i].Label < out[j].Label })
 		return out, nil
 	}
-	qCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
-	defer cancel()
-	hosts, err := d.rex.ListHosts(qCtx)
-	if err != nil {
-		d.logger.Printf("rex hosts list failed: %v", err)
-		return nil, err
-	}
+
 	seen := map[string]bool{}
-	var labels []string
-	for _, h := range hosts {
-		label := strings.TrimSpace(h.Label)
-		if label == "" || seen[label] {
-			continue
+	var targets []HostTarget
+	var errs []string
+
+	qCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+	hosts, cliErr := d.rex.ListHosts(qCtx)
+	cancel()
+	if cliErr != nil {
+		d.logger.Printf("rex hosts list failed: %v", cliErr)
+		errs = append(errs, cliErr.Error())
+	} else {
+		for _, h := range hosts {
+			label := strings.TrimSpace(h.Label)
+			if label == "" || seen[label] {
+				continue
+			}
+			seen[label] = true
+			targets = append(targets, HostTarget{Label: label, Server: label})
 		}
-		seen[label] = true
-		labels = append(labels, label)
 	}
-	sort.Strings(labels)
-	return labels, nil
+
+	// On macOS, Rex.app stores GUI-configured remote servers in UserDefaults
+	// (`com.superlogical.rex` -> `RexSync.servers`), separate from `rex hosts list`.
+	if runtime.GOOS == "darwin" {
+		mCtx, mCancel := context.WithTimeout(ctx, 4*time.Second)
+		macTargets, macErr := DiscoverMacRexAppHosts(mCtx)
+		mCancel()
+		if macErr != nil {
+			d.logger.Printf("Rex.app defaults discovery failed: %v", macErr)
+			errs = append(errs, macErr.Error())
+		} else {
+			for _, t := range macTargets {
+				if t.Label == "" || seen[t.Label] {
+					continue
+				}
+				seen[t.Label] = true
+				targets = append(targets, t)
+			}
+		}
+	}
+
+	if len(targets) == 0 && len(errs) > 0 {
+		return nil, errors.New(strings.Join(errs, "; "))
+	}
+	sort.Slice(targets, func(i, j int) bool { return targets[i].Label < targets[j].Label })
+	return targets, nil
 }
 
-func (d *Daemon) reconcileHosts(ctx context.Context, labels []string) {
-	want := map[string]bool{}
-	for _, l := range labels {
-		want[l] = true
+func (d *Daemon) reconcileHosts(ctx context.Context, targets []HostTarget) {
+	want := map[string]HostTarget{}
+	for _, t := range targets {
+		want[t.Label] = t
 	}
 
 	d.mu.Lock()
 	var toStop []*hostSupervisor
 	for label, sup := range d.hosts {
-		if !want[label] {
+		t, ok := want[label]
+		if !ok || sup.server != t.Server {
 			toStop = append(toStop, sup)
 			delete(d.hosts, label)
 			delete(d.hostState, label)
 		}
 	}
-	var toStart []string
-	for _, label := range labels {
-		if _, ok := d.hosts[label]; !ok {
-			toStart = append(toStart, label)
+	var toStart []HostTarget
+	for _, t := range targets {
+		if _, ok := d.hosts[t.Label]; !ok {
+			toStart = append(toStart, t)
 		}
 	}
 	d.mu.Unlock()
 
 	for _, sup := range toStop {
-		d.logger.Printf("stopping supervisor for removed host %q", sup.label)
+		d.logger.Printf("stopping supervisor for host %q", sup.label)
 		sup.stop()
 	}
-	for _, label := range toStart {
-		d.startHostSupervisor(ctx, label)
+	for _, t := range toStart {
+		d.startHostSupervisor(ctx, t)
 	}
 }
 
-func (d *Daemon) startHostSupervisor(parentCtx context.Context, label string) {
+func (d *Daemon) startHostSupervisor(parentCtx context.Context, target HostTarget) {
+	label := target.Label
+	server := target.Server
+	if server == "" {
+		server = label
+	}
 	sockPath := filepath.Join(d.cfg.StateDir, "h", shortHash(label)+".sock")
 	_ = os.Remove(sockPath)
 	ln, err := net.Listen("unix", sockPath)
@@ -379,6 +421,7 @@ func (d *Daemon) startHostSupervisor(parentCtx context.Context, label string) {
 
 	sup := &hostSupervisor{
 		label:    label,
+		server:   server,
 		cancel:   cancel,
 		apiLn:    ln,
 		apiSrv:   apiSrv,
@@ -388,7 +431,7 @@ func (d *Daemon) startHostSupervisor(parentCtx context.Context, label string) {
 
 	d.mu.Lock()
 	d.hosts[label] = sup
-	d.hostState[label] = &HostState{Label: label, UpdatedAt: time.Now()}
+	d.hostState[label] = &HostState{Label: label, Server: server, UpdatedAt: time.Now()}
 	d.mu.Unlock()
 
 	go func() {
@@ -398,12 +441,12 @@ func (d *Daemon) startHostSupervisor(parentCtx context.Context, label string) {
 	go func() {
 		defer close(sup.done)
 		if d.rex != nil {
-			d.superviseHost(hCtx, label, sockPath)
+			d.superviseHost(hCtx, label, server, sockPath)
 		} else {
 			<-hCtx.Done()
 		}
 	}()
-	d.logger.Printf("watching remote host %q", label)
+	d.logger.Printf("watching remote host %q (%s)", label, server)
 }
 
 func (s *hostSupervisor) stop() {
@@ -428,7 +471,7 @@ func (d *Daemon) updateHostState(label string, fn func(*HostState)) {
 	st.UpdatedAt = time.Now()
 }
 
-func (d *Daemon) superviseHost(ctx context.Context, label, apiSock string) {
+func (d *Daemon) superviseHost(ctx context.Context, label, server, apiSock string) {
 	sessionWake := make(chan struct{}, 1)
 	wake := func() {
 		select {
@@ -448,13 +491,13 @@ func (d *Daemon) superviseHost(ctx context.Context, label, apiSock string) {
 				st.EventsActive = true
 				st.LastError = ""
 			})
-			err := d.rex.StreamEvents(ctx, label, func(ev RexEvent) {
+			err := d.rex.StreamEvents(ctx, server, func(ev RexEvent) {
 				backoff = 2 * time.Second
 				switch {
 				case ev.Type == "session_created" || ev.Type == "session_destroyed":
 					wake()
 				case ev.Type == "block_event" && ev.EventName == "url_clicked" && ev.URL != "":
-					go d.handleURLClicked(ctx, label, ev.SessionID, ev.BlockID, ev.URL)
+					go d.handleURLClicked(ctx, label, server, ev.SessionID, ev.BlockID, ev.URL)
 				}
 			})
 			d.updateHostState(label, func(st *HostState) {
@@ -483,7 +526,7 @@ func (d *Daemon) superviseHost(ctx context.Context, label, apiSock string) {
 		backoff := 2 * time.Second
 		for ctx.Err() == nil {
 			qCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
-			sessions, err := d.rex.ListSessions(qCtx, label)
+			sessions, err := d.rex.ListSessions(qCtx, server)
 			cancel()
 			if err != nil || len(sessions) == 0 {
 				d.updateHostState(label, func(st *HostState) {
@@ -512,7 +555,7 @@ func (d *Daemon) superviseHost(ctx context.Context, label, apiSock string) {
 			}
 
 			sessID := sessions[0].SessionID
-			proc, err := d.rex.StartReverseBridge(ctx, label, sessID, apiSock)
+			proc, err := d.rex.StartReverseBridge(ctx, server, sessID, apiSock)
 			if err != nil {
 				d.updateHostState(label, func(st *HostState) {
 					st.BridgeActive = false
@@ -566,31 +609,35 @@ func (d *Daemon) openDialTunnel(ctx context.Context, host string, remotePort int
 	}
 	d.mu.Lock()
 	var sessID string
+	server := host
 	if st, ok := d.hostState[host]; ok {
 		sessID = st.BridgeSession
+		if st.Server != "" {
+			server = st.Server
+		}
 	}
 	d.mu.Unlock()
 	if sessID == "" {
 		qCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		sessions, err := d.rex.ListSessions(qCtx, host)
+		sessions, err := d.rex.ListSessions(qCtx, server)
 		cancel()
 		if err == nil && len(sessions) > 0 {
 			sessID = sessions[0].SessionID
 		}
 	}
-	return d.rex.StartDialTunnel(ctx, host, sessID, remotePort)
+	return d.rex.StartDialTunnel(ctx, server, sessID, remotePort)
 }
 
 // handleURLClicked responds to `terminal.url_clicked` on a remote host.
 // Rex.app already opened the clicked URL; we immediately arm callback port forwarding.
-func (d *Daemon) handleURLClicked(ctx context.Context, hostLabel, sessionID, blockID, rawURL string) {
+func (d *Daemon) handleURLClicked(ctx context.Context, hostLabel, server, sessionID, blockID, rawURL string) {
 	cb := ExtractCallbacks(rawURL)
 	ports := append([]int(nil), cb.Ports...)
 
 	// If no explicit loopback port in the URL, check terminal listening ports ONLY for auth-like URLs.
 	if len(ports) == 0 && cb.IsAuthLike && d.rex != nil && blockID != "" {
 		qCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-		list, err := d.rex.TerminalPorts(qCtx, hostLabel, sessionID, blockID)
+		list, err := d.rex.TerminalPorts(qCtx, server, sessionID, blockID)
 		cancel()
 		if err == nil {
 			seen := map[int]bool{}

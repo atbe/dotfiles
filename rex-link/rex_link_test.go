@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -521,6 +522,46 @@ printf '{"hosts":[{"id":"h1","label":"dev-box-1","endpoints":["dev-box-1:7297"]}
 	}
 }
 
+func TestParseMacRexSyncPlist(t *testing.T) {
+	syncJSON := `{
+		"formatVersion": 1,
+		"records": [
+			{"name":"dev-gpu-1","locators":["dev-gpu-1.example.ts.net"],"preferredURL":"http://dev-gpu-1.example.ts.net:7297"},
+			{"name":"dev-ssh-1","locators":["ssh://user@dev-ssh-1.example.ts.net"]},
+			{"name":"offline-box","disconnected":true,"locators":["offline.example.ts.net"],"preferredURL":"http://offline.example.ts.net:7297"}
+		]
+	}`
+	b64 := base64.StdEncoding.EncodeToString([]byte(syncJSON))
+	plistXML := fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Onboarding.firstRun</key>
+	<string>done</string>
+	<key>RexSync.servers</key>
+	<data>
+	%s
+	</data>
+	<key>Workspace.appearance</key>
+	<string>system</string>
+</dict>
+</plist>`, b64)
+
+	got, err := parseMacRexSyncPlist([]byte(plistXML))
+	if err != nil {
+		t.Fatalf("parseMacRexSyncPlist: %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("expected 2 active hosts (disconnected skipped), got %+v", got)
+	}
+	if got[0].Label != "dev-gpu-1" || got[0].Server != "http://dev-gpu-1.example.ts.net:7297" {
+		t.Fatalf("unexpected host[0]: %+v", got[0])
+	}
+	if got[1].Label != "dev-ssh-1" || got[1].Server != "ssh://user@dev-ssh-1.example.ts.net" {
+		t.Fatalf("unexpected host[1]: %+v", got[1])
+	}
+}
+
 func TestDaemon_BridgeTrampolineCallbackAndDismiss(t *testing.T) {
 	stateDir, err := os.MkdirTemp("/tmp", "rld-")
 	if err != nil {
@@ -569,7 +610,7 @@ func TestDaemon_BridgeTrampolineCallbackAndDismiss(t *testing.T) {
 	uiBase := "http://" + d.ListenAddr()
 
 	// Start host supervisor (bridge Unix socket without spawning rex subprocess).
-	d.startHostSupervisor(ctx, "dev-worker-2")
+	d.startHostSupervisor(ctx, HostTarget{Label: "dev-worker-2", Server: "dev-worker-2"})
 	bridgeSock := filepath.Join(stateDir, "h", shortHash("dev-worker-2")+".sock")
 
 	// 1. Ping bridge socket.

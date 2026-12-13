@@ -123,17 +123,47 @@ func runInstall(dryRun bool) int {
 			return 1
 		}
 		prev, _ := os.ReadFile(plistPath)
-		if string(prev) != plistBody {
+		plistChanged := string(prev) != plistBody
+		if plistChanged {
 			if err := os.WriteFile(plistPath, []byte(plistBody), 0o644); err != nil {
 				fmt.Fprintf(os.Stderr, "write %s: %v\n", plistPath, err)
 				return 1
 			}
 		}
 		uid := fmt.Sprintf("gui/%d", os.Getuid())
-		_ = exec.Command("launchctl", "bootout", uid+"/"+launchAgentLabel).Run()
-		if out, err := exec.Command("launchctl", "bootstrap", uid, plistPath).CombinedOutput(); err != nil {
-			fmt.Fprintf(os.Stderr, "launchctl bootstrap failed: %v: %s\n", err, strings.TrimSpace(string(out)))
-			return 1
+		svcTarget := uid + "/" + launchAgentLabel
+		alreadyLoaded := exec.Command("launchctl", "print", svcTarget).Run() == nil
+
+		if alreadyLoaded && !plistChanged {
+			if out, err := exec.Command("launchctl", "kickstart", "-k", svcTarget).CombinedOutput(); err != nil {
+				fmt.Fprintf(os.Stderr, "launchctl kickstart failed: %v: %s\n", err, strings.TrimSpace(string(out)))
+				return 1
+			}
+		} else {
+			if alreadyLoaded {
+				_ = exec.Command("launchctl", "bootout", svcTarget).Run()
+				// launchctl bootout is asynchronous on macOS; wait until the job unloads.
+				deadline := time.Now().Add(3 * time.Second)
+				for time.Now().Before(deadline) {
+					if exec.Command("launchctl", "print", svcTarget).Run() != nil {
+						break
+					}
+					time.Sleep(100 * time.Millisecond)
+				}
+			}
+			var bootErr error
+			var bootOut []byte
+			for attempt := 0; attempt < 5; attempt++ {
+				bootOut, bootErr = exec.Command("launchctl", "bootstrap", uid, plistPath).CombinedOutput()
+				if bootErr == nil {
+					break
+				}
+				time.Sleep(300 * time.Millisecond)
+			}
+			if bootErr != nil {
+				fmt.Fprintf(os.Stderr, "launchctl bootstrap failed: %v: %s\n", bootErr, strings.TrimSpace(string(bootOut)))
+				return 1
+			}
 		}
 		if waitForDaemonReady(3 * time.Second) {
 			fmt.Printf("installed and started LaunchAgent %s (%s)\n", launchAgentLabel, plistPath)
