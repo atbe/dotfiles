@@ -79,6 +79,7 @@ func runInstall(dryRun bool) int {
 		rexOpenLink := filepath.Join(binDir, "rex-open")
 		if dryRun {
 			fmt.Printf("plan: symlink %s -> %s\n", rexOpenLink, binPath)
+			fmt.Printf("plan: symlink %s -> %s\n", filepath.Join(binDir, "xdg-open"), binPath)
 			return 0
 		}
 		if err := os.MkdirAll(binDir, 0o755); err != nil {
@@ -90,13 +91,16 @@ func runInstall(dryRun bool) int {
 			return 1
 		}
 		fmt.Printf("installed %s -> %s\n", rexOpenLink, binPath)
-		// If no system xdg-open exists, also provide ~/.local/bin/xdg-open.
-		if findSystemXDGOpen() == "" {
-			xdgLink := filepath.Join(binDir, "xdg-open")
-			if err := ensureSymlink(binPath, xdgLink); err == nil {
-				fmt.Printf("installed %s -> %s\n", xdgLink, binPath)
-			}
+		// Always provide ~/.local/bin/xdg-open so OAuth tools calling xdg-open
+		// directly (bypassing $BROWSER) route through rex-link when the Rex
+		// bridge is connected, while falling back cleanly to system xdg-open
+		// on local desktop sessions.
+		xdgLink := filepath.Join(binDir, "xdg-open")
+		if err := ensureSymlink(binPath, xdgLink); err != nil {
+			fmt.Fprintf(os.Stderr, "symlink %s: %v\n", xdgLink, err)
+			return 1
 		}
+		fmt.Printf("installed %s -> %s\n", xdgLink, binPath)
 		return 0
 
 	case "darwin":
@@ -230,10 +234,12 @@ func runStatus(jsonOut bool) int {
 	default:
 		sock := defaultBridgeSockPath()
 		rexOpenTarget, _ := os.Readlink(filepath.Join(homeDir(), ".local", "bin", "rex-open"))
+		xdgOpenTarget, _ := os.Readlink(filepath.Join(homeDir(), ".local", "bin", "xdg-open"))
 		info, pingErr := pingBridge(sock)
 		st := map[string]any{
 			"platform":        runtime.GOOS,
 			"rex_open_link":   rexOpenTarget,
+			"xdg_open_link":   xdgOpenTarget,
 			"browser_env":     os.Getenv("BROWSER"),
 			"bridge_socket":   sock,
 			"bridge_attached": pingErr == nil,
@@ -251,6 +257,7 @@ func runStatus(jsonOut bool) int {
 		}
 		fmt.Printf("rex-link (%s)\n", runtime.GOOS)
 		fmt.Printf("  ~/.local/bin/rex-open -> %s\n", firstNonEmpty(rexOpenTarget, "(not installed)"))
+		fmt.Printf("  ~/.local/bin/xdg-open -> %s\n", firstNonEmpty(xdgOpenTarget, "(not installed)"))
 		fmt.Printf("  BROWSER=%s\n", firstNonEmpty(os.Getenv("BROWSER"), "(unset)"))
 		if pingErr == nil {
 			fmt.Printf("  bridge: CONNECTED (%s -> Mac %v, rex_host=%v)\n", sock, info["mac_host"], info["rex_host"])

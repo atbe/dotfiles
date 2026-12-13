@@ -444,6 +444,16 @@ func findRexCLI(home string) string {
 			return cand
 		}
 	}
+	versionsDir := filepath.Join(home, "Library", "Application Support", "com.superlogical.rex", "RexServer", "Versions")
+	if entries, err := os.ReadDir(versionsDir); err == nil {
+		sort.Slice(entries, func(i, j int) bool { return entries[i].Name() > entries[j].Name() })
+		for _, e := range entries {
+			cand := filepath.Join(versionsDir, e.Name(), "Rex Server.app", "Contents", "MacOS", "rex")
+			if fileExists(cand) {
+				return cand
+			}
+		}
+	}
 	return ""
 }
 

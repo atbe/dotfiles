@@ -198,20 +198,17 @@ func pingBridge(sockPath string) (map[string]any, error) {
 }
 
 func fallbackRexOpen(args []string) int {
+	// Outside a Rex terminal with a local GUI and no active bridge, defer to system xdg-open.
+	if strings.TrimSpace(os.Getenv("REX_BLOCK")) == "" &&
+		(strings.TrimSpace(os.Getenv("DISPLAY")) != "" || strings.TrimSpace(os.Getenv("WAYLAND_DISPLAY")) != "") {
+		if sysXDG := findSystemXDGOpen(); sysXDG != "" {
+			return execPassthrough(sysXDG, args)
+		}
+	}
 	rexBin := findRexCLI()
 	if rexBin == "" {
-		// If invoked via xdg-open fallback and no rex is installed, try system xdg-open.
 		if sysXDG := findSystemXDGOpen(); sysXDG != "" {
-			cmd := exec.Command(sysXDG, args...)
-			cmd.Stdout = os.Stdout
-			cmd.Stderr = os.Stderr
-			if err := cmd.Run(); err != nil {
-				if ee, ok := err.(*exec.ExitError); ok {
-					return ee.ExitCode()
-				}
-				return 1
-			}
-			return 0
+			return execPassthrough(sysXDG, args)
 		}
 		fmt.Fprintln(os.Stderr, "rex-link: rex CLI not found")
 		return 1
@@ -226,6 +223,19 @@ func fallbackRexOpen(args []string) int {
 			return ee.ExitCode()
 		}
 		fmt.Fprintf(os.Stderr, "rex-link: fallback rex open failed: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+func execPassthrough(bin string, args []string) int {
+	cmd := exec.Command(bin, args...)
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if err := cmd.Run(); err != nil {
+		if ee, ok := err.(*exec.ExitError); ok {
+			return ee.ExitCode()
+		}
 		return 1
 	}
 	return 0
