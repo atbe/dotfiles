@@ -190,6 +190,17 @@ func TestEnsureWorktrunkPlugins_FallsBackForLegacyClaudeCLI(t *testing.T) {
 	if err := os.MkdirAll(localBin, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	// Mark non-claude plugins as already installed so host-installed agy/codex
+	// binaries discovered via augmentedToolPath do not interfere with this test.
+	if err := os.MkdirAll(filepath.Join(home, ".gemini", "config", "plugins", "worktrunk"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(home, ".codex"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, ".codex", "config.toml"), []byte("[plugins.\"worktrunk@worktrunk\"]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 
 	// Stub claude binary implementing the 2-step legacy flow:
 	// `claude plugin marketplace add max-sixty/worktrunk` + `claude plugin install worktrunk@worktrunk`.
