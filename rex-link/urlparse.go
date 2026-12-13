@@ -41,9 +41,17 @@ var priorityRedirectParams = []string{
 	"destination",
 }
 
+const defaultDaemonPort = 7619
+
 // ExtractCallbacks inspects rawURL for direct loopback targets and nested OAuth
 // loopback callback URLs (up to 3 levels of URL encoding / wrapping).
 func ExtractCallbacks(rawURL string) CallbackInfo {
+	return ExtractCallbacksWithDaemonPort(rawURL, defaultDaemonPort)
+}
+
+// ExtractCallbacksWithDaemonPort inspects rawURL like ExtractCallbacks while
+// excluding rex-link's own daemon routes on daemonPort (in addition to 7619).
+func ExtractCallbacksWithDaemonPort(rawURL string, daemonPort int) CallbackInfo {
 	info := CallbackInfo{RawURL: strings.TrimSpace(rawURL)}
 	if info.RawURL == "" {
 		return info
@@ -58,8 +66,15 @@ func ExtractCallbacks(rawURL string) CallbackInfo {
 	info.IsAuthLike = isAuthLikeURL(u)
 
 	// Case 1: Direct loopback link (e.g., http://localhost:8080/login).
+	// Exclude rex-link's own local daemon UI/jump routes so clicking a
+	// provenance deeplink inside a remote terminal opens on the Mac browser
+	// directly rather than trying to port-forward remote port 7619.
 	if isWebScheme(u.Scheme) && isLoopbackHost(u.Hostname()) {
 		if port := effectivePort(u); port > 0 {
+			if isRexLinkDaemonURL(u, port, daemonPort) {
+				info.ServiceName = "rex-link"
+				return info
+			}
 			info.DirectLocalhost = true
 			info.Ports = []int{port}
 			info.CallbackScheme = strings.ToLower(u.Scheme)
@@ -70,13 +85,13 @@ func ExtractCallbacks(rawURL string) CallbackInfo {
 
 	// Case 2: External URL that may contain loopback redirect_uri / callback query params.
 	seenPorts := map[int]bool{}
-	scanNestedURL(u, 0, &info, seenPorts)
+	scanNestedURL(u, 0, daemonPort, &info, seenPorts)
 
 	info.ServiceName = classifyService(u, info.IsOAuthCallback || info.IsAuthLike)
 	return info
 }
 
-func scanNestedURL(u *url.URL, depth int, info *CallbackInfo, seenPorts map[int]bool) {
+func scanNestedURL(u *url.URL, depth, daemonPort int, info *CallbackInfo, seenPorts map[int]bool) {
 	if u == nil || depth > 3 {
 		return
 	}
@@ -98,7 +113,7 @@ func scanNestedURL(u *url.URL, depth int, info *CallbackInfo, seenPorts map[int]
 			if strings.EqualFold(k, want) {
 				checked[k] = true
 				for _, v := range vals {
-					inspectParamValue(v, depth, info, seenPorts)
+					inspectParamValue(v, depth, daemonPort, info, seenPorts)
 				}
 			}
 		}
@@ -110,12 +125,12 @@ func scanNestedURL(u *url.URL, depth int, info *CallbackInfo, seenPorts map[int]
 			continue
 		}
 		for _, v := range vals {
-			inspectParamValue(v, depth, info, seenPorts)
+			inspectParamValue(v, depth, daemonPort, info, seenPorts)
 		}
 	}
 }
 
-func inspectParamValue(val string, depth int, info *CallbackInfo, seenPorts map[int]bool) {
+func inspectParamValue(val string, depth, daemonPort int, info *CallbackInfo, seenPorts map[int]bool) {
 	candidates := []string{strings.TrimSpace(val)}
 	if unesc, err := url.QueryUnescape(val); err == nil && unesc != val {
 		candidates = append(candidates, strings.TrimSpace(unesc))
@@ -131,6 +146,9 @@ func inspectParamValue(val string, depth int, info *CallbackInfo, seenPorts map[
 		}
 		if isWebScheme(nested.Scheme) && isLoopbackHost(nested.Hostname()) {
 			if port := effectivePort(nested); port > 0 {
+				if isRexLinkDaemonURL(nested, port, daemonPort) {
+					continue
+				}
 				info.IsOAuthCallback = true
 				if info.RedirectURI == "" {
 					info.RedirectURI = cand
@@ -144,7 +162,7 @@ func inspectParamValue(val string, depth int, info *CallbackInfo, seenPorts map[
 			continue
 		}
 		if nested.RawQuery != "" {
-			scanNestedURL(nested, depth+1, info, seenPorts)
+			scanNestedURL(nested, depth+1, daemonPort, info, seenPorts)
 		}
 	}
 }
@@ -156,6 +174,14 @@ func isWebScheme(scheme string) bool {
 	default:
 		return false
 	}
+}
+
+func isRexLinkDaemonURL(u *url.URL, port, daemonPort int) bool {
+	if port != defaultDaemonPort && (daemonPort <= 0 || port != daemonPort) {
+		return false
+	}
+	p := u.Path
+	return p == "" || p == "/" || p == "/jump" || strings.HasPrefix(p, "/jump/") || strings.HasPrefix(p, "/open/")
 }
 
 func isLoopbackHost(host string) bool {

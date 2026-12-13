@@ -37,12 +37,69 @@ type RexHost struct {
 type HostTarget struct {
 	Label  string
 	Server string
+	HostID string
 }
 
 // RexSession represents a live session on a Rex server.
 type RexSession struct {
 	SessionID string `json:"session_id"`
 	Label     string `json:"label"`
+}
+
+// RexWhoami represents `rex whoami --json` output.
+type RexWhoami struct {
+	Account    string `json:"account"`
+	HostID     string `json:"host_id"`
+	InstanceID string `json:"instance_id"`
+	SessionID  string `json:"session_id"`
+	WindowID   string `json:"window_id"`
+	BlockID    string `json:"block_id"`
+}
+
+// RexBlockLocation represents live session/window placement from `rex block inspect --json`.
+type RexBlockLocation struct {
+	SessionID string `json:"session_id"`
+	WindowID  string `json:"window_id"`
+	BlockID   string `json:"block_id"`
+	Label     string `json:"label"`
+	HostID    string `json:"host_id"`
+}
+
+// RexWindowInfo represents one window inside `rex session inspect --json`.
+type RexWindowInfo struct {
+	WindowID       string   `json:"window_id"`
+	Label          string   `json:"label"`
+	FocusedBlockID string   `json:"focused_block_id"`
+	BlockIDs       []string `json:"block_ids,omitempty"`
+}
+
+// RexSessionInfo represents `rex session inspect --json`.
+type RexSessionInfo struct {
+	SessionID      string          `json:"session_id"`
+	Label          string          `json:"label"`
+	ActiveWindowID string          `json:"active_window_id"`
+	Windows        []RexWindowInfo `json:"windows"`
+}
+
+// RexClient represents a connected client from `rex client ls --json`.
+type RexClient struct {
+	ClientID        string `json:"client_id"`
+	ConnectionState string `json:"connection_state"`
+	ConnectedAt     string `json:"connected_at"`
+	Info            struct {
+		Kind     string `json:"kind"`
+		Platform string `json:"platform"`
+		Name     string `json:"name"`
+		Version  string `json:"version"`
+		Label    string `json:"label"`
+	} `json:"info"`
+	Principal struct {
+		Kind      string `json:"kind"`
+		Transport string `json:"transport"`
+		Node      string `json:"node"`
+		Display   string `json:"display"`
+	} `json:"principal"`
+	SessionIDs []string `json:"session_ids"`
 }
 
 // RexPortEntry represents a listening TCP port reported by `com.superlogical.terminal.ports`.
@@ -174,15 +231,26 @@ func findExactCaseRexBinary(root string, isUsable func(string) bool) string {
 }
 
 func (c *RexCLI) baseArgs(server string, args ...string) []string {
+	return c.baseArgsWithClient(server, "", args...)
+}
+
+func (c *RexCLI) baseArgsWithClient(server, clientID string, args ...string) []string {
 	out := []string{"--autostart=false", "--color=never"}
 	if server != "" && server != "@local" {
 		out = append(out, "-S", server)
+	}
+	if clientID != "" {
+		out = append(out, "-C", clientID)
 	}
 	return append(out, args...)
 }
 
 func (c *RexCLI) run(ctx context.Context, server string, args ...string) ([]byte, error) {
-	cmd := exec.CommandContext(ctx, c.Bin, c.baseArgs(server, args...)...)
+	return c.runWithClient(ctx, server, "", args...)
+}
+
+func (c *RexCLI) runWithClient(ctx context.Context, server, clientID string, args ...string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, c.Bin, c.baseArgsWithClient(server, clientID, args...)...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -376,25 +444,154 @@ func (c *RexCLI) BlockContext(ctx context.Context, blockID string) (sessionID, s
 	if blockID == "" {
 		return "", ""
 	}
-	out, err := c.run(ctx, "", "session", "inspect", blockID, "--json", "--timeout", "2s")
-	if err != nil {
+	info, err := c.InspectSession(ctx, "", blockID)
+	if err != nil || info == nil {
 		return "", ""
+	}
+	return info.SessionID, info.Label
+}
+
+// Whoami queries `rex [-S server] whoami --json` for host/session/window/block IDs.
+func (c *RexCLI) Whoami(ctx context.Context, server string) (*RexWhoami, error) {
+	out, err := c.run(ctx, server, "--timeout", "4s", "whoami", "--json")
+	if err != nil {
+		return nil, err
+	}
+	var resp RexWhoami
+	if err := json.Unmarshal(out, &resp); err != nil {
+		return nil, fmt.Errorf("parse whoami: %w", err)
+	}
+	return &resp, nil
+}
+
+// InspectBlock queries live placement for a block (follows tabs moved across sessions).
+func (c *RexCLI) InspectBlock(ctx context.Context, server, blockID string) (*RexBlockLocation, error) {
+	if blockID == "" {
+		return nil, errors.New("empty block id")
+	}
+	out, err := c.run(ctx, server, "--timeout", "4s", "block", "inspect", blockID, "--json")
+	if err != nil {
+		return nil, err
 	}
 	var resp struct {
 		SessionID string `json:"session_id"`
-		Label     string `json:"label"`
-		Session   *struct {
-			SessionID string `json:"session_id"`
-			Label     string `json:"label"`
-		} `json:"session"`
+		Block     struct {
+			BlockID  string `json:"block_id"`
+			Label    string `json:"label"`
+			WindowID string `json:"window_id"`
+			HostID   string `json:"host_id"`
+		} `json:"block"`
 	}
 	if err := json.Unmarshal(out, &resp); err != nil {
-		return "", ""
+		return nil, fmt.Errorf("parse block inspect: %w", err)
 	}
-	if resp.Session != nil {
-		return resp.Session.SessionID, resp.Session.Label
+	return &RexBlockLocation{
+		SessionID: resp.SessionID,
+		WindowID:  resp.Block.WindowID,
+		BlockID:   firstNonEmpty(resp.Block.BlockID, blockID),
+		Label:     resp.Block.Label,
+		HostID:    resp.Block.HostID,
+	}, nil
+}
+
+// InspectSession queries session metadata and window layouts.
+func (c *RexCLI) InspectSession(ctx context.Context, server, target string) (*RexSessionInfo, error) {
+	args := []string{"--timeout", "4s", "session", "inspect"}
+	if target != "" {
+		args = append(args, target)
 	}
-	return resp.SessionID, resp.Label
+	args = append(args, "--json")
+	out, err := c.run(ctx, server, args...)
+	if err != nil {
+		return nil, err
+	}
+	type rawBlock struct {
+		BlockID string `json:"block_id"`
+	}
+	type rawLayer struct {
+		Blocks []rawBlock `json:"blocks"`
+	}
+	type rawWindow struct {
+		WindowID       string     `json:"window_id"`
+		Label          string     `json:"label"`
+		FocusedBlockID string     `json:"focused_block_id"`
+		Layers         []rawLayer `json:"layers"`
+	}
+	type rawSession struct {
+		SessionID      string      `json:"session_id"`
+		Label          string      `json:"label"`
+		ActiveWindowID string      `json:"active_window_id"`
+		Windows        []rawWindow `json:"windows"`
+	}
+	var resp struct {
+		rawSession
+		Session *rawSession `json:"session"`
+	}
+	if err := json.Unmarshal(out, &resp); err != nil {
+		return nil, fmt.Errorf("parse session inspect: %w", err)
+	}
+	src := resp.rawSession
+	if src.SessionID == "" && resp.Session != nil {
+		src = *resp.Session
+	}
+	info := &RexSessionInfo{
+		SessionID:      src.SessionID,
+		Label:          src.Label,
+		ActiveWindowID: src.ActiveWindowID,
+		Windows:        make([]RexWindowInfo, 0, len(src.Windows)),
+	}
+	for _, w := range src.Windows {
+		wi := RexWindowInfo{
+			WindowID:       w.WindowID,
+			Label:          w.Label,
+			FocusedBlockID: w.FocusedBlockID,
+		}
+		for _, l := range w.Layers {
+			for _, b := range l.Blocks {
+				if b.BlockID != "" {
+					wi.BlockIDs = append(wi.BlockIDs, b.BlockID)
+				}
+			}
+		}
+		info.Windows = append(info.Windows, wi)
+	}
+	return info, nil
+}
+
+// ListClients queries connected Rex clients on server.
+func (c *RexCLI) ListClients(ctx context.Context, server string) ([]RexClient, error) {
+	out, err := c.run(ctx, server, "--timeout", "4s", "client", "ls", "--json")
+	if err != nil {
+		return nil, err
+	}
+	var resp struct {
+		Clients []RexClient `json:"clients"`
+	}
+	if err := json.Unmarshal(out, &resp); err != nil {
+		return nil, fmt.Errorf("parse client ls: %w", err)
+	}
+	return resp.Clients, nil
+}
+
+// SelectSession asks a connected Rex app client to switch to sessionID (and optional windowID).
+func (c *RexCLI) SelectSession(ctx context.Context, server, clientID, sessionID, windowID string) error {
+	args := []string{"--timeout", "4s", "do", "session.select", "session_id=" + sessionID}
+	if windowID != "" {
+		args = append(args, "window_id="+windowID)
+	}
+	_, err := c.runWithClient(ctx, server, clientID, args...)
+	return err
+}
+
+// Focus moves server-side focus inside sessionID to targetID (block or window ID).
+func (c *RexCLI) Focus(ctx context.Context, server, sessionID, targetID string) error {
+	args := []string{"--timeout", "4s", "focus"}
+	if sessionID != "" {
+		args = append(args, "-s", sessionID)
+	}
+	args = append(args, targetID)
+	_, err := c.run(ctx, server, args...)
+	return err
 }
 
 // rexTunnelProcess wraps a running `rex forward new` subprocess.

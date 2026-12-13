@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -41,10 +42,13 @@ type LinkRecord struct {
 	ID            string       `json:"id"`
 	Kind          string       `json:"kind"` // "open" (via $BROWSER) or "click" (terminal.url_clicked)
 	RexHost       string       `json:"rex_host"`
+	HostID        string       `json:"host_id,omitempty"`
 	Hostname      string       `json:"hostname"`
 	SessionID     string       `json:"session_id,omitempty"`
 	SessionLabel  string       `json:"session_label,omitempty"`
+	WindowID      string       `json:"window_id,omitempty"`
 	BlockID       string       `json:"block_id,omitempty"`
+	JumpURL       string       `json:"jump_url,omitempty"`
 	Process       string       `json:"process,omitempty"`
 	ParentChain   []string     `json:"parent_chain,omitempty"`
 	CWD           string       `json:"cwd,omitempty"`
@@ -64,6 +68,7 @@ type LinkRecord struct {
 type HostState struct {
 	Label         string    `json:"label"`
 	Server        string    `json:"server,omitempty"`
+	HostID        string    `json:"host_id,omitempty"`
 	EventsActive  bool      `json:"events_active"`
 	BridgeActive  bool      `json:"bridge_active"`
 	BridgeSession string    `json:"bridge_session,omitempty"`
@@ -84,20 +89,26 @@ type DaemonConfig struct {
 // Daemon supervises remote Rex hosts, reverse bridge sockets, callback forwards,
 // and the local browser attribution UI.
 type Daemon struct {
-	cfg      DaemonConfig
-	rex      *RexCLI
-	mux      *CallbackMux
-	macHost  string
-	logger   *log.Logger
-	openURL  func(string) error
-	notifyFn func(title, subtitle, body string)
+	cfg           DaemonConfig
+	rex           *RexCLI
+	jumpBackend   jumpRexBackend
+	mux           *CallbackMux
+	macHost       string
+	logger        *log.Logger
+	openURL       func(string) error
+	notifyFn      func(title, subtitle, body string)
+	activateAppFn func() error
+
+	jumpMu sync.Mutex
 
 	mu             sync.Mutex
+	localHostID    string
 	records        map[string]*LinkRecord
 	history        []string // newest first
 	hosts          map[string]*hostSupervisor
 	hostState      map[string]*HostState
 	dedup          map[string]dedupEntry
+	jumpTokens     map[string]jumpTokenEntry
 	discoveryError string
 }
 
@@ -109,6 +120,7 @@ type dedupEntry struct {
 type hostSupervisor struct {
 	label    string
 	server   string
+	hostID   string
 	cancel   context.CancelFunc
 	apiLn    net.Listener
 	apiSrv   *http.Server
@@ -130,14 +142,19 @@ func NewDaemon(cfg DaemonConfig, rex *RexCLI) *Daemon {
 	macHost, _ := os.Hostname()
 
 	d := &Daemon{
-		cfg:       cfg,
-		rex:       rex,
-		macHost:   macHost,
-		logger:    log.New(os.Stderr, "[rex-link] ", log.LstdFlags),
-		records:   map[string]*LinkRecord{},
-		hosts:     map[string]*hostSupervisor{},
-		hostState: map[string]*HostState{},
-		dedup:     map[string]dedupEntry{},
+		cfg:           cfg,
+		rex:           rex,
+		macHost:       macHost,
+		logger:        log.New(os.Stderr, "[rex-link] ", log.LstdFlags),
+		records:       map[string]*LinkRecord{},
+		hosts:         map[string]*hostSupervisor{},
+		hostState:     map[string]*HostState{},
+		dedup:         map[string]dedupEntry{},
+		jumpTokens:    map[string]jumpTokenEntry{},
+		activateAppFn: activateMacRexApp,
+	}
+	if rex != nil {
+		d.jumpBackend = rex
 	}
 
 	d.openURL = func(target string) error {
@@ -166,6 +183,9 @@ func (d *Daemon) Run(ctx context.Context) error {
 		return err
 	}
 
+	if !isLoopbackBindAddr(d.cfg.ListenAddr) {
+		return fmt.Errorf("listen %s: refusing non-loopback bind address (use 127.0.0.1:<port> or localhost:<port>)", d.cfg.ListenAddr)
+	}
 	ln, err := net.Listen("tcp4", d.cfg.ListenAddr)
 	if err != nil {
 		return fmt.Errorf("listen %s: %w", d.cfg.ListenAddr, err)
@@ -180,10 +200,12 @@ func (d *Daemon) Run(ctx context.Context) error {
 	uiMux.HandleFunc("/open/", d.handleTrampoline)
 	uiMux.HandleFunc("/go/", d.handleGo)
 	uiMux.HandleFunc("/dismiss/", d.handleDismiss)
+	uiMux.HandleFunc("/jump", d.handleJump)
+	uiMux.HandleFunc("/jump/exec", d.handleJumpExec)
 	uiMux.HandleFunc("/api/status", d.handleStatusAPI)
 
 	uiSrv := &http.Server{
-		Handler:           uiMux,
+		Handler:           d.withLoopbackHostGuard(uiMux),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
@@ -197,6 +219,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 
 	// Reconcile remote hosts immediately, on hosts_changed, and periodically.
 	if d.rex != nil {
+		go d.probeLocalHostID(ctx)
 		go d.watchHostsLoop(ctx)
 	}
 
@@ -321,7 +344,7 @@ func (d *Daemon) discoverHosts(ctx context.Context) ([]HostTarget, error) {
 				continue
 			}
 			seen[label] = true
-			targets = append(targets, HostTarget{Label: label, Server: label})
+			targets = append(targets, HostTarget{Label: label, Server: label, HostID: strings.TrimSpace(h.HostID)})
 		}
 	}
 
@@ -360,18 +383,24 @@ func (d *Daemon) reconcileHosts(ctx context.Context, targets []HostTarget) {
 
 	d.mu.Lock()
 	var toStop []*hostSupervisor
+	var toStart []HostTarget
 	for label, sup := range d.hosts {
 		t, ok := want[label]
-		if !ok || sup.server != t.Server {
+		identityChanged := ok && t.HostID != "" && sup.hostID != "" && !strings.EqualFold(sup.hostID, t.HostID)
+		if !ok || sup.server != t.Server || identityChanged {
 			toStop = append(toStop, sup)
 			delete(d.hosts, label)
 			delete(d.hostState, label)
 		}
 	}
-	var toStart []HostTarget
 	for _, t := range targets {
-		if _, ok := d.hosts[t.Label]; !ok {
+		if sup, ok := d.hosts[t.Label]; !ok {
 			toStart = append(toStart, t)
+		} else if t.HostID != "" && sup.hostID == "" {
+			sup.hostID = t.HostID
+			if st, ok := d.hostState[t.Label]; ok {
+				st.HostID = t.HostID
+			}
 		}
 	}
 	d.mu.Unlock()
@@ -422,6 +451,7 @@ func (d *Daemon) startHostSupervisor(parentCtx context.Context, target HostTarge
 	sup := &hostSupervisor{
 		label:    label,
 		server:   server,
+		hostID:   strings.TrimSpace(target.HostID),
 		cancel:   cancel,
 		apiLn:    ln,
 		apiSrv:   apiSrv,
@@ -429,10 +459,15 @@ func (d *Daemon) startHostSupervisor(parentCtx context.Context, target HostTarge
 		done:     make(chan struct{}),
 	}
 
+	needsProbe := sup.hostID == ""
 	d.mu.Lock()
 	d.hosts[label] = sup
-	d.hostState[label] = &HostState{Label: label, Server: server, UpdatedAt: time.Now()}
+	d.hostState[label] = &HostState{Label: label, Server: server, HostID: sup.hostID, UpdatedAt: time.Now()}
 	d.mu.Unlock()
+
+	if needsProbe && d.rex != nil {
+		go d.probeRemoteHostID(hCtx, sup)
+	}
 
 	go func() {
 		_ = apiSrv.Serve(ln)
@@ -631,7 +666,7 @@ func (d *Daemon) openDialTunnel(ctx context.Context, host string, remotePort int
 // handleURLClicked responds to `terminal.url_clicked` on a remote host.
 // Rex.app already opened the clicked URL; we immediately arm callback port forwarding.
 func (d *Daemon) handleURLClicked(ctx context.Context, hostLabel, server, sessionID, blockID, rawURL string) {
-	cb := ExtractCallbacks(rawURL)
+	cb := ExtractCallbacksWithDaemonPort(rawURL, d.listenPort())
 	ports := append([]int(nil), cb.Ports...)
 
 	// If no explicit loopback port in the URL, check terminal listening ports ONLY for auth-like URLs.
@@ -728,7 +763,7 @@ func (d *Daemon) handleBridgeOpen(hostLabel string, w http.ResponseWriter, r *ht
 	}
 	d.mu.Unlock()
 
-	cb := ExtractCallbacks(req.URL)
+	cb := ExtractCallbacksWithDaemonPort(req.URL, d.listenPort())
 	ports := append([]int(nil), cb.Ports...)
 	if len(ports) == 0 && cb.IsAuthLike && len(req.ListeningPorts) > 0 {
 		ports = append(ports, req.ListeningPorts...)
@@ -864,9 +899,68 @@ func (d *Daemon) handleDelivery(ev DeliveryEvent) {
 	)
 }
 
+func (d *Daemon) probeLocalHostID(ctx context.Context) {
+	if d.rex == nil {
+		return
+	}
+	pCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	w, err := d.rex.Whoami(pCtx, "")
+	if err != nil || w == nil || strings.TrimSpace(w.HostID) == "" {
+		return
+	}
+	d.mu.Lock()
+	d.localHostID = strings.TrimSpace(w.HostID)
+	d.mu.Unlock()
+}
+
+func (d *Daemon) listenPort() int {
+	_, portStr, err := net.SplitHostPort(d.ListenAddr())
+	if err != nil {
+		return defaultDaemonPort
+	}
+	p, err := strconv.Atoi(portStr)
+	if err != nil || p <= 0 {
+		return defaultDaemonPort
+	}
+	return p
+}
+
+func (d *Daemon) probeRemoteHostID(ctx context.Context, sup *hostSupervisor) {
+	if d.rex == nil || sup == nil {
+		return
+	}
+	pCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	w, err := d.rex.Whoami(pCtx, sup.server)
+	if err != nil || w == nil || strings.TrimSpace(w.HostID) == "" {
+		return
+	}
+	hid := strings.TrimSpace(w.HostID)
+	d.mu.Lock()
+	if cur, ok := d.hosts[sup.label]; ok && cur == sup {
+		if sup.hostID == "" {
+			sup.hostID = hid
+		}
+		if st, ok := d.hostState[sup.label]; ok && st.HostID == "" {
+			st.HostID = hid
+			st.UpdatedAt = time.Now()
+		}
+	}
+	d.mu.Unlock()
+}
+
 func (d *Daemon) storeRecord(rec *LinkRecord) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if rec.HostID == "" && rec.RexHost != "" {
+		if st, ok := d.hostState[rec.RexHost]; ok && st.HostID != "" {
+			rec.HostID = st.HostID
+		}
+	}
+	if rec.JumpURL == "" {
+		rec.JumpURL = BuildRecordJumpURL(*rec)
+	}
 	d.records[rec.ID] = rec
 	d.history = append([]string{rec.ID}, d.history...)
 	if len(d.history) > maxLinkHistory {
@@ -1143,7 +1237,7 @@ var trampolineTmpl = template.Must(template.New("trampoline").Parse(`<!doctype h
       <dt>Remote host</dt>
       <dd>{{.DisplayHost}}{{if and .Rec.RexHost (ne .Rec.RexHost .DisplayHost)}} (rex: {{.Rec.RexHost}}){{end}}</dd>
       {{if .Rec.Process}}<dt>Process</dt><dd>{{.Rec.Process}}{{if .ParentJoined}} ({{.ParentJoined}}){{end}}</dd>{{end}}
-      {{if or .Rec.SessionLabel .Rec.SessionID}}<dt>Rex session</dt><dd>{{if .Rec.SessionLabel}}{{.Rec.SessionLabel}}{{else}}{{.Rec.SessionID}}{{end}}</dd>{{end}}
+      {{if or .Rec.SessionLabel .Rec.SessionID}}<dt>Rex session</dt><dd>{{if .Rec.SessionLabel}}{{.Rec.SessionLabel}}{{else}}{{.Rec.SessionID}}{{end}}{{if .Rec.JumpURL}} · <a href="{{.Rec.JumpURL}}">Jump to pane</a>{{end}}</dd>{{end}}
       {{if .Rec.CWD}}<dt>Directory</dt><dd>{{.Rec.CWD}}</dd>{{end}}
       <dt>Destination</dt>
       <dd>{{.TargetDomain}}</dd>
@@ -1255,7 +1349,7 @@ var dashboardTmpl = template.Must(template.New("dashboard").Parse(`<!doctype htm
     {{range .RecentLinks}}
       <tr>
         <td><code>{{.CreatedAt.Format "15:04:05"}}</code></td>
-        <td><code>{{if .Hostname}}{{.Hostname}}{{else}}{{.RexHost}}{{end}}</code></td>
+        <td><code>{{if .Hostname}}{{.Hostname}}{{else}}{{.RexHost}}{{end}}</code>{{if .JumpURL}} · <a href="{{.JumpURL}}">jump</a>{{end}}</td>
         <td><code>{{if .Process}}{{.Process}}{{else}}{{.Kind}}{{end}}</code></td>
         <td><a href="/open/{{.ID}}">{{.Callback.ServiceName}}</a></td>
         <td><code>{{.Status}}{{if .DeliveryNote}} · {{.DeliveryNote}}{{end}}</code></td>

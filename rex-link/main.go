@@ -8,7 +8,7 @@ import (
 	"strings"
 )
 
-const version = "0.1.0"
+const version = "0.2.0"
 
 func main() {
 	// Support direct invocation via symlink: ~/.local/bin/rex-open or ~/.local/bin/xdg-open.
@@ -62,6 +62,12 @@ func main() {
 		_ = fs.Parse(args)
 		os.Exit(runStatus(*jsonOut))
 
+	case "provenance":
+		os.Exit(runProvenance(args, "md"))
+
+	case "url":
+		os.Exit(runProvenance(args, "url"))
+
 	case "version", "-v", "--version":
 		fmt.Println("rex-link " + version)
 
@@ -76,12 +82,14 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, `rex-link - remote Rex OAuth callback port forwarder & host attribution bridge
+	fmt.Fprintln(os.Stderr, `rex-link - remote Rex OAuth callback port forwarder, host attribution bridge & session deeplinks
 
 Usage:
-  rex-link daemon   [--listen=127.0.0.1:7619] [--confirm=oauth|all|never] [--hosts=...]
-  rex-link open     URL|FILE...   (also invoked directly via ~/.local/bin/rex-open)
-  rex-link install  [--dry-run]
-  rex-link status   [--json]
+  rex-link daemon      [--listen=127.0.0.1:7619] [--confirm=oauth|all|never] [--hosts=...]
+  rex-link open        URL|FILE...   (also invoked directly via ~/.local/bin/rex-open)
+  rex-link provenance  [--md|--json|--url]   print current Rex/tmux Provenance + deeplink
+  rex-link url         [--md|--json|--url]   print raw /jump deeplink URL for current pane
+  rex-link install     [--dry-run]
+  rex-link status      [--json]
   rex-link version`)
 }
