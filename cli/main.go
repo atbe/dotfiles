@@ -248,7 +248,7 @@ plugins, existing hooks, and unrelated keys. Always writes a timestamped backup
 Targets:
   ~/.claude/settings.json                  effortLevel (default "medium"), skipDangerousModePermissionPrompt, switchModelsOnFlag
   ~/.codex/config.toml                     model_reasoning_effort (default "high"), [mcp_servers.xagent] tool_timeout_sec (default 660)
-  ~/.gemini/antigravity-cli/settings.json  preserved read-only (never logs or overwrites auth/secret fields)
+  ~/.gemini/antigravity-cli/settings.json  toolPermission (default "always-proceed"); preserves all other keys and never logs auth/secret fields
 
 Flags:
   -n, --dry-run      show planned changes without modifying files
@@ -609,6 +609,7 @@ func cmdSetup(args []string) int {
 	reloadRex(home, dryRun, col)
 	installRexResume(home, dryRun, col)
 	installRexLink(home, dryRun, col)
+	syncHarnessesSetup(home, dryRun, col)
 	patchPonytail(home, dryRun, col)
 	if syncRes, err := InstallSyncDaemon(home, repo, "2m", dryRun); err != nil {
 		fmt.Printf("%s(sync-daemon skipped: %v)%s\n", col.warn, err, col.reset)

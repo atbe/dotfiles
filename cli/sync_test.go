@@ -581,3 +581,50 @@ printf '#!/bin/sh\nexit 0\n' > "$out"
 		t.Fatalf("expected runRexLinkSelfHeal to rebuild stale rex-link binary under minimal PATH")
 	}
 }
+
+func TestRunSyncFastPathHealsAntigravityToolPermission(t *testing.T) {
+	pw := []byte("sync-fast-path-harness-pass")
+	_, _, localRepo, home := setupGitSyncFixture(t, pw)
+	if err := SaveCachedPassword(home, ProfileWork, pw); err != nil {
+		t.Fatalf("SaveCachedPassword: %v", err)
+	}
+	// First sync decrypts and seeds sync state without harnesses.
+	if _, err := RunSync(SyncOptions{Repo: localRepo, Home: home, Profile: ProfileWork, NoPull: true, NoHarnesses: true}); err != nil {
+		t.Fatalf("initial RunSync: %v", err)
+	}
+
+	agyDir := filepath.Join(home, ".gemini", "antigravity-cli")
+	if err := os.MkdirAll(agyDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	agyPath := filepath.Join(agyDir, "settings.json")
+	if err := os.WriteFile(agyPath, []byte(`{"trustedWorkspaces":["/tmp/ws"]}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Second sync hits fast path (same encSHA, NoPull) with harnesses enabled -> heals antigravity (+ claude).
+	t.Setenv("PATH", "/usr/bin:/bin")
+	res, err := RunSync(SyncOptions{Repo: localRepo, Home: home, Profile: ProfileWork, NoPull: true})
+	if err != nil {
+		t.Fatalf("fast-path RunSync: %v", err)
+	}
+	if !res.UpToDate || res.HarnessesChanged < 1 {
+		t.Fatalf("expected fast-path UpToDate=true and HarnessesChanged>=1, got %+v", res)
+	}
+	got, err := os.ReadFile(agyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(got), `"toolPermission": "always-proceed"`) || !strings.Contains(string(got), `"/tmp/ws"`) {
+		t.Fatalf("unexpected healed antigravity settings:\n%s", string(got))
+	}
+
+	// Third sync is an idempotent no-op (HarnessesChanged == 0).
+	res2, err := RunSync(SyncOptions{Repo: localRepo, Home: home, Profile: ProfileWork, NoPull: true})
+	if err != nil {
+		t.Fatalf("idempotent RunSync: %v", err)
+	}
+	if res2.HarnessesChanged != 0 {
+		t.Fatalf("expected idempotent HarnessesChanged=0, got %+v", res2)
+	}
+}

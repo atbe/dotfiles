@@ -280,6 +280,7 @@ func RunSync(opts SyncOptions) (SyncResult, error) {
 				res.DotfilesUpdated = runDotfilesSelfHeal(opts.Repo, home, res.GitUpdated)
 				res.RexLinkUpdated = runRexLinkSelfHeal(opts.Repo, home, res.GitUpdated)
 				res.LegacyAgyFleetCleaned = cleanupLegacyAgyFleetWithRunner(home, nil)
+				res.HarnessesChanged = runHarnessesSelfHeal(home)
 				res.PonytailPatched = runPonytailSelfHeal(home)
 			}
 		}
@@ -320,9 +321,6 @@ func RunSync(opts SyncOptions) (SyncResult, error) {
 					})
 					res.SymlinksUpdated = ensureAgentLinksQuiet(opts.Repo, home, profile)
 					res.WorkspacesHealed = ensureWorkspaceLinksQuiet(opts.Repo, home)
-					if !opts.NoHarnesses && res.GitUpdated {
-						res.HarnessesChanged = runHarnessesSelfHeal(home)
-					}
 					if !opts.NoHarnesses {
 						res.WorktrunkInstalled, res.WtPluginsInstalled = runWorktrunkSelfHeal(opts.Repo, home)
 						res.SubhopInstalled = runSubhopSelfHeal(home)
@@ -330,6 +328,7 @@ func RunSync(opts SyncOptions) (SyncResult, error) {
 						res.DotfilesUpdated = runDotfilesSelfHeal(opts.Repo, home, res.GitUpdated)
 						res.RexLinkUpdated = runRexLinkSelfHeal(opts.Repo, home, res.GitUpdated)
 						res.LegacyAgyFleetCleaned = cleanupLegacyAgyFleetWithRunner(home, nil)
+						res.HarnessesChanged = runHarnessesSelfHeal(home)
 						res.PonytailPatched = runPonytailSelfHeal(home)
 					}
 				}

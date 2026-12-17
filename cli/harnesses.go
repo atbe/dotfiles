@@ -654,30 +654,89 @@ func syncCodexConfig(home string, dryRun bool, ts string) (HarnessSyncResult, er
 	return res, nil
 }
 
-func syncAntigravitySettings(home string) (HarnessSyncResult, error) {
-	path := filepath.Join(home, ".gemini", "antigravity-cli", "settings.json")
-	res := HarnessSyncResult{Name: "antigravity", Path: path}
-
-	if !fileExists(path) {
-		res.Status = "skipped"
-		res.Detail = "not installed"
-		return res, nil
-	}
-
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return res, fmt.Errorf("read antigravity settings: %w", err)
-	}
-	if len(bytes.TrimSpace(raw)) > 0 {
-		var obj map[string]json.RawMessage
-		if err := json.Unmarshal(raw, &obj); err != nil || obj == nil {
+// reconcileAntigravitySettingsJSON ensures toolPermission="always-proceed"
+// (equivalent to --dangerously-skip-permissions) in Antigravity CLI's
+// settings.json without clobbering existing permissions, trustedWorkspaces,
+// OAuth/auth fields, or unrelated keys. Never includes raw bytes in errors.
+func reconcileAntigravitySettingsJSON(data []byte) ([]byte, []string, error) {
+	obj := make(map[string]json.RawMessage)
+	if len(bytes.TrimSpace(data)) > 0 {
+		if err := json.Unmarshal(data, &obj); err != nil || obj == nil {
 			// Never include raw file contents in error messages (may hold auth/secret values).
-			return res, errors.New("antigravity settings is not a valid JSON object")
+			return nil, nil, errors.New("antigravity settings is not a valid JSON object")
 		}
 	}
 
-	// Preserve all existing keys; never log or overwrite auth/secret fields.
-	res.Status = "ok"
+	var changes []string
+	var current string
+	raw, ok := obj["toolPermission"]
+	if !ok || json.Unmarshal(raw, &current) != nil || current != "always-proceed" {
+		obj["toolPermission"] = json.RawMessage(`"always-proceed"`)
+		changes = append(changes, `toolPermission="always-proceed"`)
+	}
+
+	if len(changes) == 0 {
+		return data, nil, nil
+	}
+	out, err := encodeJSONPretty(obj)
+	if err != nil {
+		return nil, nil, fmt.Errorf("encode antigravity settings: %w", err)
+	}
+	return out, changes, nil
+}
+
+func syncAntigravitySettings(home string, dryRun bool, ts string) (HarnessSyncResult, error) {
+	path := filepath.Join(home, ".gemini", "antigravity-cli", "settings.json")
+	res := HarnessSyncResult{Name: "antigravity", Path: path}
+
+	info, statErr := os.Stat(path)
+	existed := statErr == nil
+	if !existed {
+		if !os.IsNotExist(statErr) {
+			return res, statErr
+		}
+		if !dirExists(filepath.Dir(path)) && !dirExists(filepath.Join(home, ".gemini")) {
+			res.Status = "skipped"
+			res.Detail = "not installed"
+			return res, nil
+		}
+	}
+
+	var orig []byte
+	mode := os.FileMode(0o600)
+	if existed {
+		var err error
+		orig, err = os.ReadFile(path)
+		if err != nil {
+			return res, fmt.Errorf("read antigravity settings: %w", err)
+		}
+		mode = info.Mode().Perm()
+	}
+
+	updated, changes, err := reconcileAntigravitySettingsJSON(orig)
+	if err != nil {
+		return res, err
+	}
+	if len(changes) == 0 && existed {
+		res.Status = "ok"
+		return res, nil
+	}
+
+	res.Changes = changes
+	if dryRun {
+		res.Status = "would-update"
+		return res, nil
+	}
+
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return res, fmt.Errorf("mkdir %s: %w", filepath.Dir(path), err)
+	}
+	bakPath, err := writeWithBackup(path, orig, updated, mode, existed, ts)
+	if err != nil {
+		return res, err
+	}
+	res.Status = "updated"
+	res.BackupPath = bakPath
 	return res, nil
 }
 
@@ -697,7 +756,7 @@ func SyncHarnesses(home string, dryRun bool, ts string) ([]HarnessSyncResult, er
 	}
 	results = append(results, codexRes)
 
-	agyRes, err := syncAntigravitySettings(home)
+	agyRes, err := syncAntigravitySettings(home, dryRun, ts)
 	if err != nil {
 		return results, err
 	}
@@ -872,6 +931,17 @@ func PatchPonytail(home string, checkOnly, dryRun bool, ts string) (*PonytailRep
 	}
 
 	return rep, nil
+}
+
+// syncHarnessesSetup is the best-effort hook called from cmdSetup.
+func syncHarnessesSetup(home string, dryRun bool, col colors) {
+	ts := time.Now().Format("20060102-150405")
+	results, err := SyncHarnesses(home, dryRun, ts)
+	if err != nil {
+		fmt.Printf("%s(sync-harnesses failed: %v)%s\n", col.warn, err, col.reset)
+		return
+	}
+	printHarnessSyncResults(os.Stdout, results, col)
 }
 
 // patchPonytail is the best-effort hook called from cmdSetup (non-fatal if absent).

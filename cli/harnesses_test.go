@@ -126,16 +126,16 @@ KEEP_ME = "1"
 		t.Fatal(err)
 	}
 
-	// 1. Dry-run: reports would-update, modifies nothing, writes no backups, leaks no secrets.
+	// 1. Dry-run: reports would-update for all 3, modifies nothing, writes no backups, leaks no secrets.
 	var dryOut, dryErr bytes.Buffer
 	if code := runSyncHarnessesCLI([]string{"--dry-run", "--home", home}, &dryOut, &dryErr, colors{}); code != 0 {
 		t.Fatalf("dry-run exit %d: %s", code, dryErr.String())
 	}
-	if strings.Count(dryOut.String(), "would-update") != 2 {
-		t.Fatalf("expected 2 would-update lines, got:\n%s", dryOut.String())
+	if strings.Count(dryOut.String(), "would-update") != 3 {
+		t.Fatalf("expected 3 would-update lines, got:\n%s", dryOut.String())
 	}
-	if !strings.Contains(dryOut.String(), agyPath+": ok") {
-		t.Fatalf("expected antigravity ok line, got:\n%s", dryOut.String())
+	if !strings.Contains(dryOut.String(), `toolPermission="always-proceed"`) {
+		t.Fatalf("expected antigravity toolPermission plan line, got:\n%s", dryOut.String())
 	}
 	if strings.Contains(dryOut.String()+dryErr.String(), agySecret) || strings.Contains(dryOut.String()+dryErr.String(), "super-secret-claude-token-xyz") {
 		t.Fatalf("secret leaked in dry-run output")
@@ -146,11 +146,14 @@ KEEP_ME = "1"
 	if got, _ := os.ReadFile(codexPath); string(got) != codexOrig {
 		t.Fatalf("dry-run modified codex config")
 	}
-	if len(globBackups(t, claudeDir, "settings.json")) != 0 || len(globBackups(t, codexDir, "config.toml")) != 0 {
+	if got, _ := os.ReadFile(agyPath); string(got) != agyOrig {
+		t.Fatalf("dry-run modified antigravity settings")
+	}
+	if len(globBackups(t, claudeDir, "settings.json")) != 0 || len(globBackups(t, codexDir, "config.toml")) != 0 || len(globBackups(t, agyDir, "settings.json")) != 0 {
 		t.Fatalf("dry-run should not create backup files")
 	}
 
-	// 2. Real run: updates claude & codex with backups, preserves antigravity untouched.
+	// 2. Real run: updates claude, codex, and antigravity with backups.
 	var runOut, runErr bytes.Buffer
 	if code := runSyncHarnessesCLI([]string{"--home=" + home}, &runOut, &runErr, colors{}); code != 0 {
 		t.Fatalf("sync-harnesses exit %d: %s", code, runErr.String())
@@ -158,8 +161,8 @@ KEEP_ME = "1"
 	if strings.Contains(runOut.String()+runErr.String(), agySecret) || strings.Contains(runOut.String()+runErr.String(), "super-secret-claude-token-xyz") {
 		t.Fatalf("secret leaked in sync output")
 	}
-	if strings.Count(runOut.String(), "updated (backup:") != 2 {
-		t.Fatalf("expected 2 updated (backup: ...) lines, got:\n%s", runOut.String())
+	if strings.Count(runOut.String(), "updated (backup:") != 3 {
+		t.Fatalf("expected 3 updated (backup: ...) lines, got:\n%s", runOut.String())
 	}
 
 	// Verify backups contain exact original bytes.
@@ -177,8 +180,12 @@ KEEP_ME = "1"
 	if b, _ := os.ReadFile(codexBaks[0]); string(b) != codexOrig {
 		t.Fatalf("codex backup does not match original")
 	}
-	if len(globBackups(t, agyDir, "settings.json")) != 0 {
-		t.Fatalf("antigravity should not be backed up or modified")
+	agyBaks := globBackups(t, agyDir, "settings.json")
+	if len(agyBaks) != 1 {
+		t.Fatalf("expected 1 antigravity backup, got %v", agyBaks)
+	}
+	if b, _ := os.ReadFile(agyBaks[0]); string(b) != agyOrig {
+		t.Fatalf("antigravity backup does not match original")
 	}
 
 	// Verify Claude updated JSON preserves all keys and shell operators without HTML escaping.
@@ -249,9 +256,26 @@ KEEP_ME = "1"
 		t.Fatalf("tool_timeout_sec not placed inside [mcp_servers.xagent] before .env:\n%s", codexAfter)
 	}
 
-	// Verify Antigravity settings byte-for-byte untouched.
-	if got, _ := os.ReadFile(agyPath); string(got) != agyOrig {
-		t.Fatalf("antigravity settings was modified")
+	// Verify Antigravity updated JSON sets toolPermission="always-proceed" and preserves auth/other keys.
+	agyAfterBytes, err := os.ReadFile(agyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var agyObj map[string]any
+	if err := json.Unmarshal(agyAfterBytes, &agyObj); err != nil {
+		t.Fatalf("updated antigravity settings invalid JSON: %v", err)
+	}
+	if agyObj["toolPermission"] != "always-proceed" {
+		t.Fatalf("expected toolPermission=always-proceed, got %v", agyObj["toolPermission"])
+	}
+	if agyObj["theme"] != "dark" {
+		t.Fatalf("expected theme=dark preserved, got %v", agyObj["theme"])
+	}
+	if oauthMap, ok := agyObj["oauth"].(map[string]any); !ok || oauthMap["accessToken"] != agySecret {
+		t.Fatalf("antigravity oauth field was clobbered")
+	}
+	if _, ok := agyObj["trustedWorkspaces"]; !ok {
+		t.Fatalf("antigravity trustedWorkspaces was clobbered")
 	}
 
 	// 3. Idempotent second run: 0 changes, all ok, no extra backups.
@@ -267,6 +291,9 @@ KEEP_ME = "1"
 	}
 	if len(globBackups(t, codexDir, "config.toml")) != 1 {
 		t.Fatalf("idempotent re-run created extra codex backup")
+	}
+	if len(globBackups(t, agyDir, "settings.json")) != 1 {
+		t.Fatalf("idempotent re-run created extra antigravity backup")
 	}
 }
 
@@ -344,6 +371,57 @@ func TestSyncHarnessesRespectsExistingOverridesAndEdgeCases(t *testing.T) {
 	}
 	if bumped != "model_reasoning_effort = \"high\"\nproject_doc_max_bytes = 131072 # default\n" {
 		t.Fatalf("unexpected bumped TOML:\n%s", bumped)
+	}
+
+	// Verify ~/.gemini exists without antigravity-cli/settings.json -> creates it without backup.
+	geminiDir := filepath.Join(home, ".gemini")
+	if err := os.MkdirAll(geminiDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	results3, err := SyncHarnesses(home, false, "20261206-120002")
+	if err != nil {
+		t.Fatalf("SyncHarnesses 3: %v", err)
+	}
+	if results3[2].Status != "updated" || results3[2].BackupPath != "" {
+		t.Fatalf("expected new antigravity settings created without backup, got %+v", results3[2])
+	}
+	agyPath := filepath.Join(geminiDir, "antigravity-cli", "settings.json")
+	agyData, err := os.ReadFile(agyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var agyObj map[string]any
+	if err := json.Unmarshal(agyData, &agyObj); err != nil {
+		t.Fatalf("parse new antigravity settings: %v", err)
+	}
+	if agyObj["toolPermission"] != "always-proceed" {
+		t.Fatalf("expected toolPermission=always-proceed, got %v", agyObj["toolPermission"])
+	}
+	// Existing request-review is reconciled to always-proceed with backup.
+	if err := os.WriteFile(agyPath, []byte(`{"toolPermission": "request-review", "theme": "dark"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	results4, err := SyncHarnesses(home, false, "20261206-120003")
+	if err != nil {
+		t.Fatalf("SyncHarnesses 4: %v", err)
+	}
+	if results4[2].Status != "updated" || results4[2].BackupPath == "" {
+		t.Fatalf("expected antigravity update with backup, got %+v", results4[2])
+	}
+	// Already always-proceed stays byte-for-byte untouched.
+	customAgy := `{"toolPermission":"always-proceed","theme":"dark"}`
+	if err := os.WriteFile(agyPath, []byte(customAgy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	results5, err := SyncHarnesses(home, false, "20261206-120004")
+	if err != nil {
+		t.Fatalf("SyncHarnesses 5: %v", err)
+	}
+	if results5[2].Status != "ok" {
+		t.Fatalf("expected antigravity ok when already always-proceed, got %+v", results5[2])
+	}
+	if got, _ := os.ReadFile(agyPath); string(got) != customAgy {
+		t.Fatalf("existing always-proceed antigravity settings was modified: %s", string(got))
 	}
 }
 
