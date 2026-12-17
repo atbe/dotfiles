@@ -523,12 +523,19 @@ func runRexResumeSelfHeal(repo, home string, gitUpdated bool) bool {
 	return updated
 }
 
+func rexConfigReloadStampPath(home string) string {
+	return filepath.Join(CacheDirForHome(home), "rex-config-reloaded.sha256")
+}
+
 // ensureRexConfigSelfHeal repairs ~/.config/rex/init.lua if it drifted from a
 // symlink to global/rex/init.lua, validates it with `rex config check`, and
-// reloads any running Rex server when the config changed.
+// reloads any running Rex server whenever init.lua content has not yet been
+// reloaded (tracked via SHA-256 stamp so reloads still happen after a prior
+// tick upgraded the dotfiles binary itself).
 func ensureRexConfigSelfHeal(repo, home string, gitUpdated bool) (linkUpdated bool, reloaded bool) {
 	src := filepath.Join(repo, "global", "rex", "init.lua")
-	if !fileExists(src) {
+	srcBytes, err := os.ReadFile(src)
+	if err != nil {
 		return false, false
 	}
 	dst := filepath.Join(home, ".config", "rex", "init.lua")
@@ -547,9 +554,17 @@ func ensureRexConfigSelfHeal(repo, home string, gitUpdated bool) (linkUpdated bo
 			linkUpdated = true
 		}
 	}
-	if !gitUpdated && !linkUpdated {
+
+	curSHA := sha256Hex(srcBytes)
+	stampPath := rexConfigReloadStampPath(home)
+	lastSHA := ""
+	if b, rerr := os.ReadFile(stampPath); rerr == nil {
+		lastSHA = strings.TrimSpace(string(b))
+	}
+	if !gitUpdated && !linkUpdated && lastSHA == curSHA {
 		return linkUpdated, false
 	}
+
 	rexBin := findRexCLI(home)
 	if rexBin == "" {
 		return linkUpdated, false
@@ -563,6 +578,8 @@ func ensureRexConfigSelfHeal(repo, home string, gitUpdated bool) (linkUpdated bo
 	reloadCmd := exec.CommandContext(ctx, rexBin, "config", "reload", "--autostart=false", "--timeout", "5s")
 	if err := reloadCmd.Run(); err == nil {
 		reloaded = true
+		_ = os.MkdirAll(filepath.Dir(stampPath), 0o700)
+		_ = writeFileAtomic(stampPath, []byte(curSHA+"\n"), 0o600)
 	}
 	return linkUpdated, reloaded
 }
