@@ -62,10 +62,12 @@ type SyncResult struct {
 	WorktrunkInstalled   bool   `json:"worktrunk_installed,omitempty"`
 	WtPluginsInstalled   int    `json:"wt_plugins_installed,omitempty"`
 	SubhopInstalled      bool   `json:"subhop_installed,omitempty"`
-	AgentGuardUpdated    bool   `json:"agent_guard_updated,omitempty"`
-	DotfilesUpdated      bool   `json:"dotfiles_updated,omitempty"`
-	RexLinkUpdated       bool   `json:"rex_link_updated,omitempty"`
-	LegacyAgyFleetCleaned bool  `json:"legacy_agy_fleet_cleaned,omitempty"`
+	AgentGuardUpdated     bool   `json:"agent_guard_updated,omitempty"`
+	DotfilesUpdated       bool   `json:"dotfiles_updated,omitempty"`
+	RexLinkUpdated        bool   `json:"rex_link_updated,omitempty"`
+	RexResumeUpdated      bool   `json:"rex_resume_updated,omitempty"`
+	RexConfigReloaded     bool   `json:"rex_config_reloaded,omitempty"`
+	LegacyAgyFleetCleaned bool   `json:"legacy_agy_fleet_cleaned,omitempty"`
 	HarnessesChanged     int    `json:"harnesses_changed,omitempty"`
 	PonytailPatched      int    `json:"ponytail_patched,omitempty"`
 	Warning              string `json:"warning,omitempty"`
@@ -271,18 +273,7 @@ func RunSync(opts SyncOptions) (SyncResult, error) {
 		res.UpToDate = true
 		res.ManifestSHA256 = state.ManifestSHA256
 		if !opts.DryRun {
-			res.SymlinksUpdated = ensureAgentLinksQuiet(opts.Repo, home, profile)
-			res.WorkspacesHealed = ensureWorkspaceLinksQuiet(opts.Repo, home)
-			if !opts.NoHarnesses {
-				res.WorktrunkInstalled, res.WtPluginsInstalled = runWorktrunkSelfHeal(opts.Repo, home)
-				res.SubhopInstalled = runSubhopSelfHeal(home)
-				res.AgentGuardUpdated = runAgentGuardSelfHeal(opts.Repo, home, res.GitUpdated)
-				res.DotfilesUpdated = runDotfilesSelfHeal(opts.Repo, home, res.GitUpdated)
-				res.RexLinkUpdated = runRexLinkSelfHeal(opts.Repo, home, res.GitUpdated)
-				res.LegacyAgyFleetCleaned = cleanupLegacyAgyFleetWithRunner(home, nil)
-				res.HarnessesChanged = runHarnessesSelfHeal(home)
-				res.PonytailPatched = runPonytailSelfHeal(home)
-			}
+			runSyncPostActions(opts, home, profile, &res)
 		}
 		return res, nil
 	}
@@ -319,18 +310,7 @@ func RunSync(opts SyncOptions) (SyncResult, error) {
 						SyncedAt:       time.Now().UTC().Format(time.RFC3339),
 						Source:         res.BundleSource,
 					})
-					res.SymlinksUpdated = ensureAgentLinksQuiet(opts.Repo, home, profile)
-					res.WorkspacesHealed = ensureWorkspaceLinksQuiet(opts.Repo, home)
-					if !opts.NoHarnesses {
-						res.WorktrunkInstalled, res.WtPluginsInstalled = runWorktrunkSelfHeal(opts.Repo, home)
-						res.SubhopInstalled = runSubhopSelfHeal(home)
-						res.AgentGuardUpdated = runAgentGuardSelfHeal(opts.Repo, home, res.GitUpdated)
-						res.DotfilesUpdated = runDotfilesSelfHeal(opts.Repo, home, res.GitUpdated)
-						res.RexLinkUpdated = runRexLinkSelfHeal(opts.Repo, home, res.GitUpdated)
-						res.LegacyAgyFleetCleaned = cleanupLegacyAgyFleetWithRunner(home, nil)
-						res.HarnessesChanged = runHarnessesSelfHeal(home)
-						res.PonytailPatched = runPonytailSelfHeal(home)
-					}
+					runSyncPostActions(opts, home, profile, &res)
 				}
 				return res, nil
 			}
@@ -363,8 +343,6 @@ func RunSync(opts SyncOptions) (SyncResult, error) {
 
 	res.Decrypted = true
 	res.ManifestSHA256 = verifiedManifest
-	res.SymlinksUpdated = ensureAgentLinksQuiet(opts.Repo, home, profile)
-	res.WorkspacesHealed = ensureWorkspaceLinksQuiet(opts.Repo, home)
 
 	if err := SaveSyncState(home, SyncState{
 		Profile:        profile,
@@ -377,18 +355,30 @@ func RunSync(opts SyncOptions) (SyncResult, error) {
 		return res, fmt.Errorf("save sync state: %w", err)
 	}
 
+	runSyncPostActions(opts, home, profile, &res)
+
+	return res, nil
+}
+
+func runSyncPostActions(opts SyncOptions, home, profile string, res *SyncResult) {
+	res.SymlinksUpdated = ensureAgentLinksQuiet(opts.Repo, home, profile)
+	res.WorkspacesHealed = ensureWorkspaceLinksQuiet(opts.Repo, home)
 	if !opts.NoHarnesses {
 		res.WorktrunkInstalled, res.WtPluginsInstalled = runWorktrunkSelfHeal(opts.Repo, home)
 		res.SubhopInstalled = runSubhopSelfHeal(home)
 		res.AgentGuardUpdated = runAgentGuardSelfHeal(opts.Repo, home, res.GitUpdated)
 		res.DotfilesUpdated = runDotfilesSelfHeal(opts.Repo, home, res.GitUpdated)
 		res.RexLinkUpdated = runRexLinkSelfHeal(opts.Repo, home, res.GitUpdated)
+		res.RexResumeUpdated = runRexResumeSelfHeal(opts.Repo, home, res.GitUpdated)
+		var rexLinkHealed bool
+		rexLinkHealed, res.RexConfigReloaded = ensureRexConfigSelfHeal(opts.Repo, home, res.GitUpdated)
+		if rexLinkHealed {
+			res.SymlinksUpdated++
+		}
 		res.LegacyAgyFleetCleaned = cleanupLegacyAgyFleetWithRunner(home, nil)
 		res.HarnessesChanged = runHarnessesSelfHeal(home)
 		res.PonytailPatched = runPonytailSelfHeal(home)
 	}
-
-	return res, nil
 }
 
 func ensureAgentLinksQuiet(repo, home, profile string) int {
@@ -519,6 +509,62 @@ func runRexLinkSelfHeal(repo, home string, gitUpdated bool) bool {
 		updated = true
 	}
 	return updated
+}
+
+func runRexResumeSelfHeal(repo, home string, gitUpdated bool) bool {
+	updated := false
+	bin := filepath.Join(home, ".local", "bin", "rex-resume")
+	resumeDir := filepath.Join(repo, "rex-resume")
+	if (gitUpdated || !fileExists(bin) || dotfilesBinStale(resumeDir, bin)) && fileExists(filepath.Join(resumeDir, "go.mod")) {
+		if err := buildRexResumeBinaries(repo, home); err == nil {
+			updated = true
+		}
+	}
+	return updated
+}
+
+// ensureRexConfigSelfHeal repairs ~/.config/rex/init.lua if it drifted from a
+// symlink to global/rex/init.lua, validates it with `rex config check`, and
+// reloads any running Rex server when the config changed.
+func ensureRexConfigSelfHeal(repo, home string, gitUpdated bool) (linkUpdated bool, reloaded bool) {
+	src := filepath.Join(repo, "global", "rex", "init.lua")
+	if !fileExists(src) {
+		return false, false
+	}
+	dst := filepath.Join(home, ".config", "rex", "init.lua")
+	if !isSameLink(src, dst) {
+		if _, err := os.Lstat(dst); err == nil {
+			backupPath := filepath.Join(defaultBackupDir(home), ".config", "rex", "init.lua")
+			_ = os.MkdirAll(filepath.Dir(backupPath), 0o755)
+			if err := os.Rename(dst, backupPath); err != nil {
+				return false, false
+			}
+		}
+		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+			return false, false
+		}
+		if err := os.Symlink(src, dst); err == nil {
+			linkUpdated = true
+		}
+	}
+	if !gitUpdated && !linkUpdated {
+		return linkUpdated, false
+	}
+	rexBin := findRexCLI(home)
+	if rexBin == "" {
+		return linkUpdated, false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	checkCmd := exec.CommandContext(ctx, rexBin, "config", "check", dst)
+	if err := checkCmd.Run(); err != nil {
+		return linkUpdated, false
+	}
+	reloadCmd := exec.CommandContext(ctx, rexBin, "config", "reload", "--autostart=false", "--timeout", "5s")
+	if err := reloadCmd.Run(); err == nil {
+		reloaded = true
+	}
+	return linkUpdated, reloaded
 }
 
 func dotfilesBinStale(cliDir, binPath string) bool {

@@ -376,32 +376,33 @@ func installAgentGuardHooks(home string, dryRun bool, col colors) {
 	}
 }
 
-func buildRexResume(repo, home string, dryRun bool, col colors) {
+func buildRexResumeBinaries(repo, home string) error {
 	resumeDir := filepath.Join(repo, "rex-resume")
 	if !fileExists(filepath.Join(resumeDir, "go.mod")) {
-		return
+		return fmt.Errorf("rex-resume/go.mod not found")
 	}
-	goBin, err := exec.LookPath("go")
-	if err != nil {
-		fmt.Printf("%s(rex-resume not built: no go)%s\n", col.skip, col.reset)
-		return
+	toolPath := augmentedToolPath(home)
+	goBin := findExecutableInPath("go", toolPath)
+	if goBin == "" {
+		return fmt.Errorf("no go binary in PATH")
 	}
 	binDir := filepath.Join(home, ".local", "bin")
-	if dryRun {
-		fmt.Printf("%s plan build rex-resume -> %s%s\n", col.ok, binDir, col.reset)
-		return
-	}
 	if err := os.MkdirAll(binDir, 0o755); err != nil {
-		fmt.Printf("%s(rex-resume build failed: %v)%s\n", col.warn, err, col.reset)
-		return
+		return err
 	}
-	nativeBin := filepath.Join(binDir, "rex-resume")
-	_ = os.Remove(nativeBin)
 
-	build := func(goos, goarch, outPath string) error {
-		cmd := exec.Command(goBin, "build", "-ldflags=-s -w", "-o", outPath, ".")
+	buildAtomic := func(goos, goarch, outPath string) error {
+		tmpFile, err := os.CreateTemp(binDir, ".tmp-rex-resume-*")
+		if err != nil {
+			return err
+		}
+		tmpPath := tmpFile.Name()
+		_ = tmpFile.Close()
+		defer os.Remove(tmpPath)
+
+		cmd := exec.Command(goBin, "build", "-ldflags=-s -w", "-o", tmpPath, ".")
 		cmd.Dir = resumeDir
-		env := append(os.Environ(), "CGO_ENABLED=0")
+		env := append(envWithHomeAndPath(home, toolPath), "CGO_ENABLED=0")
 		if goos != "" {
 			env = append(env, "GOOS="+goos)
 		}
@@ -412,19 +413,41 @@ func buildRexResume(repo, home string, dryRun bool, col colors) {
 		if out, err := cmd.CombinedOutput(); err != nil {
 			return fmt.Errorf("%v: %s", err, strings.TrimSpace(string(out)))
 		}
-		return nil
+		if err := os.Chmod(tmpPath, 0o755); err != nil {
+			return err
+		}
+		return os.Rename(tmpPath, outPath)
 	}
 
-	if err := build("", "", nativeBin); err != nil {
-		fmt.Printf("%s(rex-resume build failed: %v)%s\n", col.warn, err, col.reset)
-		return
+	if err := buildAtomic("", "", filepath.Join(binDir, "rex-resume")); err != nil {
+		return err
 	}
 	for _, arch := range []string{"amd64", "arm64"} {
 		outPath := filepath.Join(binDir, "rex-resume-linux-"+arch)
-		if err := build("linux", arch, outPath); err != nil {
-			fmt.Printf("%s(rex-resume linux/%s build failed: %v)%s\n", col.warn, arch, err, col.reset)
-			return
+		if err := buildAtomic("linux", arch, outPath); err != nil {
+			return fmt.Errorf("linux/%s: %w", arch, err)
 		}
+	}
+	return nil
+}
+
+func buildRexResume(repo, home string, dryRun bool, col colors) {
+	resumeDir := filepath.Join(repo, "rex-resume")
+	if !fileExists(filepath.Join(resumeDir, "go.mod")) {
+		return
+	}
+	if findExecutableInPath("go", augmentedToolPath(home)) == "" {
+		fmt.Printf("%s(rex-resume not built: no go)%s\n", col.skip, col.reset)
+		return
+	}
+	binDir := filepath.Join(home, ".local", "bin")
+	if dryRun {
+		fmt.Printf("%s plan build rex-resume -> %s%s\n", col.ok, binDir, col.reset)
+		return
+	}
+	if err := buildRexResumeBinaries(repo, home); err != nil {
+		fmt.Printf("%s(rex-resume build failed: %v)%s\n", col.warn, err, col.reset)
+		return
 	}
 	fmt.Printf("%s  built rex-resume (+ linux amd64/arm64)%s\n", col.ok, col.reset)
 }

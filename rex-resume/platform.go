@@ -280,8 +280,23 @@ func snapshotProcDarwin() procTable {
 
 // agyHeldConvs returns conversation UUIDs held by pid via presence/*.lock (or conversations/*.db fallback).
 func agyHeldConvs(pid int) []string {
+	locks, dbs := agyInspectFDs(pid)
+	if len(locks) > 0 {
+		return locks
+	}
+	return dbs
+}
+
+// agyPresenceLocksOnly returns ONLY active presence/*.lock UUIDs held by pid
+// (no conversations/*.db fallback). Used by live fork to ensure unambiguous ownership.
+func agyPresenceLocksOnly(pid int) []string {
+	locks, _ := agyInspectFDs(pid)
+	return locks
+}
+
+func agyInspectFDs(pid int) (locks []string, dbs []string) {
 	if pid <= 0 {
-		return nil
+		return nil, nil
 	}
 	var targets []string
 	if runtime.GOOS == "linux" {
@@ -301,27 +316,21 @@ func agyHeldConvs(pid int) []string {
 			}
 		}
 	}
-	seen := map[string]bool{}
-	var locks []string
-	var dbs []string
+	seenLock := map[string]bool{}
+	seenDB := map[string]bool{}
 	for _, t := range targets {
-		if m := agyLockRe.FindStringSubmatch(t); m != nil && !seen[m[1]] {
-			seen[m[1]] = true
+		if m := agyLockRe.FindStringSubmatch(t); m != nil && !seenLock[m[1]] {
+			seenLock[m[1]] = true
 			locks = append(locks, m[1])
 		}
-	}
-	if len(locks) > 0 {
-		sort.Strings(locks)
-		return locks
-	}
-	for _, t := range targets {
-		if m := agyDBRe.FindStringSubmatch(t); m != nil && !seen[m[1]] {
-			seen[m[1]] = true
+		if m := agyDBRe.FindStringSubmatch(t); m != nil && !seenDB[m[1]] {
+			seenDB[m[1]] = true
 			dbs = append(dbs, m[1])
 		}
 	}
+	sort.Strings(locks)
 	sort.Strings(dbs)
-	return dbs
+	return locks, dbs
 }
 
 func agyHolds(pid int, conv string) bool {

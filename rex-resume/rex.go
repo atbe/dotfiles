@@ -271,6 +271,115 @@ func (c *rexClient) sendLine(blockID, text string) error {
 	return err
 }
 
+func parseCreatedBlockID(raw []byte) (string, error) {
+	var resp struct {
+		BlockID  string   `json:"block_id"`
+		BlockIDs []string `json:"block_ids"`
+	}
+	if err := json.Unmarshal(bytes.TrimSpace(raw), &resp); err != nil {
+		return "", fmt.Errorf("parse created block json: %w (%s)", err, strings.TrimSpace(string(raw)))
+	}
+	if resp.BlockID != "" {
+		return resp.BlockID, nil
+	}
+	if len(resp.BlockIDs) > 0 && resp.BlockIDs[0] != "" {
+		return resp.BlockIDs[0], nil
+	}
+	return "", fmt.Errorf("no block_id in rex response: %s", strings.TrimSpace(string(raw)))
+}
+
+func (c *rexClient) createSplit(anchorBlockID, sessionID, direction, cwd, label string, focus bool) (string, error) {
+	if direction == "" {
+		direction = "right"
+	}
+	args := []string{"split", "--split=" + direction, "--json"}
+	if anchorBlockID != "" {
+		args = append(args, "-b", anchorBlockID)
+	}
+	if sessionID != "" {
+		args = append(args, "-s", sessionID)
+	}
+	if cwd != "" {
+		args = append(args, "--cwd", cwd)
+	}
+	if label != "" {
+		args = append(args, "--label", label)
+	}
+	if !focus {
+		args = append(args, "--focus=false")
+	}
+	raw, err := c.run(false, args...)
+	if err != nil {
+		return "", fmt.Errorf("rex split: %w", err)
+	}
+	return parseCreatedBlockID(raw)
+}
+
+func (c *rexClient) createWindow(sessionID, cwd, label string, focus bool) (string, error) {
+	args := []string{"window", "new", "--json"}
+	if sessionID != "" {
+		args = append(args, "-s", sessionID)
+	}
+	if cwd != "" {
+		args = append(args, "--cwd", cwd)
+	}
+	if !focus {
+		args = append(args, "--focus=false")
+	}
+	if label != "" {
+		args = append(args, label)
+	}
+	raw, err := c.run(false, args...)
+	if err != nil {
+		return "", fmt.Errorf("rex window new: %w", err)
+	}
+	return parseCreatedBlockID(raw)
+}
+
+func (c *rexClient) focusBlock(blockID, sessionID string) error {
+	args := []string{"block", "focus"}
+	if sessionID != "" {
+		args = append(args, "-s", sessionID)
+	}
+	if blockID != "" {
+		args = append(args, blockID)
+	}
+	_, err := c.run(false, args...)
+	return err
+}
+
+func (c *rexClient) renameBlock(blockID, sessionID, label string) error {
+	if blockID == "" || label == "" {
+		return nil
+	}
+	args := []string{"block", "rename"}
+	if sessionID != "" {
+		args = append(args, "-s", sessionID)
+	}
+	args = append(args, blockID, label)
+	_, err := c.run(false, args...)
+	return err
+}
+
+func (c *rexClient) findSessionForBlock(blockID string) string {
+	sessions, err := c.listSessions(false)
+	if err != nil {
+		return ""
+	}
+	for _, s := range sessions {
+		blocks, err := c.listBlocks(s.SessionID)
+		if err != nil {
+			continue
+		}
+		for _, b := range blocks {
+			if b.BlockID == blockID {
+				return s.SessionID
+			}
+		}
+	}
+	return ""
+}
+
 func isRexTerminalBlock(b rexBlock) bool {
 	if b.CreatorName == "com.superlogical.terminal" {
 		return true
