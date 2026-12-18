@@ -310,7 +310,8 @@ tasks:
     cmds:
       - |
         mkdir -p "$HOME/.local/bin"
-        (cd cli && CGO_ENABLED=0 go build -o "$HOME/.local/bin/dotfiles" .)
+        (cd cli && CGO_ENABLED=0 go build -o "$HOME/.local/bin/.dotfiles.tmp.$$" .)
+        mv -f "$HOME/.local/bin/.dotfiles.tmp.$$" "$HOME/.local/bin/dotfiles"
         rm -f "$HOME/.local/bin/agent-guard"
         (cd guardrails &&
           CGO_ENABLED=0 go build -ldflags="-s -w" -o "$HOME/.local/bin/agent-guard" . &&

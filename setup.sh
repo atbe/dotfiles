@@ -54,6 +54,8 @@ if $dry_run; then
 else
     bin_dir="$HOME/.local/bin"
     mkdir -p "$bin_dir"
-    (cd "$dotfiles_dir/cli" && CGO_ENABLED=0 go build -o "$bin_dir/dotfiles" .)
+    tmp_dotfiles="$bin_dir/.dotfiles.tmp.$$"
+    (cd "$dotfiles_dir/cli" && CGO_ENABLED=0 go build -o "$tmp_dotfiles" .)
+    mv -f "$tmp_dotfiles" "$bin_dir/dotfiles"
     exec "$bin_dir/dotfiles" setup --repo "$dotfiles_dir" "$@"
 fi

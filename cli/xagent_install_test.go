@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -87,5 +88,36 @@ func TestInstallXagentFromChecksumAndSkip(t *testing.T) {
 	}
 	if hits != prevHits {
 		t.Fatalf("expected 0 HTTP requests on skip, got %d", hits-prevHits)
+	}
+
+	// 4. Newer manually upgraded xagent must never be downgraded by setup.
+	binPath := filepath.Join(home, ".local", "bin", "xagent")
+	if err := os.WriteFile(binPath, []byte("#!/bin/sh\necho xagent v9.9.9\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	msg3, err := installXagentFrom(home, "linux", "arm64", srv.URL, goodSums, false)
+	if err != nil {
+		t.Fatalf("newer binary installXagentFrom failed: %v", err)
+	}
+	if !strings.Contains(msg3, "already installed (>= "+pinnedXagentVersion+")") {
+		t.Fatalf("expected newer version skip, got: %s", msg3)
+	}
+	if hits != prevHits {
+		t.Fatalf("expected 0 HTTP requests for newer binary, got %d", hits-prevHits)
+	}
+
+	// 5. Older installed xagent gets upgraded to pinned version.
+	if err := os.WriteFile(binPath, []byte("#!/bin/sh\necho xagent v0.1.0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	msg4, err := installXagentFrom(home, "linux", "arm64", srv.URL, goodSums, false)
+	if err != nil {
+		t.Fatalf("older binary upgrade failed: %v", err)
+	}
+	if !strings.Contains(msg4, "installed xagent "+pinnedXagentVersion) {
+		t.Fatalf("expected upgrade to pinned version, got: %s", msg4)
+	}
+	if hits != prevHits+1 {
+		t.Fatalf("expected 1 HTTP request for upgrade, got %d", hits-prevHits)
 	}
 }
