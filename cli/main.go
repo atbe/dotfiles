@@ -318,6 +318,33 @@ Flags:
 			run: cmdGHLogout,
 		},
 		{
+			name:  "gh-login",
+			args:  "[--org ORG] [--dry-run] [--include-local] [--allow-broad] [--hostname H] [--hosts H1,H2] [--json] [HOST...]",
+			short: "log in to gh across hosts using a verified org-scoped Fine-Grained PAT",
+			long: `Prompts once for a Fine-Grained GitHub PAT (hidden TTY prompt or stdin, never
+argv), verifies before touching any host that:
+  1. Token is a Fine-Grained PAT (github_pat_..., no classic OAuth scopes)
+  2. Token has ZERO access to personal private repositories
+  3. When --org (or $DOTFILES_GH_ORG / ~/.config/dotfiles/gh-org) is set, token
+     can access private repos in that org
+
+Then replaces existing gh sessions on each target host via stdin over SSH and
+sets git_protocol=https. Skips local host by default (pass --include-local to
+also update the current machine).
+
+Flags:
+      --org ORG        require private repo access in ORG (default: $DOTFILES_GH_ORG or ~/.config/dotfiles/gh-org)
+  -n, --dry-run        validate token and show target hosts without modifying any host
+      --include-local  also update gh login on the current machine
+      --allow-broad    skip Fine-Grained PAT / personal-repo isolation checks
+      --hostname H     GitHub hostname (default: github.com)
+      --hosts H1,H2    comma-separated host list override
+      --timeout SEC    per-host SSH timeout in seconds (default: 25)
+      --json           emit structured JSON report
+      --local          run on this machine only reading token from stdin (used over SSH)`,
+			run: cmdGHLogin,
+		},
+		{
 			name:  "hook-check",
 			args:  "",
 			short: "verify no unencrypted files under agents/ are staged for commit",

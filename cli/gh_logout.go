@@ -26,15 +26,41 @@ const (
 
 // GHAccount identifies a single logged-in GitHub CLI account (never stores tokens).
 type GHAccount struct {
-	Hostname string `json:"hostname"`
-	User     string `json:"user"`
+	Hostname  string `json:"hostname"`
+	User      string `json:"user"`
+	TokenKind string `json:"token_kind,omitempty"`
 }
 
 func (a GHAccount) String() string {
-	if a.User == "" {
-		return a.Hostname
+	base := a.Hostname
+	if a.User != "" {
+		base = a.Hostname + ":" + a.User
 	}
-	return a.Hostname + ":" + a.User
+	if a.TokenKind != "" {
+		return base + "[" + a.TokenKind + "]"
+	}
+	return base
+}
+
+// classifyGHTokenPrefix returns a non-secret token category from its prefix only.
+func classifyGHTokenPrefix(tok string) string {
+	tok = strings.Trim(strings.TrimSpace(tok), `"'`)
+	switch {
+	case tok == "":
+		return ""
+	case strings.HasPrefix(tok, "github_pat_"):
+		return "fine-grained"
+	case strings.HasPrefix(tok, "gho_"):
+		return "oauth"
+	case strings.HasPrefix(tok, "ghp_"):
+		return "classic-pat"
+	case strings.HasPrefix(tok, "ghu_"):
+		return "app-user"
+	case strings.HasPrefix(tok, "ghs_"):
+		return "app-install"
+	default:
+		return "other"
+	}
 }
 
 // GHSSHKeyAccess records a local private SSH key that GitHub still accepts.
@@ -133,6 +159,10 @@ func shellSingleQuote(s string) string {
 }
 
 func execSSHCommand(ctx context.Context, rawHost, remoteCmd string) ([]byte, error) {
+	return execSSHCommandWithStdin(ctx, rawHost, remoteCmd, nil)
+}
+
+func execSSHCommandWithStdin(ctx context.Context, rawHost, remoteCmd string, stdin []byte) ([]byte, error) {
 	t, err := parseSSHTarget(rawHost)
 	if err != nil {
 		return nil, err
@@ -142,14 +172,20 @@ func execSSHCommand(ctx context.Context, rawHost, remoteCmd string) ([]byte, err
 		"-o", "ConnectTimeout=8",
 		"-o", "StrictHostKeyChecking=accept-new",
 	}
+	var cmd *exec.Cmd
 	if t.Hop == "" {
 		args := append(baseArgs, t.Target, remoteCmd)
-		return exec.CommandContext(ctx, "ssh", args...).CombinedOutput()
+		cmd = exec.CommandContext(ctx, "ssh", args...)
+	} else {
+		inner := fmt.Sprintf("ssh -o BatchMode=yes -o ConnectTimeout=8 -o StrictHostKeyChecking=accept-new %s %s",
+			t.Target, shellSingleQuote(remoteCmd))
+		args := append(baseArgs, t.Hop, inner)
+		cmd = exec.CommandContext(ctx, "ssh", args...)
 	}
-	inner := fmt.Sprintf("ssh -o BatchMode=yes -o ConnectTimeout=8 -o StrictHostKeyChecking=accept-new %s %s",
-		t.Target, shellSingleQuote(remoteCmd))
-	args := append(baseArgs, t.Hop, inner)
-	return exec.CommandContext(ctx, "ssh", args...).CombinedOutput()
+	if len(stdin) > 0 {
+		cmd.Stdin = bytes.NewReader(stdin)
+	}
+	return cmd.CombinedOutput()
 }
 
 func isLocalHostEntry(entry, localHostname string) bool {
@@ -187,27 +223,32 @@ func selectLogoutTargets(hosts []string, explicit bool, mode string, includeLoca
 	return targets, skippedLocal, nil
 }
 
-// parseGHHostsYAML extracts (hostname, user) pairs from gh's hosts.yml without reading tokens.
+// parseGHHostsYAML extracts (hostname, user, tokenKind) from gh's hosts.yml without retaining tokens.
 func parseGHHostsYAML(raw string) []GHAccount {
-	var out []GHAccount
-	seen := map[GHAccount]bool{}
-	add := func(host, user string) {
+	type key struct{ host, user string }
+	order := []key{}
+	kinds := map[key]string{}
+	hostFallbackKind := map[string]string{}
+	hostHadUser := map[string]bool{}
+
+	add := func(host, user, kind string) {
 		host = strings.Trim(strings.TrimSpace(host), `"'`)
 		user = strings.Trim(strings.TrimSpace(user), `"'`)
 		if host == "" {
 			return
 		}
-		acc := GHAccount{Hostname: host, User: user}
-		if !seen[acc] {
-			seen[acc] = true
-			out = append(out, acc)
+		k := key{host: host, user: user}
+		if _, exists := kinds[k]; !exists {
+			order = append(order, k)
+			kinds[k] = kind
+		} else if kinds[k] == "" && kind != "" {
+			kinds[k] = kind
 		}
 	}
 
-	var curHost string
+	var curHost, curUser string
 	inUsers := false
 	usersIndent := -1
-	hostHadUser := map[string]bool{}
 
 	for _, line := range strings.Split(raw, "\n") {
 		trimmed := strings.TrimSpace(line)
@@ -217,6 +258,7 @@ func parseGHHostsYAML(raw string) []GHAccount {
 		indent := len(line) - len(strings.TrimLeft(line, " "))
 		if indent == 0 && strings.HasSuffix(trimmed, ":") {
 			curHost = strings.TrimSuffix(trimmed, ":")
+			curUser = ""
 			inUsers = false
 			usersIndent = -1
 			continue
@@ -227,46 +269,63 @@ func parseGHHostsYAML(raw string) []GHAccount {
 		if inUsers && indent <= usersIndent {
 			inUsers = false
 			usersIndent = -1
+			curUser = ""
 		}
 		if !inUsers && trimmed == "users:" {
 			inUsers = true
 			usersIndent = indent
+			curUser = ""
 			continue
 		}
-		if inUsers && strings.HasSuffix(trimmed, ":") {
-			// Direct child of users: (one indent level deeper than users:).
-			if indent == usersIndent+2 || indent == usersIndent+4 {
-				u := strings.TrimSuffix(trimmed, ":")
-				if u != "" && u != "oauth_token" {
-					add(curHost, u)
-					hostHadUser[curHost] = true
-				}
+		if inUsers && strings.HasSuffix(trimmed, ":") && (indent == usersIndent+2 || indent == usersIndent+4) {
+			u := strings.TrimSuffix(trimmed, ":")
+			if u != "" && u != "oauth_token" {
+				curUser = u
+				add(curHost, u, "")
+				hostHadUser[curHost] = true
+			}
+			continue
+		}
+		if strings.HasPrefix(trimmed, "oauth_token:") {
+			kind := classifyGHTokenPrefix(strings.TrimPrefix(trimmed, "oauth_token:"))
+			if inUsers && curUser != "" {
+				add(curHost, curUser, kind)
+			} else if kind != "" {
+				hostFallbackKind[curHost] = kind
 			}
 			continue
 		}
 		if !inUsers && strings.HasPrefix(trimmed, "user:") {
 			u := strings.TrimSpace(strings.TrimPrefix(trimmed, "user:"))
 			if u != "" {
-				add(curHost, u)
+				add(curHost, u, "")
 				hostHadUser[curHost] = true
 			}
 		}
 	}
-	if curHost != "" && !hostHadUser[curHost] {
-		// Host block exists without explicit user field (still logged in).
-		for _, line := range strings.Split(raw, "\n") {
-			trimmed := strings.TrimSpace(line)
-			if trimmed == "" || strings.HasPrefix(trimmed, "#") {
-				continue
-			}
-			indent := len(line) - len(strings.TrimLeft(line, " "))
-			if indent == 0 && strings.HasSuffix(trimmed, ":") {
-				h := strings.TrimSuffix(trimmed, ":")
-				if !hostHadUser[h] {
-					add(h, "")
-				}
+
+	// Ensure host blocks without explicit user fields are still represented.
+	for _, line := range strings.Split(raw, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		indent := len(line) - len(strings.TrimLeft(line, " "))
+		if indent == 0 && strings.HasSuffix(trimmed, ":") {
+			h := strings.TrimSuffix(trimmed, ":")
+			if !hostHadUser[h] {
+				add(h, "", hostFallbackKind[h])
 			}
 		}
+	}
+
+	out := make([]GHAccount, 0, len(order))
+	for _, k := range order {
+		tk := kinds[k]
+		if tk == "" {
+			tk = hostFallbackKind[k.host]
+		}
+		out = append(out, GHAccount{Hostname: k.host, User: k.user, TokenKind: tk})
 	}
 	return out
 }
@@ -290,7 +349,8 @@ func parseGHAuthStatus(raw string) []GHAccount {
 }
 
 func mergeAccounts(lists ...[]GHAccount) []GHAccount {
-	seen := map[GHAccount]bool{}
+	type key struct{ host, user string }
+	byKey := map[key]GHAccount{}
 	hasNamedForHost := map[string]bool{}
 	for _, list := range lists {
 		for _, a := range list {
@@ -302,7 +362,6 @@ func mergeAccounts(lists ...[]GHAccount) []GHAccount {
 			}
 		}
 	}
-	var out []GHAccount
 	for _, list := range lists {
 		for _, a := range list {
 			if a.Hostname == "" {
@@ -311,11 +370,19 @@ func mergeAccounts(lists ...[]GHAccount) []GHAccount {
 			if a.User == "" && hasNamedForHost[a.Hostname] {
 				continue
 			}
-			if !seen[a] {
-				seen[a] = true
-				out = append(out, a)
+			k := key{host: a.Hostname, user: a.User}
+			prev, exists := byKey[k]
+			if !exists {
+				byKey[k] = a
+			} else if prev.TokenKind == "" && a.TokenKind != "" {
+				prev.TokenKind = a.TokenKind
+				byKey[k] = prev
 			}
 		}
+	}
+	out := make([]GHAccount, 0, len(byKey))
+	for _, a := range byKey {
+		out = append(out, a)
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].Hostname != out[j].Hostname {

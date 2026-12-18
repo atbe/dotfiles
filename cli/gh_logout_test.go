@@ -61,9 +61,9 @@ ghe.example.com:
 `
 	got := mergeAccounts(parseGHHostsYAML(raw))
 	want := []GHAccount{
-		{Hostname: "ghe.example.com", User: "carol"},
-		{Hostname: "github.com", User: "alice"},
-		{Hostname: "github.com", User: "bob"},
+		{Hostname: "ghe.example.com", User: "carol", TokenKind: "oauth"},
+		{Hostname: "github.com", User: "alice", TokenKind: "oauth"},
+		{Hostname: "github.com", User: "bob", TokenKind: "oauth"},
 	}
 	if len(got) != len(want) {
 		t.Fatalf("got %+v, want %+v", got, want)
