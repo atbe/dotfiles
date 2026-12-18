@@ -839,15 +839,19 @@ func InstallSyncDaemon(home, repo, interval string, dryRun bool) (string, error)
 			return "", err
 		}
 		plistBody := renderLaunchdPlist(binPath, repo, home, int(dur.Seconds()))
-		existingBody, _ := os.ReadFile(plistPath)
-		plistChanged := string(existingBody) != plistBody
-		if err := writeFileAtomic(plistPath, []byte(plistBody), 0o644); err != nil {
-			return "", err
+		existingBody, readErr := os.ReadFile(plistPath)
+		plistChanged := readErr != nil || string(existingBody) != plistBody
+		if plistChanged {
+			if err := writeFileAtomic(plistPath, []byte(plistBody), 0o644); err != nil {
+				return "", err
+			}
 		}
 		domain := "gui/" + strconv.Itoa(os.Getuid())
 		serviceTarget := domain + "/" + syncLaunchLabel
-		alreadyLoaded := exec.Command("launchctl", "print", serviceTarget).Run() == nil
-		if alreadyLoaded && !plistChanged {
+		printOut, printErr := exec.Command("launchctl", "print", serviceTarget).CombinedOutput()
+		alreadyLoaded := printErr == nil
+		healthy := alreadyLoaded && launchdPrintHealthy(string(printOut))
+		if alreadyLoaded && !plistChanged && healthy {
 			if out, err := exec.Command("launchctl", "kickstart", "-k", serviceTarget).CombinedOutput(); err == nil {
 				return fmt.Sprintf("installed & reloaded (%s, interval=%s)", syncLaunchLabel, interval), nil
 			} else {
@@ -947,9 +951,23 @@ func QuerySyncDaemonStatus(home string) SyncDaemonStatus {
 		st.Installed = fileExists(plistPath)
 		st.Enabled = st.Installed
 		uid := strconv.Itoa(os.Getuid())
-		if err := exec.Command("launchctl", "print", "gui/"+uid+"/"+syncLaunchLabel).Run(); err == nil {
-			st.Active = true
+		if out, err := exec.Command("launchctl", "print", "gui/"+uid+"/"+syncLaunchLabel).CombinedOutput(); err == nil {
+			st.Active = launchdPrintHealthy(string(out))
 		}
 	}
 	return st
+}
+
+// launchdPrintHealthy reports whether `launchctl print` output for a macOS
+// LaunchAgent indicates a healthy service rather than a BTM/LWCR spawn failure
+// (e.g., `job state = spawn failed` or `last exit code = 78: EX_CONFIG`).
+func launchdPrintHealthy(out string) bool {
+	lower := strings.ToLower(out)
+	if strings.Contains(lower, "job state = spawn failed") {
+		return false
+	}
+	if strings.Contains(lower, "last exit code = 78:") || strings.Contains(lower, "ex_config") {
+		return false
+	}
+	return true
 }

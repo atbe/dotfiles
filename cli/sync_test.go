@@ -628,3 +628,42 @@ func TestRunSyncFastPathHealsAntigravityToolPermission(t *testing.T) {
 		t.Fatalf("expected idempotent HarnessesChanged=0, got %+v", res2)
 	}
 }
+
+func TestLaunchdPrintHealthy(t *testing.T) {
+	cases := []struct {
+		name string
+		out  string
+		want bool
+	}{
+		{
+			name: "healthy exited",
+			out:  "state = not running\nruns = 12\nlast exit code = 0\njob state = exited\n",
+			want: true,
+		},
+		{
+			name: "healthy running",
+			out:  "state = running\nruns = 2\nlast exit code = 0\njob state = running\n",
+			want: true,
+		},
+		{
+			name: "spawn failed BTM LWCR drift",
+			out:  "state = not running\nruns = 40\nlast exit code = 78: EX_CONFIG\njob state = spawn failed\n",
+			want: false,
+		},
+		{
+			name: "spawn failed without exit code line",
+			out:  "job state = spawn failed\n",
+			want: false,
+		},
+		{
+			name: "ex_config exit code",
+			out:  "last exit code = 78: EX_CONFIG\n",
+			want: false,
+		},
+	}
+	for _, tc := range cases {
+		if got := launchdPrintHealthy(tc.out); got != tc.want {
+			t.Errorf("%s: launchdPrintHealthy() = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
