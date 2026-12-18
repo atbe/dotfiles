@@ -183,25 +183,23 @@ func collectRemoteParity(host string) ParityHostReport {
 	ctx, cancel := context.WithTimeout(context.Background(), parityHostTimeout)
 	defer cancel()
 	remoteCmd := `if [ -x "$HOME/.local/bin/dotfiles" ]; then "$HOME/.local/bin/dotfiles" parity --local; else dotfiles parity --local; fi`
-	cmd := exec.CommandContext(ctx, "ssh",
-		"-o", "BatchMode=yes",
-		"-o", "ConnectTimeout=8",
-		"-o", "StrictHostKeyChecking=accept-new",
-		host, remoteCmd,
-	)
-	out, err := cmd.CombinedOutput()
+	out, err := execSSHCommand(ctx, host, remoteCmd)
+	label := host
+	if t, perr := parseSSHTarget(host); perr == nil && t.Label != "" {
+		label = t.Label
+	}
 	if err != nil {
 		msg := strings.TrimSpace(string(out))
 		if msg == "" {
 			msg = err.Error()
 		}
-		return ParityHostReport{Host: host, Error: msg}
+		return ParityHostReport{Host: label, Error: msg}
 	}
 	var rep ParityHostReport
 	if err := json.Unmarshal(out, &rep); err != nil {
-		return ParityHostReport{Host: host, Error: fmt.Sprintf("invalid parity json: %v", err)}
+		return ParityHostReport{Host: label, Error: fmt.Sprintf("invalid parity json: %v", err)}
 	}
-	rep.Host = host
+	rep.Host = label
 	return rep
 }
 

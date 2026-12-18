@@ -294,6 +294,30 @@ Flags:
 			run: cmdParity,
 		},
 		{
+			name:  "gh-logout",
+			args:  "[--status] [--dry-run] [--include-local] [--hostname H] [--hosts H1,H2] [--json] [HOST...]",
+			short: "log out of gh across remote hosts and audit GitHub SSH key access",
+			long: `Fans out in parallel across configured remote hosts (explicit args, --hosts,
+$DOTFILES_HOSTS, or ~/.config/dotfiles/hosts; supports optional hop->target
+entries) to log out of GitHub CLI (gh) and verify no GitHub credentials linger.
+
+By default, skips the local machine when reading from ~/.config/dotfiles/hosts
+so running from a laptop only logs out remote servers (pass --include-local to
+also log out the current host).
+
+Flags:
+      --status         read-only audit of gh auth and GitHub SSH key access
+  -n, --dry-run        show which gh accounts would be logged out without changing state
+      --include-local  also log out the current machine (in addition to remote hosts)
+      --hostname H     GitHub hostname to log out (default: all)
+      --hosts H1,H2    comma-separated host list override
+      --no-ssh-check   skip probing GitHub SSH key auth
+      --timeout SEC    per-host SSH timeout in seconds (default: 25)
+      --json           emit structured JSON report
+      --local          run on this machine only and emit single-host JSON (used over SSH)`,
+			run: cmdGHLogout,
+		},
+		{
 			name:  "hook-check",
 			args:  "",
 			short: "verify no unencrypted files under agents/ are staged for commit",

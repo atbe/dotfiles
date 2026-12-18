@@ -87,7 +87,7 @@ func findExecutableInPath(name, pathList string) string {
 func envWithHomeAndPath(home, toolPath string) []string {
 	var out []string
 	for _, kv := range os.Environ() {
-		if strings.HasPrefix(kv, "HOME=") || strings.HasPrefix(kv, "PATH=") {
+		if strings.HasPrefix(kv, "HOME=") || strings.HasPrefix(kv, "PATH=") || strings.HasPrefix(kv, "GOROOT=") {
 			continue
 		}
 		out = append(out, kv)
