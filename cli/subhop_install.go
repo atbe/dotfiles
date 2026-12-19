@@ -17,15 +17,15 @@ import (
 )
 
 const (
-	pinnedSubhopVersion  = "v0.9.2"
+	pinnedSubhopVersion  = "v0.10.5"
 	subhopReleaseBaseURL = "https://github.com/atbe/subhop/releases/download"
 )
 
 var pinnedSubhopChecksums = map[string]string{
-	"darwin/amd64": "eda7d8563577f7ba755aab97ef0174ef712e46084817ef824521588fc9c5df2e",
-	"darwin/arm64": "c655bb207194d4f8b061add823e35f102cf7a73c2f63a9260cb5710a4a7ce1a6",
-	"linux/amd64":  "0fb1724aa7e98eb5fc9c1c1af185ba3a51a75651560600623976e254d316557b",
-	"linux/arm64":  "89b2210888d466a24f74194a92f42272830915385e952d63efb5eb62970f046d",
+	"darwin/amd64": "d324e07e0a6eed4350e68c83d671763596c02ca8fcf3c2bca21242fee1c3f3af",
+	"darwin/arm64": "71d0a48aa9cd4c36da74d51074828872a0f2d3541238dc3705d47cf25577e7be",
+	"linux/amd64":  "a63674b011c1f0a079af993237708b4f37d77761682dc11a147da262421431c0",
+	"linux/arm64":  "bea38719a2ff6d0a6e86ea85ac27148354eaa71c72e3131a53972b247e525f86",
 }
 
 func installSubhop(home string, dryRun bool, col colors) {
