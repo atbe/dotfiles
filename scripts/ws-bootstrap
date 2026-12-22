@@ -444,12 +444,33 @@ def filter_gitignored(dst_root: Path, rel_paths: list[Path]) -> set[Path]:
         capture_output=True,
         check=False,
     )
-    if res.returncode not in (0, 1):
-        return set()
-    ignored: set[Path] = set()
-    for raw in res.stdout.split(b"\0"):
-        if raw:
-            ignored.add(Path(raw.decode("utf-8", errors="surrogateescape")))
+    if res.returncode in (0, 1):
+        ignored: set[Path] = set()
+        for raw in res.stdout.split(b"\0"):
+            if raw:
+                ignored.add(Path(raw.decode("utf-8", errors="surrogateescape")))
+        return ignored
+
+    # Batch check-ignore failed (e.g., an uninitialized submodule path caused exit 128).
+    # Fall back to per-path queries so one bad path never drops valid root env files.
+    err_msg = res.stderr.decode("utf-8", errors="replace").strip()
+    print(
+        f"ws-bootstrap: batch git check-ignore exited {res.returncode} ({err_msg}); "
+        f"falling back to per-path check for {len(rel_paths)} env candidates",
+        file=sys.stderr,
+    )
+    ignored = set()
+    for rel in rel_paths:
+        single = subprocess.run(
+            ["git", "-C", str(dst_root), "check-ignore", "-z", "--stdin"],
+            input=(rel.as_posix() + "\0").encode("utf-8"),
+            capture_output=True,
+            check=False,
+        )
+        if single.returncode == 0:
+            for raw in single.stdout.split(b"\0"):
+                if raw:
+                    ignored.add(Path(raw.decode("utf-8", errors="surrogateescape")))
     return ignored
 
 
@@ -491,7 +512,19 @@ def copy_env_files(src_root: Path, dst_root: Path) -> int:
         if depth >= MAX_ENV_DEPTH:
             dirnames[:] = []
         else:
-            dirnames[:] = [d for d in dirnames if not should_skip_dir(d)]
+            kept_dirs: list[str] = []
+            for d in dirnames:
+                if should_skip_dir(d):
+                    continue
+                sub = Path(dirpath) / d
+                if sub.is_symlink():
+                    continue
+                # Skip nested git repositories / submodules: passing paths inside a
+                # submodule to `git check-ignore` causes exit 128 on the batch.
+                if (sub / ".git").exists():
+                    continue
+                kept_dirs.append(d)
+            dirnames[:] = kept_dirs
 
         for fname in filenames:
             if fname not in ENV_FILENAMES:

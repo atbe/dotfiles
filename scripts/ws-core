@@ -378,7 +378,12 @@ def count_dirty_files(wt_path: Path) -> int:
     return sum(1 for line in res.stdout.splitlines() if line.strip())
 
 
-def list_repo_worktrees(repo: RepoInfo, include_dirty: bool = True) -> tuple[list[WorktreeEntry], int]:
+def list_repo_worktrees(
+    repo: RepoInfo,
+    include_dirty: bool = True,
+    *,
+    strict: bool = False,
+) -> tuple[list[WorktreeEntry], int]:
     """Return (live_worktrees, prunable_count) for a repo."""
     res = subprocess.run(
         ["git", "-C", str(repo.path), "worktree", "list", "--porcelain"],
@@ -387,6 +392,9 @@ def list_repo_worktrees(repo: RepoInfo, include_dirty: bool = True) -> tuple[lis
         check=False,
     )
     if res.returncode != 0:
+        if strict:
+            err = res.stderr.strip() or f"exit {res.returncode}"
+            raise RuntimeError(f"git worktree list failed for {repo.path}: {err}")
         return ([], 0)
 
     raw = parse_worktree_porcelain(res.stdout, repo.name, repo.path)
@@ -441,6 +449,10 @@ def find_orphan_wt_dirs(repo: RepoInfo, live_entries: Sequence[WorktreeEntry]) -
         except OSError:
             continue
         if resolved in registered:
+            continue
+        # Never treat an ancestor directory of a registered worktree as an orphan
+        # (e.g. `<repo>.wt/team` when `<repo>.wt/team/feature` is registered).
+        if any(resolved in reg.parents for reg in registered):
             continue
         # Only treat as orphan if it does not even have a .git pointer (e.g. leftover
         # node_modules recreated by a background install, or an aborted checkout).
@@ -730,7 +742,7 @@ def enforce_creation_guards(repo: RepoInfo, force_cap: bool) -> None:
     max_wt = int(os.environ.get("WS_MAX_WORKTREES", str(DEFAULT_MAX_WORKTREES)))
 
     if not force_cap and max_wt > 0:
-        live, _ = list_repo_worktrees(repo, include_dirty=False)
+        live, _ = list_repo_worktrees(repo, include_dirty=False, strict=True)
         linked_count = sum(1 for e in live if not e.is_main)
         if linked_count >= max_wt:
             raise RuntimeError(
@@ -1534,8 +1546,69 @@ def worktree_checked_out_branch(wt_path: Path, fallback: str) -> str:
     return fallback
 
 
+def _is_linked_worktree_hijack(repo_path: Path, cand: Path) -> bool:
+    """Return True if core.worktree target `cand` is a linked-worktree hijack or dangling."""
+    repo_resolved = repo_path.resolve()
+    git_dir = (repo_path / ".git").resolve()
+    wt_admin = git_dir / "worktrees"
+
+    try:
+        cand_resolved = cand.resolve()
+    except OSError:
+        return True
+
+    # 1. Target does not exist at all: broken dangling core.worktree in a non-bare repo.
+    if not cand_resolved.exists():
+        return True
+
+    # 2. Target lives inside the canonical repo checkout itself (e.g. .claude/worktrees/*).
+    if repo_resolved in cand_resolved.parents:
+        return True
+
+    # 3. Target has a `.git` file whose `gitdir:` points into `<repo>/.git/worktrees/*`.
+    cand_git = cand_resolved / ".git"
+    if cand_git.is_file() and wt_admin.is_dir():
+        try:
+            first_line = cand_git.read_text(encoding="utf-8", errors="replace").splitlines()[0].strip()
+        except (OSError, IndexError):
+            first_line = ""
+        if first_line.startswith("gitdir:"):
+            target_gitdir = Path(first_line.split(":", 1)[1].strip())
+            if not target_gitdir.is_absolute():
+                target_gitdir = cand_resolved / target_gitdir
+            try:
+                target_gitdir_resolved = target_gitdir.resolve()
+                if wt_admin in target_gitdir_resolved.parents or target_gitdir_resolved == wt_admin:
+                    return True
+            except OSError:
+                pass
+
+    # 4. Registered under `<repo>/.git/worktrees/*/gitdir` pointing to `cand/.git`.
+    if wt_admin.is_dir():
+        try:
+            for entry in wt_admin.iterdir():
+                gd_file = entry / "gitdir"
+                if not gd_file.is_file():
+                    continue
+                gd_raw = gd_file.read_text(encoding="utf-8", errors="replace").strip()
+                if not gd_raw:
+                    continue
+                gd_path = Path(gd_raw)
+                if not gd_path.is_absolute():
+                    gd_path = entry / gd_path
+                try:
+                    if gd_path.parent.resolve() == cand_resolved:
+                        return True
+                except OSError:
+                    continue
+        except OSError:
+            pass
+
+    return False
+
+
 def detect_corrupted_core_worktree(repo_path: Path) -> str | None:
-    """Return configured core.worktree if a non-bare canonical repo points elsewhere."""
+    """Return configured core.worktree if a non-bare canonical repo was hijacked by a linked worktree."""
     git_dir = repo_path / ".git"
     if not git_dir.is_dir() or git_dir.is_symlink():
         return None
@@ -1569,6 +1642,8 @@ def detect_corrupted_core_worktree(repo_path: Path) -> str | None:
             return None
     except OSError:
         pass
+    if not _is_linked_worktree_hijack(repo_path, cand):
+        return None
     return raw_val
 
 
@@ -1579,11 +1654,15 @@ def heal_corrupted_core_worktree(repo_path: Path) -> str | None:
         return None
     cfg = repo_path / ".git" / "config"
     bak = repo_path / ".git" / "config.bak-core-worktree"
-    if not bak.exists():
-        try:
-            shutil.copy2(cfg, bak)
-        except OSError:
-            pass
+    if bak.exists():
+        bak = repo_path / ".git" / f"config.bak-core-worktree.{int(time.time())}"
+    try:
+        shutil.copy2(cfg, bak)
+    except OSError as exc:
+        raise RuntimeError(
+            f"Refusing to mutate {cfg}: failed to create backup {bak} before unsetting "
+            f"corrupted core.worktree={bad!r} ({exc})."
+        ) from exc
     res = subprocess.run(
         ["git", "config", "--file", str(cfg), "--unset", "core.worktree"],
         capture_output=True,
@@ -1594,6 +1673,18 @@ def heal_corrupted_core_worktree(repo_path: Path) -> str | None:
         raise RuntimeError(
             f"Refusing to create worktree: {cfg} has corrupted core.worktree={bad!r} "
             f"and auto-unset failed ({res.stderr.strip()})."
+        )
+    verify = subprocess.run(
+        ["git", "-C", str(repo_path), "rev-parse", "--show-toplevel"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if verify.returncode != 0 or Path(verify.stdout.strip()).resolve() != repo_path.resolve():
+        raise RuntimeError(
+            f"Healed core.worktree={bad!r} in {cfg} (backup: {bak.name}), but "
+            f"`git rev-parse --show-toplevel` still did not resolve to {repo_path} "
+            f"(got {verify.stdout.strip()!r}, stderr: {verify.stderr.strip()!r})."
         )
     print(
         f"ws: healed corrupted core.worktree={bad} in {cfg} (backup: {bak.name})",
@@ -1620,7 +1711,9 @@ def prepare_worktree(
     """
     wt_bin = require_wt()
     heal_corrupted_core_worktree(repo.path)
-    is_pr = branch_arg is not None and bool(PR_REF_RE.match(branch_arg))
+    is_pr = (branch_arg is not None and bool(PR_REF_RE.match(branch_arg))) or (
+        base_ref is not None and bool(PR_REF_RE.match(base_ref))
+    )
     effective_no_hooks = no_hooks or (is_pr and not trust_hooks)
     if is_pr and not trust_hooks and not no_hooks:
         print(
@@ -2355,7 +2448,11 @@ def cmd_disk(args: Sequence[str]) -> int:
     orphan_count = 0
 
     for repo in repos:
-        live, _ = list_repo_worktrees(repo, include_dirty=True)
+        try:
+            live, _ = list_repo_worktrees(repo, include_dirty=True, strict=True)
+        except RuntimeError as exc:
+            print(f"ws disk: skipping {repo.name}: {exc}", file=sys.stderr)
+            continue
         linked = [e for e in live if not e.is_main]
         for e in linked:
             sz, _ = exclusive_dir_bytes(e.path)
@@ -2376,8 +2473,58 @@ def cmd_disk(args: Sequence[str]) -> int:
     return 0
 
 
+def _is_safe_reclaimable_build_dir(wt_path: Path, full: Path) -> bool:
+    """Return True only if `full` is gitignored, has no nested .git, and has zero tracked/unignored files."""
+    if full.is_symlink() or not full.is_dir():
+        return False
+    if (full / ".git").exists():
+        return False
+    try:
+        rel_posix = full.relative_to(wt_path).as_posix()
+    except ValueError:
+        return False
+    if not rel_posix or rel_posix == ".":
+        return False
+
+    # 1. Directory itself must be gitignored (try trailing slash first for `dir/` rules).
+    ig = subprocess.run(
+        ["git", "-C", str(wt_path), "check-ignore", "-q", "--", f"{rel_posix}/"],
+        capture_output=True,
+        check=False,
+    )
+    if ig.returncode != 0:
+        ig2 = subprocess.run(
+            ["git", "-C", str(wt_path), "check-ignore", "-q", "--", rel_posix],
+            capture_output=True,
+            check=False,
+        )
+        if ig2.returncode != 0:
+            return False
+
+    # 2. Must contain zero tracked files or tracked submodules/gitlinks.
+    ls = subprocess.run(
+        ["git", "-C", str(wt_path), "ls-files", "-z", "--", rel_posix],
+        capture_output=True,
+        check=False,
+    )
+    if ls.returncode != 0 or ls.stdout:
+        return False
+
+    # 3. Must contain zero unignored untracked or modified entries.
+    st = subprocess.run(
+        ["git", "-C", str(wt_path), "status", "--porcelain", "--untracked-files=normal", "--", rel_posix],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if st.returncode != 0 or st.stdout.strip():
+        return False
+
+    return True
+
+
 def find_reclaimable_build_dirs(wt_path: Path, max_depth: int = 3) -> list[Path]:
-    """Locate regenerable build/dependency directories inside a linked worktree."""
+    """Locate safe, gitignored regenerable build/dependency directories inside a linked worktree."""
     found: list[Path] = []
     root_str = str(wt_path)
     for dirpath, dirnames, _ in os.walk(wt_path, followlinks=False):
@@ -2388,10 +2535,14 @@ def find_reclaimable_build_dirs(wt_path: Path, max_depth: int = 3) -> list[Path]
             full = Path(dirpath) / d
             if full.is_symlink() or d == ".git":
                 continue
-            if d in RECLAIMABLE_BUILD_DIRS or d.startswith(".venv"):
-                found.append(full)
-                # Do not recurse inside a directory already scheduled for removal.
+            if (full / ".git").exists():
+                # Never descend into or delete nested repositories / submodules.
                 continue
+            if d in RECLAIMABLE_BUILD_DIRS or d.startswith(".venv"):
+                if _is_safe_reclaimable_build_dir(wt_path, full):
+                    found.append(full)
+                    # Do not recurse inside a directory already scheduled for removal.
+                    continue
             if depth < max_depth:
                 keep.append(d)
         dirnames[:] = keep
@@ -2454,7 +2605,12 @@ def cmd_gc(args: Sequence[str]) -> int:
     overall_rc = 0
 
     for repo in targets:
-        live, _ = list_repo_worktrees(repo, include_dirty=False)
+        try:
+            live, _ = list_repo_worktrees(repo, include_dirty=False, strict=True)
+        except RuntimeError as exc:
+            print(f"  [skip]    {repo.name}: {exc}", file=sys.stderr)
+            overall_rc = 1
+            continue
         orphans = find_orphan_wt_dirs(repo, live)
         linked = [e for e in live if not e.is_main]
 

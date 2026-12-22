@@ -16,14 +16,14 @@ Use `ws` (backed by Worktrunk `wt`) for isolated worktree folders and properly a
 
 Whenever your current `cwd` is outside `<repo>/<subdir>` and the user asks to **start a new worktree or new session in `<repo>` or `<repo>/<subdir>`** (whether they say `ws`, `wt`, or invoke `/swarm use wt to start a new worktree in monorepo/inference ...`):
 
-1. Write the task prompt to a temporary file using your file-write tool (avoids shell quoting/length limits).
+1. Write the task prompt to a unique temporary file using your file-write tool (e.g. a per-task `/tmp/ws-task-<slug>.md` or via `--prompt-file -` on stdin; avoid reusing a shared `/tmp/ws-task.md` across parallel spawns).
    - **If `/swarm` was invoked**: prefix the prompt file with `/swarm ` followed by the actual task (strip the `use wt to start a new worktree in <repo>/<subdir>` setup instruction, because the spawned window is already anchored inside `<worktree>/<subdir>`). In `agy`, `--prompt-interactive="/swarm ..."` natively activates `/swarm` mode in the new window so BOTH the coordinator and every swarm worker inherit all project `.agents/skills/*`, `AGENTS.md`, hooks, and `.mcp.json`.
-2. Run `ws spawn` (or `wt spawn`, which delegates to `ws spawn`):
+2. Run `ws spawn` (primary command; `wt spawn` delegates to it):
 
 ```bash
-ws spawn <repo>[/<subdir>] [branch|pr:N] [--agy|--claude|--codex] --prompt-file /tmp/ws-task.md --json
+ws spawn <repo>[/<subdir>] [branch|pr:N] [--agy|--claude|--codex] --prompt-file /tmp/ws-task-<slug>.md --json
 # Equivalent via Worktrunk custom subcommand:
-wt spawn <repo>[/<subdir>] [branch|pr:N] --prompt-file /tmp/ws-task.md --json
+wt spawn <repo>[/<subdir>] [branch|pr:N] --prompt-file /tmp/ws-task-<slug>.md --json
 ```
 
 What `ws spawn` does atomically:
@@ -41,20 +41,20 @@ What `ws spawn` does atomically:
 ### Fallback When Staying In-Process (No Multiplexer or Explicitly In-Session)
 
 Only when no multiplexer is active (`$REX_BLOCK`, `$TMUX`, `$ZELLIJ` all unset) or the user explicitly asks to keep working in the current window:
-1. Create the worktree via `ws` (never raw `wt switch --create --no-cd`, so `ws` guards and `core.worktree` self-heal still run): `dir="$(ws <repo>[/<subdir>] [branch])"`
+1. Create the worktree via `ws` (never raw `wt switch --create --no-cd`, so `ws` guards and `core.worktree` self-heal still run): `dir="$(command ws <repo>[/<subdir>] [branch] --no-cd)"`
 2. **Manually bootstrap target context before acting**: read `<dir>/AGENTS.md` (and `<worktree>/AGENTS.md` if distinct), enumerate `<dir>/.agents/skills/*/SKILL.md` (and `<worktree>/.agents/skills/*/SKILL.md`), read every skill relevant to the task, and pass those exact `SKILL.md` paths in every subagent or swarm worker brief.
 
 ## Using `ws` Inside Agent Tool Shells (In-Place Worktree Ops)
 
-Non-interactive agent shells run `~/.local/bin/ws` directly (without interactive shell `cd`). `ws <repo>[/<subdir>] [branch]` prints the exact resolved landing directory on stdout and sends progress logs to stderr.
+Non-interactive agent shells run `~/.local/bin/ws` directly (without interactive shell `cd`). Use `command ws ... --no-cd` so even interactive shell wrappers do not swallow stdout; it prints the exact resolved landing directory on stdout and sends progress logs to stderr.
 
 ```bash
 # 1. Spin up a fresh slot (ws-1, ws-2, ...) or named branch and capture its landing path
-dir="$(ws <repo>[/<subdir>] [branch])"
+dir="$(command ws <repo>[/<subdir>] [branch] --no-cd)"
 
 # 2. Run commands inside that workspace (or pass -x directly)
 git -C "$dir" status
-ws <repo>[/<subdir>] [branch] --no-cd -x <cmd> -- <args...>
+command ws <repo>[/<subdir>] [branch] --no-cd -x <cmd> -- <args...>
 ```
 
 ## Targeting Any Repository

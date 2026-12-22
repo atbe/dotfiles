@@ -19,6 +19,7 @@ WS_CORE_PATH = DOTFILES_DIR / "scripts" / "ws-core"
 WS_BOOTSTRAP_PATH = DOTFILES_DIR / "scripts" / "ws-bootstrap"
 WT_SPAWN_PATH = DOTFILES_DIR / "scripts" / "wt-spawn"
 WS_SH_PATH = DOTFILES_DIR / "global" / "ws" / "ws.sh"
+WS_FISH_PATH = DOTFILES_DIR / "global" / "ws" / "ws.fish"
 WT_CONFIG_PATH = DOTFILES_DIR / "global" / "worktrunk" / "config.toml"
 
 
@@ -1344,6 +1345,174 @@ class EndToEndIntegrationTests(unittest.TestCase):
         self.assertEqual(created_path.parent, expected_parent)
         self.assertEqual((created_path / ".env").read_text(encoding="utf-8"), "API_KEY=demo\n")
         self.assertEqual((created_path / "apps" / "api" / ".dev.vars").read_text(encoding="utf-8"), "DEV_VAR=42\n")
+
+    def test_gc_protects_tracked_and_unignored_build_dirs_and_nested_worktree_ancestors(self) -> None:
+        r1 = self.run_shell_ws("bash", 'ws "my demo" gc-safe && pwd')
+        self.assertEqual(r1.returncode, 0, msg=r1.stderr)
+        wt_path = Path(r1.stdout.strip().splitlines()[-1]).resolve()
+
+        # 1. Tracked `deps/` directory (committed file) must NEVER be deleted by `ws gc --apply`.
+        deps_dir = wt_path / "deps"
+        deps_dir.mkdir()
+        (deps_dir / "keep.txt").write_text("tracked source\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(wt_path), "add", "deps/keep.txt"], check=True)
+        subprocess.run(["git", "-C", str(wt_path), "commit", "-m", "track deps"], check=True, capture_output=True)
+
+        # 2. Unignored untracked `build/` directory must NEVER be deleted by `ws gc --apply`.
+        build_dir = wt_path / "build"
+        build_dir.mkdir()
+        (build_dir / "notes.txt").write_text("unignored work\n", encoding="utf-8")
+
+        # 3. Gitignored `dist/` directory (in .gitignore) SHOULD be reclaimed.
+        dist_dir = wt_path / "dist"
+        dist_dir.mkdir()
+        (dist_dir / "bundle.js").write_bytes(b"x" * 4096)
+
+        # 4. Nested registered worktree `<repo>.wt/team/feature`: its parent `<repo>.wt/team`
+        # has no `.git`, so `find_orphan_wt_dirs` must NOT classify `team` as an orphan!
+        nested_wt = self.roots_dir / "my demo.wt" / "team" / "feature"
+        nested_wt.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(
+            ["git", "-C", str(self.repo), "worktree", "add", "-b", "team/feature", str(nested_wt)],
+            check=True,
+            capture_output=True,
+        )
+
+        r_apply = self.run_shell_ws("bash", 'ws gc "my demo" --days 0 --apply')
+        self.assertEqual(r_apply.returncode, 0, msg=r_apply.stderr)
+        self.assertFalse(dist_dir.exists(), "gitignored dist/ should be reclaimed")
+        self.assertTrue((deps_dir / "keep.txt").is_file(), "tracked deps/ must not be deleted")
+        self.assertTrue((build_dir / "notes.txt").is_file(), "unignored build/ must not be deleted")
+        self.assertTrue(nested_wt.is_dir(), "nested registered worktree must not be deleted")
+        self.assertTrue((nested_wt / ".git").is_file(), "nested registered worktree .git must remain intact")
+
+    def test_copy_env_files_survives_submodule_and_nested_repo_env(self) -> None:
+        # Create a real git submodule / nested git repo with its own `.env` file.
+        sub_src = self.tmp / "sub-repo"
+        sub_src.mkdir()
+        subprocess.run(["git", "-C", str(sub_src), "init", "-b", "main"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(sub_src), "config", "user.name", "Test"], check=True)
+        subprocess.run(["git", "-C", str(sub_src), "config", "user.email", "test@example.com"], check=True)
+        (sub_src / "README.md").write_text("sub\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(sub_src), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(sub_src), "commit", "-m", "sub init"], check=True, capture_output=True)
+
+        subprocess.run(
+            ["git", "-c", "protocol.file.allow=always", "-C", str(self.repo), "submodule", "add", str(sub_src), "charts"],
+            check=True,
+            capture_output=True,
+        )
+        subprocess.run(["git", "-C", str(self.repo), "commit", "-m", "add charts submodule"], check=True, capture_output=True)
+        # Drop an `.env` inside the submodule; previously `git check-ignore` exited 128 on the batch
+        # and silently discarded root `.env` and `apps/api/.dev.vars`.
+        (self.repo / "charts" / ".env").write_text("SUB_SECRET=1\n", encoding="utf-8")
+
+        wt_dst = self.roots_dir / "my demo.wt" / "submod-env"
+        subprocess.run(
+            ["git", "-C", str(self.repo), "worktree", "add", "-b", "submod-env", str(wt_dst)],
+            check=True,
+            capture_output=True,
+        )
+        copied = ws_bootstrap.copy_env_files(self.repo, wt_dst)
+        self.assertEqual(copied, 2)
+        self.assertEqual((wt_dst / ".env").read_text(encoding="utf-8"), "API_KEY=demo\n")
+        self.assertEqual((wt_dst / "apps" / "api" / ".dev.vars").read_text(encoding="utf-8"), "DEV_VAR=42\n")
+        self.assertFalse((wt_dst / "charts" / ".env").exists())
+
+        # Also test direct filter_gitignored per-path fallback when an uninitialized submodule path
+        # is included in the batch and makes batch `git check-ignore` exit 128.
+        ignored = ws_bootstrap.filter_gitignored(
+            wt_dst,
+            [Path(".env"), Path("charts/.env"), Path("apps/api/.dev.vars")],
+        )
+        self.assertIn(Path(".env"), ignored)
+        self.assertIn(Path("apps/api/.dev.vars"), ignored)
+        self.assertNotIn(Path("charts/.env"), ignored)
+
+    def test_base_pr_ref_suppresses_hooks_by_default(self) -> None:
+        # Fake `wt` to inspect argv without requiring GitHub network access.
+        fake_bin = self.tmp / "fake-wt-pr"
+        fake_bin.mkdir()
+        wt_log = self.tmp / "wt-pr-argv.txt"
+        fake_wt = fake_bin / "wt"
+        fake_wt.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, pathlib, sys\n"
+            f"pathlib.Path({str(wt_log)!r}).write_text(json.dumps(sys.argv[1:]), encoding='utf-8')\n"
+            f"print(json.dumps({{'path': {str(self.repo)!r}}}))\n",
+            encoding="utf-8",
+        )
+        fake_wt.chmod(0o755)
+
+        pr_env = self.env.copy()
+        pr_env["PATH"] = f"{fake_bin}:{pr_env['PATH']}"
+        res = subprocess.run(
+            [str(self.bin_dir / "ws"), "my demo", "review-pr", "--base", "pr:123", "--no-cd"],
+            cwd=self.tmp,
+            env=pr_env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res.returncode, 0, msg=res.stderr)
+        self.assertIn("skipping hooks for PR checkout", res.stderr)
+        import json as _json
+        argv = _json.loads(wt_log.read_text(encoding="utf-8"))
+        self.assertIn("--no-hooks", argv)
+
+    def test_detect_corrupted_core_worktree_ignores_intentional_external_worktree(self) -> None:
+        # An intentional external directory (outside repo_path, not a linked worktree) must NOT
+        # be treated as corrupted and must NOT be unset.
+        external_wt = self.tmp / "intentional-external-wt"
+        external_wt.mkdir()
+        cfg = self.repo / ".git" / "config"
+        subprocess.run(["git", "config", "--file", str(cfg), "core.worktree", str(external_wt)], check=True)
+        try:
+            self.assertIsNone(ws_core.detect_corrupted_core_worktree(self.repo))
+            self.assertIsNone(ws_core.heal_corrupted_core_worktree(self.repo))
+            cur = subprocess.run(
+                ["git", "config", "--file", str(cfg), "--get", "core.worktree"],
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.strip()
+            self.assertEqual(cur, str(external_wt))
+        finally:
+            subprocess.run(["git", "config", "--file", str(cfg), "--unset", "core.worktree"], check=True)
+
+    @unittest.skipUnless(shutil.which("fish"), "fish shell not installed")
+    def test_fish_wrapper_preserves_single_multi_and_empty_exec_args(self) -> None:
+        # Single-token `-x pwd` and multi-arg `-x python3 -- -c ... ""` must keep ALL arguments.
+        script_single = f'source "{WS_FISH_PATH}"; ws "my demo" fish-wt --no-cd -x pwd'
+        r1 = subprocess.run(
+            ["fish", "--no-config", "-c", script_single],
+            cwd=self.tmp,
+            env=self.env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(r1.returncode, 0, msg=r1.stderr)
+        expected_wt = (self.roots_dir / "my demo.wt" / "fish-wt").resolve()
+        self.assertEqual(Path(r1.stdout.strip().splitlines()[-1]).resolve(), expected_wt)
+
+        script_multi = (
+            f'source "{WS_FISH_PATH}"; '
+            'ws "my demo" fish-wt --no-cd -x python3 -- -c "import sys; print(repr(sys.argv[1:]))" "alpha" "" "omega"'
+        )
+        r2 = subprocess.run(
+            ["fish", "--no-config", "-c", script_multi],
+            cwd=self.tmp,
+            env=self.env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(r2.returncode, 0, msg=r2.stderr)
+        self.assertIn("['alpha', '', 'omega']", r2.stdout)
 
 
 if __name__ == "__main__":

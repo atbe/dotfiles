@@ -91,4 +91,13 @@ if [[ -x "$wt_bin" ]]; then
     install_plugin agy antigravity
     install_plugin claude claude
     install_plugin codex codex
+
+    # Prune Claude-only `wt-switch-create` skill from agy and codex Worktrunk plugins
+    # while keeping the `worktrunk` reference skill and hooks intact.
+    rm -rf "${HOME}/.gemini/config/plugins/worktrunk/skills/wt-switch-create"
+    for wt_skill in "${HOME}"/.codex/plugins/cache/worktrunk/*/*/skills/wt-switch-create; do
+        if [[ -e "$wt_skill" ]]; then
+            rm -rf "$wt_skill"
+        fi
+    done
 fi

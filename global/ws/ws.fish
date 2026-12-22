@@ -30,11 +30,9 @@ function ws --description "Cross-repo agent workspace manager (Worktrunk wrapper
 
     set -l exec_argv
     if test $rc -eq 0 -a -s "$exec_file"
-        # NUL-terminated records: drop the trailing empty element after final NUL.
-        set -l parts (string split0 < "$exec_file")
-        if test (count $parts) -gt 1
-            set exec_argv $parts[1..-2]
-        end
+        # `string split0` omits the single trailing NUL delimiter in Fish 3+/4+,
+        # preserving single-token commands and intentional empty arguments.
+        set exec_argv (string split0 < "$exec_file")
     end
 
     command rm -f "$cd_file" "$exec_file" "$exec_dir_file"
