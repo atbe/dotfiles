@@ -287,3 +287,45 @@ exit 1
 		t.Fatalf("expected CLAUDE_CONFIG_DIR install to be detected as no-op, got n=%d warns=%v", n4, warns4)
 	}
 }
+
+func TestPruneIncompatibleWorktrunkSkills_RemovesAgyAndCodexButKeepsWorktrunkSkillAndClaude(t *testing.T) {
+	home := t.TempDir()
+
+	agyBad := filepath.Join(home, ".gemini", "config", "plugins", "worktrunk", "skills", "wt-switch-create")
+	agyKeep := filepath.Join(home, ".gemini", "config", "plugins", "worktrunk", "skills", "worktrunk")
+	codexBad := filepath.Join(home, ".codex", "plugins", "cache", "worktrunk", "worktrunk", "local", "skills", "wt-switch-create")
+	claudeKeep := filepath.Join(home, ".claude", "plugins", "cache", "worktrunk", "worktrunk", "abc123", "skills", "wt-switch-create")
+
+	for _, d := range []string{agyBad, agyKeep, codexBad, claudeKeep} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(d, "SKILL.md"), []byte("# skill\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Dry run counts both without deleting.
+	if n := pruneIncompatibleWorktrunkSkills(home, true); n != 2 {
+		t.Fatalf("expected dry-run to report 2 removals, got %d", n)
+	}
+	if !dirExists(agyBad) || !dirExists(codexBad) {
+		t.Fatalf("dry-run must not delete directories")
+	}
+
+	// Real run removes agy + codex wt-switch-create while preserving worktrunk reference skill and claude cache.
+	if n := pruneIncompatibleWorktrunkSkills(home, false); n != 2 {
+		t.Fatalf("expected 2 removals, got %d", n)
+	}
+	if dirExists(agyBad) || dirExists(codexBad) {
+		t.Fatalf("expected incompatible wt-switch-create dirs to be removed")
+	}
+	if !dirExists(agyKeep) || !dirExists(claudeKeep) {
+		t.Fatalf("expected worktrunk reference skill and claude skill to remain intact")
+	}
+
+	// Idempotent second run.
+	if n := pruneIncompatibleWorktrunkSkills(home, false); n != 0 {
+		t.Fatalf("expected 0 removals on second run, got %d", n)
+	}
+}

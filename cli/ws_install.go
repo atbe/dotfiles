@@ -213,6 +213,36 @@ func installClaudePluginLegacy(claudePath string, env []string) (string, error) 
 	return strings.Join(parts, "; "), err2
 }
 
+// pruneIncompatibleWorktrunkSkills removes the Claude-Code-only `wt-switch-create`
+// skill bundled inside the upstream Worktrunk plugin for harnesses (agy, codex)
+// that do not implement Claude's EnterWorktree/ExitWorktree tools. Leaving it
+// installed causes agy/codex to hijack `wt` worktree prompts into raw
+// `wt switch --create --no-cd` in the wrong cwd instead of `wt spawn`, skipping
+// target-repo skills, hooks, and MCPs. Keeps `skills/worktrunk` and activity hooks.
+func pruneIncompatibleWorktrunkSkills(home string, dryRun bool) int {
+	candidates := []string{
+		filepath.Join(home, ".gemini", "config", "plugins", "worktrunk", "skills", "wt-switch-create"),
+	}
+	if matches, err := filepath.Glob(filepath.Join(home, ".codex", "plugins", "cache", "worktrunk", "*", "*", "skills", "wt-switch-create")); err == nil {
+		candidates = append(candidates, matches...)
+	}
+
+	removed := 0
+	for _, path := range candidates {
+		if _, err := os.Lstat(path); err != nil {
+			continue
+		}
+		if dryRun {
+			removed++
+			continue
+		}
+		if err := os.RemoveAll(path); err == nil {
+			removed++
+		}
+	}
+	return removed
+}
+
 // ensureWorktrunkPlugins checks agy, claude, and codex (using an augmented PATH
 // that includes NVM/Bun/Homebrew) and installs any missing Worktrunk plugin.
 // Pure local stat/read no-op (~1ms) when all present CLIs already have plugins.
@@ -266,6 +296,7 @@ func ensureWorktrunkPlugins(wtPath, home string, dryRun bool) (int, []string) {
 		}
 		installed++
 	}
+	pruneIncompatibleWorktrunkSkills(home, dryRun)
 	return installed, warnings
 }
 

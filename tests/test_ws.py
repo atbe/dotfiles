@@ -412,6 +412,34 @@ class BootstrapTests(unittest.TestCase):
             self.assertEqual(ws_bootstrap.copy_env_files(src, dst), 0)
             self.assertEqual(ws_bootstrap.warm_deps(dst), 0)
 
+    def test_copy_env_files_resolves_canonical_primary_from_linked_worktree(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            primary = root / "repo"
+            primary.mkdir()
+            subprocess.run(["git", "-C", str(primary), "init", "-b", "main"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(primary), "config", "user.email", "t@example.com"], check=True)
+            subprocess.run(["git", "-C", str(primary), "config", "user.name", "T"], check=True)
+            (primary / ".gitignore").write_text(".env\n.dev.vars\n", encoding="utf-8")
+            (primary / "apps").mkdir()
+            (primary / "apps" / "README.md").write_text("hi\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(primary), "add", "."], check=True)
+            subprocess.run(["git", "-C", str(primary), "commit", "-m", "init"], check=True, capture_output=True)
+            (primary / ".env").write_text("PRIMARY_SECRET=1\n", encoding="utf-8")
+            (primary / "apps" / ".dev.vars").write_text("APP_SECRET=2\n", encoding="utf-8")
+
+            linked_a = root / "wt-a"
+            linked_b = root / "wt-b"
+            subprocess.run(["git", "-C", str(primary), "worktree", "add", "-b", "br-a", str(linked_a)], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(primary), "worktree", "add", "-b", "br-b", str(linked_b)], check=True, capture_output=True)
+
+            # Even if Worktrunk passes linked_a (which has 0 env files) as src_root,
+            # copy_env_files resolves primary via git-common-dir and copies both files.
+            copied = ws_bootstrap.copy_env_files(linked_a, linked_b)
+            self.assertEqual(copied, 2)
+            self.assertEqual((linked_b / ".env").read_text(encoding="utf-8"), "PRIMARY_SECRET=1\n")
+            self.assertEqual((linked_b / "apps" / ".dev.vars").read_text(encoding="utf-8"), "APP_SECRET=2\n")
+
     def test_bootstrap_stop_kills_inflight_deps_and_env_clears_cancel(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -1277,6 +1305,45 @@ class EndToEndIntegrationTests(unittest.TestCase):
         self.assertIsNone(rec_native["antigravity"])
         self.assertIsNone(rec_native["claudecode"])
         self.assertEqual(rec_native["keep_var"], "250000")
+
+    def test_corrupted_core_worktree_auto_heals_before_wt_switch(self) -> None:
+        # Simulate a corrupted core.worktree in canonical repo .git/config pointing
+        # at a linked worktree (the bug that nests worktrees under .claude/worktrees/*.wt).
+        hijack = self.repo / ".claude" / "worktrees" / "hijack"
+        hijack.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(
+            ["git", "-C", str(self.repo), "worktree", "add", "-b", "hijack-br", str(hijack)],
+            check=True,
+            capture_output=True,
+        )
+        cfg = self.repo / ".git" / "config"
+        subprocess.run(
+            ["git", "config", "--file", str(cfg), "core.worktree", str(hijack)],
+            check=True,
+        )
+        self.assertEqual(ws_core.detect_corrupted_core_worktree(self.repo), str(hijack))
+
+        # Running `ws` must heal core.worktree (with backup) and place the new worktree
+        # in the proper sibling `<repo>.wt/<branch>` directory (NOT inside hijack.wt).
+        res = subprocess.run(
+            [str(self.bin_dir / "ws"), "my demo", "healed-branch", "--no-cd"],
+            cwd=self.tmp,
+            env=self.env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res.returncode, 0, msg=res.stderr)
+        self.assertIn("healed corrupted core.worktree", res.stderr)
+        self.assertTrue((self.repo / ".git" / "config.bak-core-worktree").is_file())
+        self.assertIsNone(ws_core.detect_corrupted_core_worktree(self.repo))
+
+        created_path = Path(res.stdout.strip()).resolve()
+        expected_parent = (self.repo.parent / f"{self.repo.name}.wt").resolve()
+        self.assertEqual(created_path.parent, expected_parent)
+        self.assertEqual((created_path / ".env").read_text(encoding="utf-8"), "API_KEY=demo\n")
+        self.assertEqual((created_path / "apps" / "api" / ".dev.vars").read_text(encoding="utf-8"), "DEV_VAR=42\n")
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 ---
 name: ws
-description: Create, switch, spawn, inspect, or remove isolated git worktree workspaces across any repository using `ws` or `wt spawn` (Worktrunk-backed). Use whenever the user asks to spin up a fresh folder/branch, start or launch a new agent session in another repo or subdirectory (so folder-specific `.agents/skills`, `AGENTS.md`, hooks, and MCPs load natively), check out a PR, audit worktree disk usage, or clean up finished worktrees instead of cloning duplicate `-one`/`-two` repo folders.
+description: Create, switch, spawn, inspect, or remove isolated git worktree workspaces across any repository using `ws` or `wt spawn` (Worktrunk-backed). Use whenever the user asks to start a new worktree, spin up a fresh folder/branch, or start/launch a new agent session (including `/swarm`) in another repo or subdirectory so folder-specific `.agents/skills`, `AGENTS.md`, hooks, and MCPs load natively; also for checking out PRs, auditing worktree disk usage, or cleaning up finished worktrees instead of cloning duplicate `-one`/`-two` repo folders.
 argument-hint: "[spawn] [<repo>[/<subdir>] [branch|pr:N] | ls | disk | gc | rm | subdir]"
 ---
 
@@ -8,13 +8,16 @@ argument-hint: "[spawn] [<repo>[/<subdir>] [branch|pr:N] | ls | disk | gc | rm |
 
 Use `ws` (backed by Worktrunk `wt`) for isolated worktree folders and properly anchored agent sessions across **any** repository instead of manually cloning duplicate `-one`/`-two` folders.
 
-## Spawning a New Agent Session (Loads Folder-Specific Skills & Rules)
+## Spawning a New Agent Session or Worktree in Another Repo/Subdir (Loads Folder-Specific Skills & Rules)
 
-**Critical harness behavior (`agy`, `claude`, `codex`)**: All three harnesses discover project skills (`.agents/skills/*/SKILL.md`), `AGENTS.md` / `CLAUDE.md`, `.agents/hooks.json`, `.claude/rules/*`, and `.mcp.json` **at session startup from the process working directory (`cwd`)**. Creating a worktree via `ws`/`wt` or running `cd` inside a tool shell from `~` (or a different repo) **does NOT load** the target folder's skills, rules, or hooks into the current session.
+**Critical harness behavior (`agy`, `claude`, `codex`)**: All three harnesses discover project skills (`.agents/skills/*/SKILL.md`), `AGENTS.md` / `CLAUDE.md`, `.agents/hooks.json`, `.claude/rules/*`, and `.mcp.json` **at session startup from the process working directory (`cwd`)**. Running raw `wt switch --create --no-cd` or `cd` inside a tool shell from `~` (or a parent folder like `~/code/inference`) **does NOT load** the target folder's skills, rules, hooks, or MCPs into the current session or any `/swarm` workers (`workspace: inherit`).
 
-Whenever the user asks to **start or get a new session running in `<repo>` or `<repo>/<subdir>`** (whether they say `ws` or `wt`):
+**Never follow `wt-switch-create` in `agy` or `codex`**: its `EnterWorktree`/`ExitWorktree` tools are Claude Code-only, and its fallback (`wt switch --create --no-cd`) leaves the session in the wrong `cwd` without target-repo skills or `ws` safety guards.
+
+Whenever your current `cwd` is outside `<repo>/<subdir>` and the user asks to **start a new worktree or new session in `<repo>` or `<repo>/<subdir>`** (whether they say `ws`, `wt`, or invoke `/swarm use wt to start a new worktree in monorepo/inference ...`):
 
 1. Write the task prompt to a temporary file using your file-write tool (avoids shell quoting/length limits).
+   - **If `/swarm` was invoked**: prefix the prompt file with `/swarm ` followed by the actual task (strip the `use wt to start a new worktree in <repo>/<subdir>` setup instruction, because the spawned window is already anchored inside `<worktree>/<subdir>`). In `agy`, `--prompt-interactive="/swarm ..."` natively activates `/swarm` mode in the new window so BOTH the coordinator and every swarm worker inherit all project `.agents/skills/*`, `AGENTS.md`, hooks, and `.mcp.json`.
 2. Run `ws spawn` (or `wt spawn`, which delegates to `ws spawn`):
 
 ```bash
@@ -25,21 +28,21 @@ wt spawn <repo>[/<subdir>] [branch|pr:N] --prompt-file /tmp/ws-task.md --json
 
 What `ws spawn` does atomically:
 - Resolves `<repo>` and optional `<subdir>` shorthand (e.g. `myrepo/app`, or the repo's configured `ws.subdir`).
-- Creates or switches to the worktree via Worktrunk with disk/inode/worktree-cap guards.
+- Self-heals any corrupted `core.worktree` in the canonical repo before Worktrunk runs, then creates or switches to the worktree via Worktrunk with disk/inode/worktree-cap guards and `.env`/`.dev.vars` copying.
 - Auto-detects the calling harness (`agy`, `claude`, or `codex`) unless overridden with `-a`/`--agy`, `-c`/`--claude`, or `--codex`.
 - Strips nested-harness session env vars (`CLAUDECODE`, `ANTIGRAVITY_*`, `CODEX_*`) so the new session is clean and independent.
 - Opens a new window in the active multiplexer (`rex` via `$REX_BLOCK`, `tmux` via `$TMUX`, or `zellij` via `$ZELLIJ`) with **`cwd = <worktree>/<subdir>`** inside a native interactive login shell (via `ws.sh`/`ws.fish` `WS_LAUNCH_SPEC`) so all folder-specific skills, rules, hooks, and MCP configs load natively AND `subhop auto` / `subhop reload` can cleanly `/exit` and relaunch the session in the exact same directory.
 - Pass `-d` / `--no-focus` when fanning out multiple sessions in parallel; avoid `--no-shell` if you want `subhop auto` to be able to reload the session on subscription switch.
 
-3. Return the spawned window ID, branch, and `<worktree>/<subdir>` path concisely to the user (do not duplicate the spawned session's work in the caller session).
+3. Return the spawned window ID, branch, and `<worktree>/<subdir>` path concisely to the user and stop (do not spawn duplicate swarm workers or duplicate the task in the caller session).
 
 **`agy` first-run trust note**: Antigravity CLI trusts workspaces by exact directory path and runs `--prompt-interactive` immediately even if a brand-new worktree path has not been trusted yet (so turn 1 can run before project skills load). Prefer omitting `[branch]` to reuse numbered slots (`ws-1`, `ws-2`, ...) once trusted, or confirm the folder trust prompt in the new window before running project-skill tasks.
 
 ### Fallback When Staying In-Process (No Multiplexer or Explicitly In-Session)
 
-Only when no multiplexer is active (`$REX_BLOCK`, `$TMUX`, `$ZELLIJ` all unset) or the user explicitly asks to keep working in the current session:
-1. Create the worktree: `dir="$(ws <repo>[/<subdir>] [branch])"`
-2. **Manually bootstrap target context before acting**: read `<dir>/AGENTS.md` (and `<worktree>/AGENTS.md` if distinct), list `<dir>/.agents/skills/*/SKILL.md` (and `<worktree>/.agents/skills/*/SKILL.md`), and read every skill relevant to the task.
+Only when no multiplexer is active (`$REX_BLOCK`, `$TMUX`, `$ZELLIJ` all unset) or the user explicitly asks to keep working in the current window:
+1. Create the worktree via `ws` (never raw `wt switch --create --no-cd`, so `ws` guards and `core.worktree` self-heal still run): `dir="$(ws <repo>[/<subdir>] [branch])"`
+2. **Manually bootstrap target context before acting**: read `<dir>/AGENTS.md` (and `<worktree>/AGENTS.md` if distinct), enumerate `<dir>/.agents/skills/*/SKILL.md` (and `<worktree>/.agents/skills/*/SKILL.md`), read every skill relevant to the task, and pass those exact `SKILL.md` paths in every subagent or swarm worker brief.
 
 ## Using `ws` Inside Agent Tool Shells (In-Place Worktree Ops)
 

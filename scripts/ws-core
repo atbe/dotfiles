@@ -1534,6 +1534,74 @@ def worktree_checked_out_branch(wt_path: Path, fallback: str) -> str:
     return fallback
 
 
+def detect_corrupted_core_worktree(repo_path: Path) -> str | None:
+    """Return configured core.worktree if a non-bare canonical repo points elsewhere."""
+    git_dir = repo_path / ".git"
+    if not git_dir.is_dir() or git_dir.is_symlink():
+        return None
+    cfg = git_dir / "config"
+    if not cfg.is_file():
+        return None
+    bare_res = subprocess.run(
+        ["git", "config", "--file", str(cfg), "--bool", "--get", "core.bare"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if bare_res.returncode == 0 and bare_res.stdout.strip().lower() == "true":
+        return None
+    wt_res = subprocess.run(
+        ["git", "config", "--file", str(cfg), "--get", "core.worktree"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if wt_res.returncode != 0:
+        return None
+    raw_val = wt_res.stdout.strip()
+    if not raw_val:
+        return None
+    cand = Path(raw_val)
+    if not cand.is_absolute():
+        cand = git_dir / cand
+    try:
+        if cand.resolve() == repo_path.resolve():
+            return None
+    except OSError:
+        pass
+    return raw_val
+
+
+def heal_corrupted_core_worktree(repo_path: Path) -> str | None:
+    """Back up .git/config and unset a corrupted core.worktree in a canonical repo."""
+    bad = detect_corrupted_core_worktree(repo_path)
+    if bad is None:
+        return None
+    cfg = repo_path / ".git" / "config"
+    bak = repo_path / ".git" / "config.bak-core-worktree"
+    if not bak.exists():
+        try:
+            shutil.copy2(cfg, bak)
+        except OSError:
+            pass
+    res = subprocess.run(
+        ["git", "config", "--file", str(cfg), "--unset", "core.worktree"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        raise RuntimeError(
+            f"Refusing to create worktree: {cfg} has corrupted core.worktree={bad!r} "
+            f"and auto-unset failed ({res.stderr.strip()})."
+        )
+    print(
+        f"ws: healed corrupted core.worktree={bad} in {cfg} (backup: {bak.name})",
+        file=sys.stderr,
+    )
+    return bad
+
+
 def prepare_worktree(
     repo: RepoInfo,
     branch_arg: str | None,
@@ -1551,6 +1619,7 @@ def prepare_worktree(
     Returns `(exit_code, worktree_root, landing_dir, actual_branch)`.
     """
     wt_bin = require_wt()
+    heal_corrupted_core_worktree(repo.path)
     is_pr = branch_arg is not None and bool(PR_REF_RE.match(branch_arg))
     effective_no_hooks = no_hooks or (is_pr and not trust_hooks)
     if is_pr and not trust_hooks and not no_hooks:
@@ -2805,6 +2874,33 @@ def cmd_doctor(args: Sequence[str]) -> int:
 
     repos = discover_repos(default_roots())
     print(f"repos found:    {len(repos)} (roots: {':'.join(str(r) for r in default_roots())})")
+
+    bad_core_wt = [
+        (r.path, bad)
+        for r in repos
+        if (bad := detect_corrupted_core_worktree(r.path)) is not None
+    ]
+    if bad_core_wt:
+        print(f"core.worktree:  WARN ({len(bad_core_wt)} corrupted canonical repo(s)):")
+        for rpath, bad in bad_core_wt:
+            print(f"                  {rpath}/.git/config -> {bad}")
+    else:
+        print("core.worktree:  OK")
+
+    home = Path.home()
+    incompatible_skills: list[Path] = []
+    agy_wt_skill = home / ".gemini" / "config" / "plugins" / "worktrunk" / "skills" / "wt-switch-create"
+    if agy_wt_skill.exists():
+        incompatible_skills.append(agy_wt_skill)
+    codex_cache = home / ".codex" / "plugins" / "cache" / "worktrunk"
+    if codex_cache.is_dir():
+        incompatible_skills.extend(sorted(codex_cache.glob("*/*/skills/wt-switch-create")))
+    if incompatible_skills:
+        print("wt plugin skills: WARN (Claude-only wt-switch-create present; run `dotfiles sync`):")
+        for p in incompatible_skills:
+            print(f"                  {p}")
+    else:
+        print("wt plugin skills: OK")
 
     if repos:
         free_gib, total_gib, free_inodes, total_inodes = filesystem_stats(repos[0].path)
