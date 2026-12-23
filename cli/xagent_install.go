@@ -18,15 +18,15 @@ import (
 )
 
 const (
-	pinnedXagentVersion  = "v0.4.2"
+	pinnedXagentVersion  = "v0.4.3"
 	xagentReleaseBaseURL = "https://github.com/atbe/xagent/releases/download"
 )
 
 var pinnedXagentChecksums = map[string]string{
-	"darwin/amd64": "5a804c0baaae1a7fe57d56f39c40742018981bb66bc3c5c802cc8215370b4838",
-	"darwin/arm64": "5440ffab5fdd57f439e9a644bad6f327f583a3a41eae2194f5a2dd22dd289b62",
-	"linux/amd64":  "e2b4291202a1159af5333d169bd8ea33ab7d0b0129bb0473c7a217458ca35d0d",
-	"linux/arm64":  "acca8df40411e6f403be41643afde1c3fd3793306f3c16f5a60183676048c703",
+	"darwin/amd64": "742999e46cd3741d6c9b117b62257699662c2fbb0e31e0f8ff12031588ac5077",
+	"darwin/arm64": "a0662f35b008ab82408d30814a3b9b1923da9baba26b56d4c10c40065b2b0fca",
+	"linux/amd64":  "018bd06e6140adfa8207881ef87f36fb242efcdcfae0c53c9173a3b65df1439d",
+	"linux/arm64":  "79cc78398ddcf23db2e62060f3ff1bba26b0f5a09cdfc6d81b3f2039e566b05d",
 }
 
 func installXagent(home string, dryRun bool, col colors) {
