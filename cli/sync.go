@@ -69,6 +69,7 @@ type SyncResult struct {
 	RexConfigReloaded     bool   `json:"rex_config_reloaded,omitempty"`
 	LegacyAgyFleetCleaned bool   `json:"legacy_agy_fleet_cleaned,omitempty"`
 	HarnessesChanged     int    `json:"harnesses_changed,omitempty"`
+	GHProtocolHealed     int    `json:"gh_protocol_healed,omitempty"`
 	PonytailPatched      int    `json:"ponytail_patched,omitempty"`
 	Warning              string `json:"warning,omitempty"`
 }
@@ -377,6 +378,7 @@ func runSyncPostActions(opts SyncOptions, home, profile string, res *SyncResult)
 		}
 		res.LegacyAgyFleetCleaned = cleanupLegacyAgyFleetWithRunner(home, nil)
 		res.HarnessesChanged = runHarnessesSelfHeal(home)
+		res.GHProtocolHealed = runGHProtocolSelfHeal(home)
 		res.PonytailPatched = runPonytailSelfHeal(home)
 	}
 }
@@ -647,6 +649,14 @@ func runDotfilesSelfHeal(repo, home string, gitUpdated bool) bool {
 		return false
 	}
 	return os.Rename(tmpPath, binPath) == nil
+}
+
+func runGHProtocolSelfHeal(home string) int {
+	changed, err := ensureGHHTTPSProtocol(home, false)
+	if err != nil {
+		return 0
+	}
+	return len(changed)
 }
 
 func runPonytailSelfHeal(home string) int {

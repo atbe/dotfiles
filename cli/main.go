@@ -661,6 +661,7 @@ func cmdSetup(args []string) int {
 	installRexResume(home, dryRun, col)
 	installRexLink(home, dryRun, col)
 	syncHarnessesSetup(home, dryRun, col)
+	ensureGHHTTPSProtocolSetup(home, dryRun, col)
 	patchPonytail(home, dryRun, col)
 	if syncRes, err := InstallSyncDaemon(home, repo, "2m", dryRun); err != nil {
 		fmt.Printf("%s(sync-daemon skipped: %v)%s\n", col.warn, err, col.reset)

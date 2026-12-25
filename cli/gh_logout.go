@@ -429,14 +429,18 @@ func findGHBinary() string {
 	return ""
 }
 
-func ghConfigHostsFile(home string) string {
+func ghConfigDir(home string) string {
 	if xdg := strings.TrimSpace(os.Getenv("GH_CONFIG_DIR")); xdg != "" {
-		return filepath.Join(xdg, "hosts.yml")
+		return xdg
 	}
 	if xdg := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME")); xdg != "" {
-		return filepath.Join(xdg, "gh", "hosts.yml")
+		return filepath.Join(xdg, "gh")
 	}
-	return filepath.Join(home, ".config", "gh", "hosts.yml")
+	return filepath.Join(home, ".config", "gh")
+}
+
+func ghConfigHostsFile(home string) string {
+	return filepath.Join(ghConfigDir(home), "hosts.yml")
 }
 
 func inspectLocalGHAccounts(home, ghBin string) []GHAccount {

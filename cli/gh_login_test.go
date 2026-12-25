@@ -158,3 +158,116 @@ exit 1
 		t.Fatalf("unexpected login result: %+v", res)
 	}
 }
+
+func TestGHProtocolDetectors(t *testing.T) {
+	if !ghGlobalConfigUsesSSH("version: 1\ngit_protocol: ssh\n") {
+		t.Fatalf("expected ssh in config.yml to be detected")
+	}
+	if !ghGlobalConfigUsesSSH("git_protocol: \"ssh\" # comment\n") {
+		t.Fatalf("expected quoted ssh with comment to be detected")
+	}
+	if ghGlobalConfigUsesSSH("version: 1\n# git_protocol: ssh\ngit_protocol: https\n") {
+		t.Fatalf("did not expect https config.yml to trigger ssh detection")
+	}
+
+	hostsYAML := `github.com:
+    git_protocol: ssh
+    users:
+        alice:
+            oauth_token: gho_test
+            git_protocol: ssh
+    user: alice
+ghe.example.com:
+    git_protocol: https
+    users:
+        bob:
+            oauth_token: gho_test2
+            git_protocol: ssh
+clean.example.com:
+    git_protocol: https
+`
+	got := ghHostsUsingSSH(hostsYAML)
+	want := []string{"ghe.example.com", "github.com"}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("ghHostsUsingSSH() = %v, want %v", got, want)
+	}
+}
+
+func TestEnsureGHHTTPSProtocol(t *testing.T) {
+	tmpHome := t.TempDir()
+	binDir := filepath.Join(tmpHome, "bin")
+	ghCfgDir := filepath.Join(tmpHome, ".config", "gh")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(ghCfgDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	configPath := filepath.Join(ghCfgDir, "config.yml")
+	hostsPath := filepath.Join(ghCfgDir, "hosts.yml")
+	logPath := filepath.Join(tmpHome, "gh-calls.log")
+
+	if err := os.WriteFile(configPath, []byte("version: 1\ngit_protocol: ssh\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(hostsPath, []byte("github.com:\n    git_protocol: ssh\n    user: alice\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	fakeGH := filepath.Join(binDir, "gh")
+	script := `#!/bin/sh
+echo "$@" >> "` + logPath + `"
+if [ "$1" = "config" ] && [ "$2" = "set" ] && [ "$3" = "git_protocol" ] && [ "$4" = "https" ]; then
+  if [ "$5" = "-h" ] && [ "$6" = "github.com" ]; then
+    printf "github.com:\n    git_protocol: https\n    user: alice\n" > "$GH_CONFIG_DIR/hosts.yml"
+    exit 0
+  fi
+  printf "version: 1\ngit_protocol: https\n" > "$GH_CONFIG_DIR/config.yml"
+  exit 0
+fi
+exit 1
+`
+	if err := os.WriteFile(fakeGH, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
+	t.Setenv("GH_CONFIG_DIR", ghCfgDir)
+
+	// 1. Dry-run reports both without executing gh.
+	plan, err := ensureGHHTTPSProtocol(tmpHome, true)
+	if err != nil {
+		t.Fatalf("dry-run failed: %v", err)
+	}
+	if strings.Join(plan, ",") != "global,github.com" {
+		t.Fatalf("dry-run targets = %v, want [global github.com]", plan)
+	}
+	if _, err := os.Stat(logPath); !os.IsNotExist(err) {
+		t.Fatalf("dry-run must not invoke gh")
+	}
+
+	// 2. Real run heals both global and github.com.
+	healed, err := ensureGHHTTPSProtocol(tmpHome, false)
+	if err != nil {
+		t.Fatalf("heal failed: %v", err)
+	}
+	if strings.Join(healed, ",") != "global,github.com" {
+		t.Fatalf("healed = %v, want [global github.com]", healed)
+	}
+
+	// 3. Re-running is a zero-subprocess no-op.
+	if err := os.Remove(logPath); err != nil {
+		t.Fatal(err)
+	}
+	again, err := ensureGHHTTPSProtocol(tmpHome, false)
+	if err != nil {
+		t.Fatalf("second heal failed: %v", err)
+	}
+	if len(again) != 0 {
+		t.Fatalf("expected no-op on second run, got %v", again)
+	}
+	if _, err := os.Stat(logPath); !os.IsNotExist(err) {
+		t.Fatalf("second run should not invoke gh when already https")
+	}
+}

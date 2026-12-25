@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -552,4 +553,131 @@ func cmdGHLogin(args []string) int {
 		return 1
 	}
 	return 0
+}
+
+func isGitProtocolSSHLine(trimmed string) bool {
+	if !strings.HasPrefix(trimmed, "git_protocol:") {
+		return false
+	}
+	val := strings.TrimPrefix(trimmed, "git_protocol:")
+	if idx := strings.Index(val, "#"); idx >= 0 {
+		val = val[:idx]
+	}
+	val = strings.ToLower(strings.Trim(strings.TrimSpace(val), `"'`))
+	return val == "ssh"
+}
+
+// ghGlobalConfigUsesSSH reports whether gh's top-level config.yml sets git_protocol: ssh.
+func ghGlobalConfigUsesSSH(raw string) bool {
+	for _, line := range strings.Split(raw, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		indent := len(line) - len(strings.TrimLeft(line, " "))
+		if indent == 0 && isGitProtocolSSHLine(trimmed) {
+			return true
+		}
+	}
+	return false
+}
+
+// ghHostsUsingSSH returns the sorted hostnames in gh's hosts.yml whose block sets
+// git_protocol: ssh (either at the host level or inside users:). Never reads tokens.
+func ghHostsUsingSSH(raw string) []string {
+	var curHost string
+	seen := map[string]bool{}
+	for _, line := range strings.Split(raw, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		indent := len(line) - len(strings.TrimLeft(line, " "))
+		if indent == 0 && strings.HasSuffix(trimmed, ":") {
+			curHost = strings.Trim(strings.TrimSpace(strings.TrimSuffix(trimmed, ":")), `"'`)
+			continue
+		}
+		if curHost != "" && isGitProtocolSSHLine(trimmed) {
+			seen[curHost] = true
+		}
+	}
+	out := make([]string, 0, len(seen))
+	for h := range seen {
+		out = append(out, h)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// ensureGHHTTPSProtocol switches any gh config.yml or hosts.yml entries using
+// git_protocol=ssh to https via `gh config set`, without modifying tokens directly.
+func ensureGHHTTPSProtocol(home string, dryRun bool) ([]string, error) {
+	cfgDir := ghConfigDir(home)
+	var fixGlobal bool
+	if b, err := os.ReadFile(filepath.Join(cfgDir, "config.yml")); err == nil {
+		fixGlobal = ghGlobalConfigUsesSSH(string(b))
+	}
+	var sshHosts []string
+	if b, err := os.ReadFile(filepath.Join(cfgDir, "hosts.yml")); err == nil {
+		sshHosts = ghHostsUsingSSH(string(b))
+	}
+	if !fixGlobal && len(sshHosts) == 0 {
+		return nil, nil
+	}
+
+	var targets []string
+	if fixGlobal {
+		targets = append(targets, "global")
+	}
+	targets = append(targets, sshHosts...)
+	if dryRun {
+		return targets, nil
+	}
+
+	ghBin := findGHBinary()
+	if ghBin == "" {
+		return nil, nil
+	}
+
+	env := append(os.Environ(), "GH_PROMPT_DISABLED=1", "GH_CONFIG_DIR="+cfgDir)
+	var changed []string
+	var errs []string
+	runSet := func(label string, args ...string) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, ghBin, args...)
+		cmd.Env = env
+		if out, err := cmd.CombinedOutput(); err != nil {
+			errs = append(errs, fmt.Sprintf("%s: %v (%s)", label, err, strings.TrimSpace(string(out))))
+			return
+		}
+		changed = append(changed, label)
+	}
+
+	if fixGlobal {
+		runSet("global", "config", "set", "git_protocol", "https")
+	}
+	for _, h := range sshHosts {
+		runSet(h, "config", "set", "git_protocol", "https", "-h", h)
+	}
+	if len(errs) > 0 {
+		return changed, errors.New(strings.Join(errs, "; "))
+	}
+	return changed, nil
+}
+
+func ensureGHHTTPSProtocolSetup(home string, dryRun bool, col colors) {
+	changed, err := ensureGHHTTPSProtocol(home, dryRun)
+	if err != nil {
+		fmt.Printf("%s(gh git_protocol heal failed: %v)%s\n", col.warn, err, col.reset)
+		return
+	}
+	if len(changed) == 0 {
+		return
+	}
+	if dryRun {
+		fmt.Printf("%s plan gh git_protocol -> https (%s)%s\n", col.ok, strings.Join(changed, ", "), col.reset)
+		return
+	}
+	fmt.Printf("%s heal gh git_protocol -> https (%s)%s\n", col.ok, strings.Join(changed, ", "), col.reset)
 }
