@@ -32,6 +32,7 @@ func baseMappings(repo, platform string) []linkMapping {
 		{"global/vimrc", ".vimrc"},
 		{"global/vimrc", ".config/nvim/init.vim"},
 		{"global/gitconfig", ".gitconfig"},
+		{"global/gh/config.yml", ".config/gh/config.yml"},
 		{"global/zsh_plugins", ".zsh_plugins"},
 		{"global/zshenv", ".zshenv"},
 		{"global/llm.sh", ".llm.sh"},

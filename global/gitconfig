@@ -54,12 +54,6 @@
 	helper =
 	helper = !gh auth git-credential
 
-# Rewrite GitHub SSH URLs to HTTPS so all git operations use revocable
-# `gh auth git-credential` tokens instead of GitHub SSH keys.
-[url "https://github.com/"]
-	insteadOf = git@github.com:
-	insteadOf = ssh://git@github.com/
-
 # Per-machine settings that must not be shared fleet-wide.
 [include]
 	path = ~/.gitconfig.local
