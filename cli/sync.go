@@ -378,6 +378,9 @@ func runSyncPostActions(opts SyncOptions, home, profile string, res *SyncResult)
 		}
 		res.LegacyAgyFleetCleaned = cleanupLegacyAgyFleetWithRunner(home, nil)
 		res.HarnessesChanged = runHarnessesSelfHeal(home)
+		if ensureGHConfigLinkSelfHeal(opts.Repo, home) {
+			res.SymlinksUpdated++
+		}
 		res.GHProtocolHealed = runGHProtocolSelfHeal(home)
 		res.PonytailPatched = runPonytailSelfHeal(home)
 	}
@@ -649,6 +652,28 @@ func runDotfilesSelfHeal(repo, home string, gitUpdated bool) bool {
 		return false
 	}
 	return os.Rename(tmpPath, binPath) == nil
+}
+
+func ensureGHConfigLinkSelfHeal(repo, home string) bool {
+	src := filepath.Join(repo, "global", "gh", "config.yml")
+	if !fileExists(src) {
+		return false
+	}
+	dst := filepath.Join(ghConfigDir(home), "config.yml")
+	if isSameLink(src, dst) {
+		return false
+	}
+	if _, err := os.Lstat(dst); err == nil {
+		backupPath := filepath.Join(defaultBackupDir(home), ".config", "gh", "config.yml")
+		_ = os.MkdirAll(filepath.Dir(backupPath), 0o755)
+		if err := os.Rename(dst, backupPath); err != nil {
+			return false
+		}
+	}
+	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+		return false
+	}
+	return os.Symlink(src, dst) == nil
 }
 
 func runGHProtocolSelfHeal(home string) int {

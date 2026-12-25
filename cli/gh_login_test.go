@@ -271,3 +271,52 @@ exit 1
 		t.Fatalf("second run should not invoke gh when already https")
 	}
 }
+
+func TestEnsureGHConfigLinkSelfHeal(t *testing.T) {
+	tmpRoot := t.TempDir()
+	repo := filepath.Join(tmpRoot, "dotfiles")
+	home := filepath.Join(tmpRoot, "home")
+	backupDir := filepath.Join(tmpRoot, "backups")
+	t.Setenv("DOTFILES_BACKUP_DIR", backupDir)
+	t.Setenv("GH_CONFIG_DIR", "")
+	t.Setenv("XDG_CONFIG_HOME", "")
+
+	src := filepath.Join(repo, "global", "gh", "config.yml")
+	if err := os.MkdirAll(filepath.Dir(src), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(src, []byte("version: 1\ngit_protocol: https\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Fresh home gets symlink created.
+	if !ensureGHConfigLinkSelfHeal(repo, home) {
+		t.Fatalf("expected initial symlink creation")
+	}
+	dst := filepath.Join(home, ".config", "gh", "config.yml")
+	if !isSameLink(src, dst) {
+		t.Fatalf("expected %s to symlink to %s", dst, src)
+	}
+
+	// 2. Second call is a no-op.
+	if ensureGHConfigLinkSelfHeal(repo, home) {
+		t.Fatalf("expected no-op when symlink is already intact")
+	}
+
+	// 3. Drifted regular file is backed up and replaced with symlink.
+	if err := os.Remove(dst); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dst, []byte("version: 1\ngit_protocol: ssh\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if !ensureGHConfigLinkSelfHeal(repo, home) {
+		t.Fatalf("expected drifted config.yml to be healed")
+	}
+	if !isSameLink(src, dst) {
+		t.Fatalf("expected %s to symlink to %s after heal", dst, src)
+	}
+	if _, err := os.Stat(filepath.Join(backupDir, ".config", "gh", "config.yml")); err != nil {
+		t.Fatalf("expected drifted config.yml to be backed up: %v", err)
+	}
+}
